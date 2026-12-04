@@ -1,0 +1,13 @@
+[package]
+name = "rustdb-cli"
+description = "RustDB command-line program"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "rustdb"
+path = "src/main.rs"
+
+[dependencies]
+rustdb-common.workspace = true

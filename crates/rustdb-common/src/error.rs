@@ -1,0 +1,69 @@
+//! The single error type returned by RustDB library code.
+
+use std::fmt;
+
+/// Result alias used across RustDB.
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Everything that can go wrong inside RustDB.
+///
+/// New variants are added as phases need them.
+#[derive(Debug)]
+pub enum Error {
+    /// The operating system reported a file or disk failure.
+    Io(std::io::Error),
+    /// A database file or page failed validation (bad magic, checksum, version...).
+    Corrupt(String),
+    /// The caller asked for something invalid (unknown page, bad argument...).
+    InvalidInput(String),
+    /// The feature exists in the roadmap but is not built yet.
+    NotImplemented(&'static str),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Io(e) => write!(f, "I/O error: {e}"),
+            Error::Corrupt(msg) => write!(f, "database corrupt: {msg}"),
+            Error::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
+            Error::NotImplemented(what) => write!(f, "not implemented yet: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Error::Io(e)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn io_errors_convert_with_question_mark() {
+        fn fails() -> Result<()> {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"))?;
+            Ok(())
+        }
+        let err = fails().unwrap_err();
+        assert!(matches!(err, Error::Io(_)));
+        assert!(err.to_string().contains("missing"));
+    }
+
+    #[test]
+    fn messages_are_readable() {
+        let err = Error::Corrupt("bad checksum on page 3".into());
+        assert_eq!(err.to_string(), "database corrupt: bad checksum on page 3");
+    }
+}

@@ -1,0 +1,15 @@
+//! Shared building blocks used by every RustDB crate.
+
+pub mod error;
+pub mod log;
+
+pub use error::{Error, Result};
+
+/// Size of every database page in bytes (see docs/RUSTDB_STORAGE_FORMAT.md).
+pub const PAGE_SIZE: usize = 4096;
+
+/// Version of the on-disk file format this build reads and writes.
+pub const FORMAT_VERSION: u32 = 1;
+
+/// RustDB release version, taken from Cargo.toml.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
