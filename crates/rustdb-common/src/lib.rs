@@ -8,6 +8,9 @@ pub use error::{Error, Result};
 /// Size of every database page in bytes (see docs/RUSTDB_STORAGE_FORMAT.md).
 pub const PAGE_SIZE: usize = 4096;
 
+/// Size of the header at the start of every page; page content starts after it.
+pub const PAGE_HEADER_SIZE: usize = 24;
+
 /// Version of the on-disk file format this build reads and writes.
 pub const FORMAT_VERSION: u32 = 1;
 

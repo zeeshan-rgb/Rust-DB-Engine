@@ -42,10 +42,11 @@ Crates are added when their phase starts.
 - Library code returns `rustdb_common::Result<T>`. It does not panic on bad input or bad files.
 - Logging goes to stderr. `RUSTDB_LOG=1` enables it.
 
-## Open decisions
+## Decisions (approved 2026-12-04)
 
-| Decision                         | Needed by | Proposal                           |
-|----------------------------------|-----------|------------------------------------|
-| WAL design (redo only, or redo and undo) | Phase 6 | Redo only with serialized writer |
-| Licence                          | Publishing | Owner to choose                   |
-| One file per database            | Phase 2   | Yes                                |
+| Decision          | Choice |
+|-------------------|--------|
+| Database files    | One file per database. `CREATE DATABASE x` creates `x.rdb`. |
+| Page header       | 24 bytes, including an 8-byte log sequence number reserved for Phase 6. |
+| Recovery log      | Redo-only write-ahead log with a single writer at a time. Changes from unfinished transactions never reach the data file, so recovery only replays committed changes. More concurrency may come later, after recovery is proven. |
+| Licence           | MIT OR Apache-2.0, at the user's option. |

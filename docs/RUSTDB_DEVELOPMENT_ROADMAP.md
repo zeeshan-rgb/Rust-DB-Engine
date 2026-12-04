@@ -6,8 +6,8 @@ documentation, approval. A phase starts only after the previous one is approved.
 | Phase | Name                                 | Milestone | Status      |
 |-------|--------------------------------------|-----------|-------------|
 | 0     | Rust preparation                     | 1         | Owner       |
-| 1     | Project foundation                   | 1         | In progress |
-| 2     | Storage engine                       | 1         | Not started |
+| 1     | Project foundation                   | 1         | Done        |
+| 2     | Storage engine                       | 1         | Next        |
 | 3     | Records and catalog                  | 1         | Not started |
 | 4     | SQL query engine                     | 1 (v0.1)  | Not started |
 | 5     | Indexing                             | 2         | Not started |
@@ -29,9 +29,12 @@ documentation, approval. A phase starts only after the previous one is approved.
 - [x] Local git repository
 - [x] Rust toolchain installed on D: (stable 1.100.1, GNU, in D:\Rust)
 - [x] `cargo build`, `cargo test`, `cargo clippy` and `cargo fmt --check` pass
-- [ ] GitHub repository created (owner)
-- [ ] CI (GitHub Actions)
-- [ ] Design documents approved
+- [x] GitHub repository created: https://github.com/zeeshan-rgb/Rust-DB-Engine
+- [x] CI (GitHub Actions): format, clippy, build and test on Linux and Windows
+- [x] Licence: MIT OR Apache-2.0
+- [x] Design decisions approved (page header, CREATE DATABASE, recovery log, licence)
+
+Phase 1 complete on 2026-12-04.
 
 ## First real milestone
 

@@ -29,8 +29,11 @@ Literals, column names, `= <> < <= > >=`, `AND OR NOT`, `IS NULL`, `IS NOT NULL`
 
 Comparisons with NULL give NULL. WHERE keeps a row only when the result is TRUE.
 
-## Open questions
+## CREATE DATABASE
 
-- CREATE DATABASE: since one database is one file, should it create a new file next
-  to the current one? Proposal: yes, `CREATE DATABASE x` creates `x.rdb`.
-- Before v0.2: GROUP BY, aggregates, JOIN, subqueries.
+Each database is one file. `CREATE DATABASE company` creates `company.rdb` in the same
+folder as the current database, and fails if that file already exists.
+
+## Later additions
+
+Before v0.2: GROUP BY, aggregates, JOIN, subqueries.

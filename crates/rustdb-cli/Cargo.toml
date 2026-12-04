@@ -4,6 +4,8 @@ description = "RustDB command-line program"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "rustdb"
