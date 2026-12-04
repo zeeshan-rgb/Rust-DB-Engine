@@ -89,6 +89,14 @@ fn run(action: Action) -> rustdb_common::Result<()> {
             println!("metadata:  {}", count(PageType::Metadata));
             println!("table:     {}", count(PageType::Table));
             println!("free:      {}", report.free_list_length);
+            if !report.orphaned_free_pages.is_empty() {
+                println!(
+                    "warning:   {} free pages are not on the free list (left by an \
+                     interrupted operation; harmless, space not reused): {:?}",
+                    report.orphaned_free_pages.len(),
+                    report.orphaned_free_pages
+                );
+            }
         }
         Action::Unknown(_) => unreachable!("handled in main"),
     }

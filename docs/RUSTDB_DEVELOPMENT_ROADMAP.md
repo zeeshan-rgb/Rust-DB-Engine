@@ -52,6 +52,8 @@ Design: [phase2/STORAGE_ENGINE_DESIGN.md](phase2/STORAGE_ENGINE_DESIGN.md). Crat
 - [x] CLI: `rustdb create`, `rustdb info`, `rustdb check`
 - [x] Acceptance tests: write, close, reopen, read the same data; damaged header,
       damaged page, misplaced page, truncated and foreign files are rejected
+- [x] Audit and hardening: [phase2/PHASE2_AUDIT_REPORT.md](phase2/PHASE2_AUDIT_REPORT.md)
+      (8 defects fixed, 48 tests added, crash simulation, Page LSN and Phase 6 design)
 - [ ] Phase approval (owner)
 
 ## First real milestone

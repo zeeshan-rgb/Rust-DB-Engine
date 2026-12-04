@@ -10,6 +10,7 @@
 //! | 16             | 40          | 4    | page count                 |
 //! | 20             | 44          | 4    | first free page (0 = none) |
 //! | 24             | 48          | 4    | catalog root (0 = none)    |
+//! | 28..4072       | 52..4096    |      | reserved, must be zero     |
 
 use rustdb_common::{Error, Result, FORMAT_VERSION, PAGE_SIZE};
 
@@ -25,6 +26,8 @@ const PAGE_SIZE_AT: usize = 12;
 const PAGE_COUNT_AT: usize = 16;
 const FIRST_FREE_AT: usize = 20;
 const CATALOG_ROOT_AT: usize = 24;
+/// First byte of the reserved area; everything from here to the end must be zero.
+const RESERVED_FROM: usize = 28;
 
 /// What page 0 says about the whole file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +92,11 @@ impl DatabaseHeader {
         let page_count = get_u32(c, PAGE_COUNT_AT);
         if page_count == 0 {
             return Err(Error::Corrupt("header says the file has 0 pages".into()));
+        }
+        if c[RESERVED_FROM..].iter().any(|&b| b != 0) {
+            return Err(Error::Corrupt(
+                "reserved bytes in the database header are not zero".into(),
+            ));
         }
         let first_free = optional_page(c, FIRST_FREE_AT, page_count, "first free page")?;
         let catalog_root = optional_page(c, CATALOG_ROOT_AT, page_count, "catalog root")?;
@@ -157,6 +165,59 @@ mod tests {
             err.to_string().contains("unsupported file format version"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn older_version_is_rejected() {
+        let mut page = DatabaseHeader::new().to_page();
+        put_u32(page.content_mut(), VERSION_AT, 0);
+        let err = DatabaseHeader::from_page(&page).unwrap_err();
+        assert!(err.to_string().contains("version 0"), "{err}");
+    }
+
+    #[test]
+    fn wrong_page_size_is_rejected() {
+        let mut page = DatabaseHeader::new().to_page();
+        put_u32(page.content_mut(), PAGE_SIZE_AT, 8192);
+        let err = DatabaseHeader::from_page(&page).unwrap_err();
+        assert!(err.to_string().contains("page size 8192"), "{err}");
+    }
+
+    #[test]
+    fn zero_page_count_is_rejected() {
+        let mut page = DatabaseHeader::new().to_page();
+        put_u32(page.content_mut(), PAGE_COUNT_AT, 0);
+        assert!(DatabaseHeader::from_page(&page).is_err());
+    }
+
+    #[test]
+    fn largest_page_count_is_accepted() {
+        let header = DatabaseHeader {
+            page_count: u32::MAX,
+            first_free: Some(PageId(u32::MAX - 1)),
+            catalog_root: None,
+        };
+        assert_eq!(
+            DatabaseHeader::from_page(&header.to_page()).unwrap(),
+            header
+        );
+    }
+
+    #[test]
+    fn nonzero_reserved_area_is_rejected() {
+        for at in [RESERVED_FROM, 1000, crate::PAGE_CONTENT_SIZE - 1] {
+            let mut page = DatabaseHeader::new().to_page();
+            page.content_mut()[at] = 1;
+            let err = DatabaseHeader::from_page(&page).unwrap_err();
+            assert!(err.to_string().contains("reserved bytes"), "{err}");
+        }
+    }
+
+    #[test]
+    fn catalog_root_outside_file_is_rejected() {
+        let mut page = DatabaseHeader::new().to_page();
+        put_u32(page.content_mut(), CATALOG_ROOT_AT, 1);
+        assert!(DatabaseHeader::from_page(&page).is_err());
     }
 
     #[test]

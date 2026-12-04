@@ -192,6 +192,127 @@ fn non_rustdb_files_are_rejected() {
     assert_corrupt(DiskManager::open(&zeros), "checksum mismatch");
 }
 
+// ---- Added in the Phase 2 audit ----
+
+/// Changes bytes inside page `id` and stores a correct checksum again, so the damage
+/// gets past the checksum and must be caught by the header checks.
+fn damage_with_valid_checksum(path: &Path, id: u32, at: usize, bytes: &[u8]) {
+    let mut file = std::fs::read(path).unwrap();
+    let start = id as usize * PAGE_SIZE;
+    let page = &mut file[start..start + PAGE_SIZE];
+    page[at..at + bytes.len()].copy_from_slice(bytes);
+    page[0..4].fill(0);
+    let sum = rustdb_storage::crc32::checksum(page);
+    page[0..4].copy_from_slice(&sum.to_le_bytes());
+    std::fs::write(path, &file).unwrap();
+}
+
+#[test]
+fn invalid_page_headers_with_valid_checksums_are_rejected() {
+    let cases: [(&str, u32, usize, &[u8], &str); 6] = [
+        ("unknown page type", 1, 8, &[9], "unknown page type 9"),
+        ("reserved byte set", 1, 12, &[1], "reserved header bytes"),
+        ("header type on a data page", 1, 8, &[1], "only page 0"),
+        (
+            "newer format version",
+            0,
+            32,
+            &[2, 0, 0, 0],
+            "unsupported file format version 2",
+        ),
+        (
+            "other page size",
+            0,
+            36,
+            &[0, 32, 0, 0],
+            "unsupported page size 8192",
+        ),
+        (
+            "free list past the end",
+            0,
+            44,
+            &[50, 0, 0, 0],
+            "first free page is page 50",
+        ),
+    ];
+    for (case, page, at, bytes, expected) in cases {
+        let dir = TempDir::new();
+        let path = dir.file("a.rdb");
+        build_db(&path, 2);
+        damage_with_valid_checksum(&path, page, at, bytes);
+        let result = DiskManager::open(&path).and_then(|mut d| d.read_page(PageId(1)));
+        match result {
+            Err(Error::Corrupt(msg)) => assert!(msg.contains(expected), "{case}: {msg}"),
+            other => panic!("{case}: expected Corrupt, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn page_lsn_survives_restart() {
+    let dir = TempDir::new();
+    let path = dir.file("a.rdb");
+    let ids = build_db(&path, 2);
+    {
+        let mut pool = BufferPool::open(&path, 4).unwrap();
+        pool.write(ids[1], |p| p.set_lsn(u64::MAX - 7)).unwrap();
+        pool.close().unwrap();
+    }
+    let mut pool = BufferPool::open(&path, 4).unwrap();
+    assert_eq!(pool.read(ids[0], |p| p.lsn()).unwrap(), 0);
+    assert_eq!(pool.read(ids[1], |p| p.lsn()).unwrap(), u64::MAX - 7);
+}
+
+#[test]
+fn database_is_locked_while_open() {
+    let dir = TempDir::new();
+    let path = dir.file("a.rdb");
+    build_db(&path, 1);
+    let pool = BufferPool::open(&path, 4).unwrap();
+    assert!(matches!(DiskManager::open(&path), Err(Error::Locked(_))));
+    assert!(matches!(BufferPool::open(&path, 4), Err(Error::Locked(_))));
+    pool.close().unwrap();
+    BufferPool::open(&path, 4).unwrap();
+}
+
+#[test]
+fn free_list_and_counts_survive_many_restarts() {
+    let dir = TempDir::new();
+    let path = dir.file("a.rdb");
+    build_db(&path, 0);
+    let mut live: Vec<PageId> = Vec::new();
+    for round in 0..10u32 {
+        let mut pool = BufferPool::open(&path, 2).unwrap();
+        for _ in 0..5 {
+            let id = pool.allocate(PageType::Table).unwrap();
+            assert!(
+                !live.contains(&id),
+                "round {round}: {id} reused while in use"
+            );
+            pool.write(id, |p| p.content_mut()[0] = round as u8)
+                .unwrap();
+            live.push(id);
+        }
+        for _ in 0..2 {
+            let id = live.remove(round as usize % live.len());
+            pool.free(id).unwrap();
+        }
+        let report = pool.verify().unwrap();
+        assert_eq!(
+            report.pages_by_type[&PageType::Table] as usize,
+            live.len(),
+            "round {round}"
+        );
+        assert_eq!(
+            report.page_count,
+            1 + live.len() as u32 + report.free_list_length,
+            "round {round}: every page is in use or on the free list"
+        );
+        assert!(report.orphaned_free_pages.is_empty());
+        pool.close().unwrap();
+    }
+}
+
 #[test]
 fn missing_file_is_an_io_error() {
     let dir = TempDir::new();

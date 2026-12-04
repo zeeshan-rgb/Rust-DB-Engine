@@ -15,6 +15,8 @@ pub mod header;
 pub mod page;
 
 #[cfg(test)]
+mod crash_tests;
+#[cfg(test)]
 pub(crate) mod testutil;
 
 pub use buffer::{BufferPool, BufferStats};

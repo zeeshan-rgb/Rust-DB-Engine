@@ -7,8 +7,11 @@
 //! | 0      | 4    | CRC-32 checksum               |
 //! | 4      | 4    | page number                   |
 //! | 8      | 1    | page type                     |
-//! | 9      | 7    | reserved, zero                |
-//! | 16     | 8    | log sequence number (Phase 6) |
+//! | 9      | 7    | reserved, must be zero        |
+//! | 16     | 8    | Page LSN                      |
+//!
+//! All integers are little-endian. The checksum covers all 4096 bytes, with the
+//! checksum field itself counted as four zero bytes.
 
 use std::fmt;
 
@@ -20,7 +23,18 @@ use crate::crc32::Crc32;
 const OFFSET_CHECKSUM: usize = 0;
 const OFFSET_PAGE_ID: usize = 4;
 const OFFSET_PAGE_TYPE: usize = 8;
+const OFFSET_RESERVED: usize = 9;
+const RESERVED_LEN: usize = 7;
 const OFFSET_LSN: usize = 16;
+
+/// Log sequence number: the position of a record in the write-ahead log (Phase 6).
+///
+/// The **Page LSN** stored in every page header is the LSN of the last logged change
+/// applied to that page. `0` means "no logged change yet"; real LSNs start at 1 and
+/// only ever increase. Recovery replays a log record on a page only if the record's
+/// LSN is greater than the Page LSN, which makes replay safe to repeat.
+/// See docs/RUSTDB_STORAGE_FORMAT.md, "Page LSN".
+pub type Lsn = u64;
 
 /// Page number within the database file. Page 0 is the database header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -105,6 +119,14 @@ impl Page {
                 "page {expected_id}: unknown page type {type_byte}"
             )));
         }
+        if bytes[OFFSET_RESERVED..OFFSET_RESERVED + RESERVED_LEN]
+            .iter()
+            .any(|&b| b != 0)
+        {
+            return Err(Error::Corrupt(format!(
+                "page {expected_id}: reserved header bytes are not zero"
+            )));
+        }
         Ok(Page {
             id: expected_id,
             bytes,
@@ -120,16 +142,30 @@ impl Page {
         PageType::from_byte(self.bytes[OFFSET_PAGE_TYPE]).expect("page type checked on load")
     }
 
-    pub fn set_page_type(&mut self, page_type: PageType) {
+    /// Changes the type of a data page (`Metadata` or `Table`).
+    ///
+    /// `Header` and `Free` are refused: page 0 and the free list are managed only by
+    /// the [`DiskManager`](crate::DiskManager), and setting them by hand would break
+    /// the free list.
+    pub fn set_page_type(&mut self, page_type: PageType) -> Result<()> {
+        if matches!(page_type, PageType::Header | PageType::Free) {
+            return Err(Error::InvalidInput(format!(
+                "page {}: type {page_type:?} is managed by the storage engine",
+                self.id
+            )));
+        }
         self.bytes[OFFSET_PAGE_TYPE] = page_type as u8;
+        Ok(())
     }
 
-    /// Log sequence number of the last change (always 0 until Phase 6).
-    pub fn lsn(&self) -> u64 {
+    /// The Page LSN: LSN of the last logged change to this page (see [`Lsn`]).
+    /// Always 0 until the write-ahead log exists (Phase 6).
+    pub fn lsn(&self) -> Lsn {
         get_u64(&self.bytes[..], OFFSET_LSN)
     }
 
-    pub fn set_lsn(&mut self, lsn: u64) {
+    /// Sets the Page LSN. Phase 6 calls this when a change is logged.
+    pub fn set_lsn(&mut self, lsn: Lsn) {
         put_u64(&mut self.bytes[..], OFFSET_LSN, lsn);
     }
 
@@ -231,6 +267,80 @@ mod tests {
         let mut page = Page::new(PageId(5), PageType::Table);
         let err = Page::from_bytes(PageId(6), sealed_bytes(&mut page)).unwrap_err();
         assert!(err.to_string().contains("says it is page 5"), "{err}");
+    }
+
+    #[test]
+    fn nonzero_reserved_bytes_are_rejected() {
+        for at in OFFSET_RESERVED..OFFSET_RESERVED + RESERVED_LEN {
+            let mut page = Page::new(PageId(2), PageType::Table);
+            page.bytes[at] = 1;
+            let err = Page::from_bytes(PageId(2), sealed_bytes(&mut page)).unwrap_err();
+            assert!(err.to_string().contains("reserved header bytes"), "{err}");
+        }
+    }
+
+    #[test]
+    fn page_type_zero_is_rejected() {
+        let mut page = Page::new(PageId(2), PageType::Table);
+        page.bytes[OFFSET_PAGE_TYPE] = 0;
+        let err = Page::from_bytes(PageId(2), sealed_bytes(&mut page)).unwrap_err();
+        assert!(err.to_string().contains("unknown page type 0"), "{err}");
+    }
+
+    #[test]
+    fn page_type_identifiers_are_fixed() {
+        // These numbers are part of the file format and must never change.
+        assert_eq!(PageType::Header as u8, 1);
+        assert_eq!(PageType::Metadata as u8, 2);
+        assert_eq!(PageType::Table as u8, 3);
+        assert_eq!(PageType::Free as u8, 4);
+        for b in 0..=255u8 {
+            if let Some(t) = PageType::from_byte(b) {
+                assert_eq!(t as u8, b);
+            }
+        }
+    }
+
+    #[test]
+    fn lsn_is_little_endian_at_offset_16_and_checksummed() {
+        let mut page = Page::new(PageId(4), PageType::Table);
+        page.set_lsn(0x0102_0304_0506_0708);
+        let mut bytes = sealed_bytes(&mut page);
+        assert_eq!(&bytes[16..24], &[8, 7, 6, 5, 4, 3, 2, 1]);
+        let loaded = Page::from_bytes(PageId(4), bytes.clone()).unwrap();
+        assert_eq!(loaded.lsn(), 0x0102_0304_0506_0708);
+        bytes[20] ^= 0x01;
+        let err = Page::from_bytes(PageId(4), bytes).unwrap_err();
+        assert!(err.to_string().contains("checksum mismatch"), "{err}");
+    }
+
+    #[test]
+    fn header_fields_are_at_documented_offsets() {
+        let mut page = Page::new(PageId(0x0A0B_0C0D), PageType::Metadata);
+        let bytes = sealed_bytes(&mut page);
+        assert_eq!(&bytes[4..8], &[0x0D, 0x0C, 0x0B, 0x0A]);
+        assert_eq!(bytes[8], PageType::Metadata as u8);
+        let stored = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let mut zeroed = bytes.clone();
+        zeroed[0..4].fill(0);
+        assert_eq!(stored, crate::crc32::checksum(&zeroed[..]));
+    }
+
+    #[test]
+    fn set_page_type_refuses_managed_types() {
+        let mut page = Page::new(PageId(2), PageType::Table);
+        assert!(page.set_page_type(PageType::Free).is_err());
+        assert!(page.set_page_type(PageType::Header).is_err());
+        page.set_page_type(PageType::Metadata).unwrap();
+        assert_eq!(page.page_type(), PageType::Metadata);
+    }
+
+    #[test]
+    fn largest_page_id_offset_does_not_overflow() {
+        assert_eq!(
+            PageId(u32::MAX).file_offset(),
+            u32::MAX as u64 * PAGE_SIZE as u64
+        );
     }
 
     #[test]

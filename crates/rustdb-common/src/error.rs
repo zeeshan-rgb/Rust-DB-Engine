@@ -16,6 +16,8 @@ pub enum Error {
     Corrupt(String),
     /// The caller asked for something invalid (unknown page, bad argument...).
     InvalidInput(String),
+    /// The database file is already open by another handle or process.
+    Locked(String),
     /// The feature exists in the roadmap but is not built yet.
     NotImplemented(&'static str),
 }
@@ -26,6 +28,7 @@ impl fmt::Display for Error {
             Error::Io(e) => write!(f, "I/O error: {e}"),
             Error::Corrupt(msg) => write!(f, "database corrupt: {msg}"),
             Error::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
+            Error::Locked(msg) => write!(f, "database locked: {msg}"),
             Error::NotImplemented(what) => write!(f, "not implemented yet: {what}"),
         }
     }

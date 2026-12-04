@@ -48,8 +48,8 @@ other tools. Implemented in about 30 lines with a lookup table built at compile 
   holds the next one (0 ends the list, since page 0 can never be free).
 - `allocate_page` reuses the first free page if there is one, otherwise grows the file.
 - `free_page` refuses page 0, pages past the end and pages that are already free.
-- `verify` reads every page and checks that the free list and the pages marked free agree
-  and that the list has no loop.
+- `verify` reads every page, checks the free list (every entry is a Free page, inside
+  the file, visited once) and reports Free pages missing from the list as orphans.
 
 ### 5. `BufferPool`
 
@@ -62,16 +62,55 @@ other tools. Implemented in about 30 lines with a lookup table built at compile 
 
   This avoids "pinning" for now. Pinning is needed once several threads share the pool
   (Phase 7).
-- `flush` writes all changed pages and calls `fsync`. `close` flushes; dropping the pool
+- `flush` writes all changed pages and calls `fsync`.
+  Changed pages reach the file only through eviction, `flush`, `close` and drop. `close` flushes; dropping the pool
   also flushes, but cannot report errors, so callers should use `close`.
 - Choosing the least recently used page is a linear scan. That is fine for hundreds of
   pages; a faster structure can replace it after benchmarks in Phase 5.
 
+## Rules added by the Phase 2 audit
+
+- **File lock:** `create` and `open` take an exclusive OS lock; a second handle gets a
+  `Locked` error. Two caches on one file would silently overwrite each other.
+- **Page 0 is not cached.** `BufferPool::read(0)` is refused; use `BufferPool::header()`,
+  which is always current.
+- **Free pages cannot be used.** Reading or writing a free page through the pool is
+  refused (use after free). `DiskManager::write_page` refuses Header and Free pages,
+  and `Page::set_page_type` refuses those two types.
+- **Eviction before allocation.** `BufferPool::allocate` makes room in the cache before
+  allocating on disk, so a failed eviction cannot lose an allocated page.
+- **Failed writes leave state consistent.** The in-memory header changes only after its
+  write succeeded; a failed eviction evicts nothing; a failed flush keeps unwritten
+  pages marked changed so a retry writes only those.
+- **Write order** for two-page operations is chosen so a process crash leaves at worst an
+  orphaned free page (see the format document, §8).
+
+## Crash behaviour
+
+Tested with a test-only fault switch in the disk manager (`src/crash_tests.rs`) that makes
+page writes fail after N writes, optionally leaving half a page (a torn write).
+
+| Situation | Result |
+|-----------|--------|
+| Process stops between the two writes of allocate or free | File opens; `verify` reports at most one orphaned free page; no page is handed out twice; other data intact. |
+| Process stops between the page and header write of a growing allocation | File opens; the extra page is removed. |
+| Torn data page | Detected by checksum when read; other pages unaffected. |
+| Torn header at a 512-byte sector boundary | Old or new header, both complete (all fields sit in the first sector). |
+| Header torn inside its first sector | File cannot be opened (`page 0: checksum mismatch`). **Unsupported until Phase 6.** |
+| Process stops during a buffer pool flush | Each page is wholly old or wholly new; pages can disagree with each other. **Unsupported until Phase 6** (needs the log). |
+| Power loss / OS crash | Unsynced writes can be lost or reordered. **Unsupported until Phase 6.** |
+
 ## Known limitations in Phase 2 (fixed by the WAL in Phase 6)
 
-- No crash safety. A crash in the middle of a write can leave a damaged file; RustDB
-  detects the damage on the next open or read but cannot repair it.
+- No atomicity across pages: a crash during a flush can leave some pages updated and
+  others not. Phase 3 structures that span pages are exposed to this until Phase 6.
+- No power-loss safety: only `flush`, `close` and `create` call fsync.
+- Page 0 has a single copy; damage inside its first sector cannot be repaired.
+- Orphaned free pages are reported but not reclaimed (repair command planned for Phase 11).
 - Single-threaded: one `BufferPool` per file, used from one thread.
+
+See [PHASE6_RECOVERY_COMPATIBILITY.md](PHASE6_RECOVERY_COMPATIBILITY.md) for how Phase 6
+will add transactions without uncommitted changes reaching the file.
 
 ## Acceptance (from RUSTDB_TEST_PLAN.md)
 
