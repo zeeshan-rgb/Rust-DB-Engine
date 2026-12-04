@@ -5,18 +5,22 @@ SQL engine, indexes and transactions.
 
 [![CI](https://github.com/zeeshan-rgb/Rust-DB-Engine/actions/workflows/ci.yml/badge.svg)](https://github.com/zeeshan-rgb/Rust-DB-Engine/actions/workflows/ci.yml)
 
-Status: **Phase 1 (project foundation) complete**. Phase 2, the storage engine, is next.
-Nothing stores data yet.
+Status: **Phase 2 (storage engine) built, awaiting approval**. RustDB can store pages
+in its own file format and detect damage. Tables and SQL come in Phases 3 and 4.
 
 ## Build and test
 
     cargo build
     cargo test --workspace
     cargo run -p rustdb-cli -- --version
+    cargo run -p rustdb-cli -- create company.rdb
+    cargo run -p rustdb-cli -- info company.rdb
+    cargo run -p rustdb-cli -- check company.rdb
 
 ## Layout
 
     crates/rustdb-common   errors, logging, shared constants
+    crates/rustdb-storage  pages, database file, free pages, buffer pool
     crates/rustdb-cli      the `rustdb` program
     docs/                  architecture, requirements, file format, SQL, roadmap, test plan
 

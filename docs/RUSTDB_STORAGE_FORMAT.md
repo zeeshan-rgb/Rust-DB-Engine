@@ -50,3 +50,8 @@ is (page number, slot number).
 ## Opening a file
 
 Reject the file if the magic bytes, version, page size, length or any checksum read is wrong.
+Every page read is also rejected if its stored page number differs from its position in
+the file, or if its page type is unknown.
+
+Implemented in `crates/rustdb-storage` (Phase 2); see
+[phase2/STORAGE_ENGINE_DESIGN.md](phase2/STORAGE_ENGINE_DESIGN.md).

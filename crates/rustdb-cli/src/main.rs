@@ -1,11 +1,18 @@
-//! `rustdb` command-line program. Phase 1 only knows `--version` and `--help`.
+//! `rustdb` command-line program.
 
 use std::process::ExitCode;
+
+use rustdb_storage::{DiskManager, PageType};
 
 const HELP: &str = "\
 RustDB - a relational database written in Rust
 
-Usage: rustdb [OPTIONS]
+Usage: rustdb <COMMAND>
+
+Commands:
+  create <FILE>   Create a new, empty database file
+  info <FILE>     Show the database header
+  check <FILE>    Read every page and report damage
 
 Options:
   -V, --version   Print version information
@@ -18,14 +25,28 @@ Set RUSTDB_LOG=1 to print debug logs.";
 enum Action {
     Version,
     Help,
+    Create(String),
+    Info(String),
+    Check(String),
     Unknown(String),
 }
 
 fn parse_args(args: &[String]) -> Action {
-    match args.first().map(String::as_str) {
-        None | Some("-h") | Some("--help") => Action::Help,
-        Some("-V") | Some("--version") => Action::Version,
-        Some(other) => Action::Unknown(other.to_string()),
+    let first = args.first().map(String::as_str);
+    let file = args.get(1).cloned();
+    if args.len() > 2 {
+        return Action::Unknown(args[2].clone());
+    }
+    match (first, file) {
+        (None, _) | (Some("-h" | "--help"), None) => Action::Help,
+        (Some("-V" | "--version"), None) => Action::Version,
+        (Some("create"), Some(f)) => Action::Create(f),
+        (Some("info"), Some(f)) => Action::Info(f),
+        (Some("check"), Some(f)) => Action::Check(f),
+        (Some(cmd @ ("create" | "info" | "check")), None) => {
+            Action::Unknown(format!("{cmd} (missing FILE)"))
+        }
+        (Some(other), _) => Action::Unknown(other.to_string()),
     }
 }
 
@@ -38,22 +59,57 @@ fn version_line() -> String {
     )
 }
 
+fn page_or_none(page: Option<rustdb_storage::PageId>) -> String {
+    page.map_or_else(|| "none".to_string(), |p| p.to_string())
+}
+
+fn run(action: Action) -> rustdb_common::Result<()> {
+    match action {
+        Action::Version => println!("{}", version_line()),
+        Action::Help => println!("{HELP}"),
+        Action::Create(file) => {
+            DiskManager::create(&file)?;
+            println!("created {file}");
+        }
+        Action::Info(file) => {
+            let disk = DiskManager::open(&file)?;
+            let h = disk.header();
+            println!("file:           {file}");
+            println!("format version: {}", rustdb_common::FORMAT_VERSION);
+            println!("page size:      {} bytes", rustdb_common::PAGE_SIZE);
+            println!("pages:          {}", h.page_count);
+            println!("first free:     {}", page_or_none(h.first_free));
+            println!("catalog root:   {}", page_or_none(h.catalog_root));
+        }
+        Action::Check(file) => {
+            let report = DiskManager::open(&file)?.verify()?;
+            let count = |t| report.pages_by_type.get(&t).copied().unwrap_or(0);
+            println!("{file}: OK");
+            println!("pages:     {}", report.page_count);
+            println!("metadata:  {}", count(PageType::Metadata));
+            println!("table:     {}", count(PageType::Table));
+            println!("free:      {}", report.free_list_length);
+        }
+        Action::Unknown(_) => unreachable!("handled in main"),
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     rustdb_common::debug!("arguments: {:?}", args);
     match parse_args(&args) {
-        Action::Version => {
-            println!("{}", version_line());
-            ExitCode::SUCCESS
-        }
-        Action::Help => {
-            println!("{HELP}");
-            ExitCode::SUCCESS
-        }
         Action::Unknown(arg) => {
             eprintln!("rustdb: unknown argument '{arg}'\n\n{HELP}");
             ExitCode::from(2)
         }
+        action => match run(action) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("rustdb: {e}");
+                ExitCode::FAILURE
+            }
+        },
     }
 }
 
@@ -82,6 +138,31 @@ mod tests {
             parse_args(&args(&["--bogus"])),
             Action::Unknown("--bogus".into())
         );
+    }
+
+    #[test]
+    fn file_commands() {
+        assert_eq!(
+            parse_args(&args(&["create", "a.rdb"])),
+            Action::Create("a.rdb".into())
+        );
+        assert_eq!(
+            parse_args(&args(&["info", "a.rdb"])),
+            Action::Info("a.rdb".into())
+        );
+        assert_eq!(
+            parse_args(&args(&["check", "a.rdb"])),
+            Action::Check("a.rdb".into())
+        );
+    }
+
+    #[test]
+    fn missing_or_extra_arguments_are_reported() {
+        assert!(matches!(parse_args(&args(&["create"])), Action::Unknown(_)));
+        assert!(matches!(
+            parse_args(&args(&["info", "a.rdb", "b.rdb"])),
+            Action::Unknown(_)
+        ));
     }
 
     #[test]

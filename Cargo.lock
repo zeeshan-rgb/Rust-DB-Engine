@@ -7,8 +7,16 @@ name = "rustdb-cli"
 version = "0.0.1"
 dependencies = [
  "rustdb-common",
+ "rustdb-storage",
 ]
 
 [[package]]
 name = "rustdb-common"
 version = "0.0.1"
+
+[[package]]
+name = "rustdb-storage"
+version = "0.0.1"
+dependencies = [
+ "rustdb-common",
+]

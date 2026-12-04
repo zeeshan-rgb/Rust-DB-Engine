@@ -7,7 +7,7 @@ documentation, approval. A phase starts only after the previous one is approved.
 |-------|--------------------------------------|-----------|-------------|
 | 0     | Rust preparation                     | 1         | Owner       |
 | 1     | Project foundation                   | 1         | Done        |
-| 2     | Storage engine                       | 1         | Next        |
+| 2     | Storage engine                       | 1         | Built, awaiting approval |
 | 3     | Records and catalog                  | 1         | Not started |
 | 4     | SQL query engine                     | 1 (v0.1)  | Not started |
 | 5     | Indexing                             | 2         | Not started |
@@ -35,6 +35,24 @@ documentation, approval. A phase starts only after the previous one is approved.
 - [x] Design decisions approved (page header, CREATE DATABASE, recovery log, licence)
 
 Phase 1 complete on 2026-12-04.
+
+## Phase 2 checklist
+
+Design: [phase2/STORAGE_ENGINE_DESIGN.md](phase2/STORAGE_ENGINE_DESIGN.md). Crate: `rustdb-storage`.
+
+- [x] Database file creation (`DiskManager::create`, refuses to overwrite)
+- [x] Database file header (page 0: magic, version, page size, page count, free list, catalog root)
+- [x] Page management with 24-byte page headers
+- [x] Page allocation (reuses free pages, otherwise grows the file)
+- [x] Page reading and writing
+- [x] Serialization of headers and pages (little-endian helpers)
+- [x] Free-page management (linked free list, double-free check)
+- [x] Buffer pool (least recently used eviction, writes changed pages back)
+- [x] Page integrity checks (CRC-32 per page, page number check, `verify`)
+- [x] CLI: `rustdb create`, `rustdb info`, `rustdb check`
+- [x] Acceptance tests: write, close, reopen, read the same data; damaged header,
+      damaged page, misplaced page, truncated and foreign files are rejected
+- [ ] Phase approval (owner)
 
 ## First real milestone
 

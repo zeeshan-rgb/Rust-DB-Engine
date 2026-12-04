@@ -13,3 +13,4 @@ path = "src/main.rs"
 
 [dependencies]
 rustdb-common.workspace = true
+rustdb-storage.workspace = true
