@@ -172,7 +172,7 @@ assumptions, not engine bugs, and both are fixed:
 
 ## 8. Phase 2 completion recommendation
 
-**Recommendation: approve Phase 2 as complete.**
+**Recommendation: approve Phase 2 as complete.** Approved by the owner on 2026-12-04.
 
 - All Phase 2 acceptance criteria pass: write, close, reopen and read the same data;
   damaged headers, damaged pages, misplaced pages, truncated files and foreign files are

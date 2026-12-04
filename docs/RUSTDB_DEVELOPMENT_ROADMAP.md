@@ -7,8 +7,8 @@ documentation, approval. A phase starts only after the previous one is approved.
 |-------|--------------------------------------|-----------|-------------|
 | 0     | Rust preparation                     | 1         | Owner       |
 | 1     | Project foundation                   | 1         | Done        |
-| 2     | Storage engine                       | 1         | Built, awaiting approval |
-| 3     | Records and catalog                  | 1         | Not started |
+| 2     | Storage engine                       | 1         | Done        |
+| 3     | Records and catalog                  | 1         | Next        |
 | 4     | SQL query engine                     | 1 (v0.1)  | Not started |
 | 5     | Indexing                             | 2         | Not started |
 | 6     | WAL and crash recovery               | 2         | Not started |
@@ -54,7 +54,9 @@ Design: [phase2/STORAGE_ENGINE_DESIGN.md](phase2/STORAGE_ENGINE_DESIGN.md). Crat
       damaged page, misplaced page, truncated and foreign files are rejected
 - [x] Audit and hardening: [phase2/PHASE2_AUDIT_REPORT.md](phase2/PHASE2_AUDIT_REPORT.md)
       (8 defects fixed, 48 tests added, crash simulation, Page LSN and Phase 6 design)
-- [ ] Phase approval (owner)
+- [x] Phase approval (owner), 2026-12-04
+
+Phase 2 complete on 2026-12-04.
 
 ## First real milestone
 

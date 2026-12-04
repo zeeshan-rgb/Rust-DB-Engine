@@ -5,8 +5,8 @@ SQL engine, indexes and transactions.
 
 [![CI](https://github.com/zeeshan-rgb/Rust-DB-Engine/actions/workflows/ci.yml/badge.svg)](https://github.com/zeeshan-rgb/Rust-DB-Engine/actions/workflows/ci.yml)
 
-Status: **Phase 2 (storage engine) built, awaiting approval**. RustDB can store pages
-in its own file format and detect damage. Tables and SQL come in Phases 3 and 4.
+Status: **Phase 2 (storage engine) complete**. RustDB can store pages in its own file
+format and detect damage. Phase 3 (records and catalog) is next; SQL comes in Phase 4.
 
 ## Build and test
 
