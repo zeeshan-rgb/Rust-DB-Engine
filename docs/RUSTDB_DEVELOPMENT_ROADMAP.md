@@ -8,7 +8,7 @@ documentation, approval. A phase starts only after the previous one is approved.
 | 0     | Rust preparation                     | 1         | Owner       |
 | 1     | Project foundation                   | 1         | Done        |
 | 2     | Storage engine                       | 1         | Done        |
-| 3     | Records and catalog                  | 1         | Next        |
+| 3     | Records and catalog                  | 1         | Design in review |
 | 4     | SQL query engine                     | 1 (v0.1)  | Not started |
 | 5     | Indexing                             | 2         | Not started |
 | 6     | WAL and crash recovery               | 2         | Not started |
@@ -57,6 +57,22 @@ Design: [phase2/STORAGE_ENGINE_DESIGN.md](phase2/STORAGE_ENGINE_DESIGN.md). Crat
 - [x] Phase approval (owner), 2026-12-04
 
 Phase 2 complete on 2026-12-04.
+
+## Phase 3 checklist
+
+Design: [phase3/RECORDS_AND_CATALOG_DESIGN.md](phase3/RECORDS_AND_CATALOG_DESIGN.md).
+Crate: `rustdb-catalog`.
+
+- [x] Design note drafted
+- [ ] Design decisions D1–D4 approved (owner)
+- [ ] Data types and values
+- [ ] Row serialization and deserialization
+- [ ] Slotted pages
+- [ ] Table heap: insert, get, update, delete, scan; row identifiers
+- [ ] Catalog: create, drop, list tables; persisted
+- [ ] `Database` API and `rustdb tables` command
+- [ ] Acceptance: thousands of rows in several tables survive a restart
+- [ ] Phase approval (owner)
 
 ## First real milestone
 
