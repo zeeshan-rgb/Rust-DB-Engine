@@ -5,7 +5,7 @@ SQL engine, indexes and transactions.
 
 [![CI](https://github.com/zeeshan-rgb/Rust-DB-Engine/actions/workflows/ci.yml/badge.svg)](https://github.com/zeeshan-rgb/Rust-DB-Engine/actions/workflows/ci.yml)
 
-Status: **Phase 3 (records and catalog) built, awaiting approval**. RustDB stores tables
+Status: **Phase 3 (records and catalog) complete**. RustDB stores tables
 and rows in its own file format, keeps them across restarts and detects damage. SQL comes
 in Phase 4; until then tables are used through the `rustdb_catalog::Database` Rust API.
 

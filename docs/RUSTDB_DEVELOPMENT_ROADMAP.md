@@ -8,7 +8,7 @@ documentation, approval. A phase starts only after the previous one is approved.
 | 0     | Rust preparation                     | 1         | Owner       |
 | 1     | Project foundation                   | 1         | Done        |
 | 2     | Storage engine                       | 1         | Done        |
-| 3     | Records and catalog                  | 1         | Built, awaiting approval |
+| 3     | Records and catalog                  | 1         | Done        |
 | 4     | SQL query engine                     | 1 (v0.1)  | Not started |
 | 5     | Indexing                             | 2         | Not started |
 | 6     | WAL and crash recovery               | 2         | Not started |
@@ -78,7 +78,9 @@ Crate: `rustdb-catalog`.
       [phase3/PHASE3_HARDENING_REPORT.md](phase3/PHASE3_HARDENING_REPORT.md)
       (row-id generations, PRIMARY KEY uniqueness, catalog size limit, adding nullable
       columns, full slotted-page validation, chain checks, `check_tables`, `table_stats`)
-- [ ] Phase approval (owner)
+- [x] Phase approval (owner), 2026-12-06
+
+Phase 3 complete on 2026-12-06.
 
 Not in Phase 3 (by decision): rows larger than one page, reusing free space across
 pages, crash atomicity (Phase 6), snapshot isolation for scans (Phase 7), indexed
