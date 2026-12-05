@@ -1,7 +1,7 @@
 # Phase 4b, part 1 — GROUP BY and Aggregates: Design Note
 
-Status: **draft, waiting for the owner's decisions** (§9). No code until they are
-approved.
+Status: **approved** by the owner on 2026-12-06: all eight recommendations in §9,
+option (a) each.
 
 Phase 4b adds SQL in three separately approved parts: (1) GROUP BY and aggregates,
 (2) JOIN, (3) subqueries. This note covers part 1 only. It builds on Phase 4
@@ -148,7 +148,7 @@ select-list alias.
 - **Acceptance:** grouped queries over the 9,000-row CLI acceptance data, with results
   computed in Rust.
 
-## 9. Decisions
+## 9. Decisions (approved 2026-12-06: all eight, option (a))
 
 | # | Decision | Options | Recommendation |
 |---|----------|---------|----------------|

@@ -56,12 +56,16 @@ pub enum TypeName {
     Boolean,
 }
 
-/// `SELECT items FROM from [WHERE filter] [ORDER BY ...] [LIMIT n]`.
+/// `SELECT items FROM from [WHERE filter] [GROUP BY ...] [HAVING having]
+/// [ORDER BY ...] [LIMIT n]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Select {
     pub items: Vec<SelectItem>,
     pub from: String,
     pub filter: Option<Expr>,
+    /// Column names (Phase 4b decision D6: names only, not expressions).
+    pub group_by: Vec<String>,
+    pub having: Option<Expr>,
     pub order_by: Vec<OrderBy>,
     pub limit: Option<u64>,
 }
@@ -101,6 +105,22 @@ pub enum Expr {
         expr: Box<Expr>,
         negated: bool,
     },
+    /// A function call, `name(args)`, such as `COUNT(*)` or `SUM(age)`. Function
+    /// names are not reserved words (Phase 4b decision D3); `name` is lower case.
+    /// Which functions exist, and where they may be used, is the binder's business.
+    Call {
+        name: String,
+        args: CallArgs,
+    },
+}
+
+/// The arguments of a function call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallArgs {
+    /// `(*)`, as in `COUNT(*)`.
+    Star,
+    /// `(a, b, ...)`, possibly empty.
+    List(Vec<Expr>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,7 +202,7 @@ impl Expr {
     /// Binding strength of the expression's outermost operator.
     pub fn precedence(&self) -> u8 {
         match self {
-            Expr::Literal(_) | Expr::Column(_) => ATOM,
+            Expr::Literal(_) | Expr::Column(_) | Expr::Call { .. } => ATOM,
             Expr::Unary {
                 op: UnaryOp::Not, ..
             } => NOT,
@@ -255,6 +275,16 @@ impl fmt::Display for Expr {
             Expr::IsNull { expr, negated } => {
                 sub(f, expr, expr.precedence() <= COMPARISON)?;
                 f.write_str(if *negated { " IS NOT NULL" } else { " IS NULL" })
+            }
+            // Upper case, as SQL is usually written: `COUNT(*)`, `SUM(age)`. This
+            // text also names an unnamed SELECT column.
+            Expr::Call { name, args } => {
+                write!(f, "{}(", name.to_ascii_uppercase())?;
+                match args {
+                    CallArgs::Star => f.write_str("*")?,
+                    CallArgs::List(args) => list(f, args)?,
+                }
+                f.write_str(")")
             }
         }
     }
@@ -335,6 +365,13 @@ impl fmt::Display for Select {
         write!(f, " FROM {}", self.from)?;
         if let Some(filter) = &self.filter {
             write!(f, " WHERE {filter}")?;
+        }
+        if !self.group_by.is_empty() {
+            f.write_str(" GROUP BY ")?;
+            list(f, &self.group_by)?;
+        }
+        if let Some(having) = &self.having {
+            write!(f, " HAVING {having}")?;
         }
         if !self.order_by.is_empty() {
             f.write_str(" ORDER BY ")?;

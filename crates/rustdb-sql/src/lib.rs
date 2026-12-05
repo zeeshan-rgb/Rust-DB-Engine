@@ -15,7 +15,8 @@ pub mod parser;
 pub mod token;
 
 pub use ast::{
-    BinaryOp, ColumnDef, Expr, Literal, OrderBy, Select, SelectItem, Statement, TypeName, UnaryOp,
+    BinaryOp, CallArgs, ColumnDef, Expr, Literal, OrderBy, Select, SelectItem, Statement, TypeName,
+    UnaryOp,
 };
 pub use lexer::tokenize;
 pub use parser::{parse, parse_expression};

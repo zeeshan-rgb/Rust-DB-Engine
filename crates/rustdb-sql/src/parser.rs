@@ -11,7 +11,8 @@
 //! additive   := term ((+ | -) term)*
 //! term       := unary ((* | /) unary)*
 //! unary      := - unary | primary
-//! primary    := literal | name | ( or )
+//! primary    := literal | name | call | ( or )
+//! call       := name ( * ) | name ( [or (, or)*] )
 //! ```
 //!
 //! Comparisons do not chain: `a = b = c` is an error, not `(a = b) = c`.
@@ -20,7 +21,8 @@
 use rustdb_common::{Error, Result};
 
 use crate::ast::{
-    BinaryOp, ColumnDef, Expr, Literal, OrderBy, Select, SelectItem, Statement, TypeName, UnaryOp,
+    BinaryOp, CallArgs, ColumnDef, Expr, Literal, OrderBy, Select, SelectItem, Statement, TypeName,
+    UnaryOp,
 };
 use crate::lexer::tokenize;
 use crate::token::{Keyword, Pos, Token, TokenKind};
@@ -315,6 +317,16 @@ impl Parser {
         self.expect_keyword(Keyword::From)?;
         let from = self.name("table name")?;
         let filter = self.where_clause()?;
+        let mut group_by = Vec::new();
+        if self.eat_keyword(Keyword::Group) {
+            self.expect_keyword(Keyword::By)?;
+            group_by = self.comma_list(|p| p.name("column name"))?;
+        }
+        let having = if self.eat_keyword(Keyword::Having) {
+            Some(self.expr()?)
+        } else {
+            None
+        };
         let mut order_by = Vec::new();
         if self.eat_keyword(Keyword::Order) {
             self.expect_keyword(Keyword::By)?;
@@ -344,6 +356,8 @@ impl Parser {
             items,
             from,
             filter,
+            group_by,
+            having,
             order_by,
             limit,
         })
@@ -548,6 +562,9 @@ impl Parser {
             TokenKind::Keyword(Keyword::True) => Expr::Literal(Literal::Boolean(true)),
             TokenKind::Keyword(Keyword::False) => Expr::Literal(Literal::Boolean(false)),
             TokenKind::Keyword(Keyword::Null) => Expr::Literal(Literal::Null),
+            TokenKind::Ident(name) if self.next_is(&TokenKind::LParen) => {
+                return self.call(name, token.pos);
+            }
             TokenKind::Ident(name) => Expr::Column(name),
             TokenKind::LParen => {
                 self.advance();
@@ -576,6 +593,45 @@ impl Parser {
         };
         self.advance();
         Ok(Node::leaf(expr))
+    }
+
+    /// Whether the token after the current one is `kind`.
+    fn next_is(&self, kind: &TokenKind) -> bool {
+        self.tokens
+            .get(self.at + 1)
+            .is_some_and(|t| &t.kind == kind)
+    }
+
+    /// `name ( * )` or `name ( [expr, ...] )`, with the parser at `name`. The
+    /// call's bracket counts against the bracket limit like any other, because its
+    /// arguments re-enter the expression methods the same way.
+    fn call(&mut self, name: String, pos: Pos) -> Result<Node> {
+        self.advance(); // name
+        self.advance(); // (
+        self.brackets += 1;
+        if self.brackets > MAX_BRACKET_DEPTH {
+            return Err(Error::Syntax(format!(
+                "{pos}: brackets are nested too deeply (at most {MAX_BRACKET_DEPTH})"
+            )));
+        }
+        let (args, depth) = if self.eat(&TokenKind::Star) {
+            if !self.at(&TokenKind::RParen) {
+                return Err(self.unexpected("')' (* stands alone, as in COUNT(*))"));
+            }
+            (CallArgs::Star, 1)
+        } else if self.at(&TokenKind::RParen) {
+            (CallArgs::List(Vec::new()), 1)
+        } else {
+            let nodes = self.comma_list(Parser::or)?;
+            let depth = 1 + nodes.iter().map(|n| n.depth).max().unwrap_or(0);
+            (
+                CallArgs::List(nodes.into_iter().map(|n| n.expr).collect()),
+                depth,
+            )
+        };
+        self.brackets -= 1;
+        self.expect(&TokenKind::RParen, "',' or ')'")?;
+        node(pos, depth, Expr::Call { name, args })
     }
 
     /// Steps into a NOT or minus sign at `pos`. A chain of `k` of them over one value

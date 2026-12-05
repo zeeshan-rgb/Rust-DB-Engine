@@ -673,7 +673,7 @@ fn statements_print_as_canonical_sql_and_parse_back() {
 
 /// A random expression of at most `depth` levels.
 fn random_expr(rng: &mut Rng, depth: u32) -> Expr {
-    let pick = rng.below(if depth <= 1 { 5 } else { 10 });
+    let pick = rng.below(if depth <= 1 { 5 } else { 11 });
     match pick {
         0 => int(match rng.below(6) {
             0 => i64::MIN,
@@ -704,6 +704,19 @@ fn random_expr(rng: &mut Rng, depth: u32) -> Expr {
         6 => Expr::IsNull {
             expr: Box::new(random_expr(rng, depth - 1)),
             negated: rng.below(2) == 0,
+        },
+        // Phase 4b: function calls (any name parses; the binder decides).
+        7 => Expr::Call {
+            name: ["count", "sum", "max", "f"][rng.below(4)].into(),
+            args: if rng.below(4) == 0 {
+                rustdb_sql::CallArgs::Star
+            } else {
+                rustdb_sql::CallArgs::List(
+                    (0..rng.below(3))
+                        .map(|_| random_expr(rng, depth - 1))
+                        .collect(),
+                )
+            },
         },
         _ => {
             const OPS: [BinaryOp; 12] = [
@@ -777,6 +790,8 @@ fn random_statements_round_trip() {
                 },
                 from: table,
                 filter: filter(&mut rng, &mut e),
+                group_by: (0..rng.below(3)).map(|i| names[i].into()).collect(),
+                having: filter(&mut rng, &mut e),
                 order_by: (0..rng.below(3))
                     .map(|i| rustdb_sql::OrderBy {
                         column: names[i].into(),

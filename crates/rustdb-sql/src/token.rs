@@ -32,6 +32,8 @@ pub enum Keyword {
     Drop,
     False,
     From,
+    Group,
+    Having,
     Insert,
     Into,
     Is,
@@ -52,7 +54,7 @@ pub enum Keyword {
 }
 
 impl Keyword {
-    const ALL: [Keyword; 28] = [
+    const ALL: [Keyword; 30] = [
         Keyword::And,
         Keyword::As,
         Keyword::Asc,
@@ -64,6 +66,8 @@ impl Keyword {
         Keyword::Drop,
         Keyword::False,
         Keyword::From,
+        Keyword::Group,
+        Keyword::Having,
         Keyword::Insert,
         Keyword::Into,
         Keyword::Is,
@@ -97,6 +101,8 @@ impl Keyword {
             Keyword::Drop => "DROP",
             Keyword::False => "FALSE",
             Keyword::From => "FROM",
+            Keyword::Group => "GROUP",
+            Keyword::Having => "HAVING",
             Keyword::Insert => "INSERT",
             Keyword::Into => "INTO",
             Keyword::Is => "IS",

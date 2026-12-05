@@ -119,8 +119,12 @@ Three parts, each designed and approved separately: GROUP BY and aggregates, JOI
 subqueries.
 
 - [x] Part 1 design note: [phase4b/GROUP_BY_DESIGN.md](phase4b/GROUP_BY_DESIGN.md)
-- [ ] Part 1 decisions D1–D8 approved (owner)
-- [ ] Part 1 build steps 1–4
+- [x] Part 1 decisions D1–D8 approved (owner), 2026-12-06: all recommendations, option (a)
+- [x] Part 1 step 1: `rustdb-sql` keywords GROUP and HAVING, `Expr::Call` with
+  `CallArgs` (`COUNT(*)`, `f(a, b)`), `Select.group_by` and `Select.having`; calls
+  count toward the bracket limit. Until step 2 the binder answers "not implemented
+  yet" for calls and grouping.
+- [ ] Part 1 steps 2–4: binder, executor, tests and docs
 - [ ] Part 1 approval (owner)
 - [ ] Part 2: JOIN
 - [ ] Part 3: subqueries

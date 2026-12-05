@@ -273,6 +273,11 @@ fn bind_filter(schema: &TableSchema, filter: Option<&ast::Expr>) -> Result<Optio
 }
 
 fn bind_select(schema: &TableSchema, select: &ast::Select) -> Result<BoundSelect> {
+    if !select.group_by.is_empty() || select.having.is_some() {
+        return Err(Error::NotImplemented(
+            "GROUP BY and HAVING (Phase 4b part 1, step 2)",
+        ));
+    }
     let mut columns = Vec::new();
     for item in &select.items {
         match item {
@@ -369,6 +374,10 @@ pub fn bind_expression(
             // `NOT NULL` and `-NULL` are still typed: they are a BOOLEAN / INTEGER NULL.
             Ok((bound, Some(want)))
         }
+        // Aggregates are bound in Phase 4b part 1, step 2.
+        ast::Expr::Call { .. } => Err(Error::NotImplemented(
+            "function calls and aggregates (Phase 4b part 1, step 2)",
+        )),
         ast::Expr::IsNull {
             expr: operand,
             negated,
