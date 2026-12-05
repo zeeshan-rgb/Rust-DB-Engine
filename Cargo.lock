@@ -16,6 +16,7 @@ version = "0.0.1"
 dependencies = [
  "rustdb-catalog",
  "rustdb-common",
+ "rustdb-execution",
  "rustdb-storage",
 ]
 

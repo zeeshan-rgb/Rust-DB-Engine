@@ -1,0 +1,304 @@
+//! Phase 4 acceptance test, through the real `rustdb` program: one run pipes a script
+//! that creates tables, inserts thousands of rows, selects, updates and deletes; a
+//! second run (a new process on the same file) checks everything again; then
+//! `rustdb check` checks the file. The expected results are computed here, in Rust,
+//! from a plain model of the data.
+//!
+//! Also the shell's behaviour as a program: exit codes, errors on stderr with script
+//! lines, stopping at the first error, BOM and CRLF input, `.open` and CREATE DATABASE
+//! relative to the current folder.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use rustdb_catalog::Value;
+use rustdb_cli::shell::render;
+use rustdb_execution::StatementResult;
+
+struct Run {
+    ok: bool,
+    stdout: String,
+    stderr: String,
+}
+
+fn rustdb(args: &[&str], cwd: &Path, stdin: &[u8]) -> Run {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rustdb"))
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(stdin).unwrap();
+    let out = child.wait_with_output().unwrap();
+    Run {
+        ok: out.status.success(),
+        stdout: String::from_utf8(out.stdout).unwrap().replace("\r\n", "\n"),
+        stderr: String::from_utf8(out.stderr).unwrap().replace("\r\n", "\n"),
+    }
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("rustdb-cli-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+const CITIES: [&str; 5] = ["oslo", "lima", "pune", "kyiv", "rome"];
+const CUSTOMERS: i64 = 3000;
+const ORDERS: i64 = 6000;
+
+#[derive(Clone)]
+struct Customer {
+    id: i64,
+    name: String,
+    city: String,
+    vip: bool,
+}
+
+#[derive(Clone)]
+struct Order {
+    id: i64,
+    customer: i64,
+    amount: i64,
+}
+
+fn customers() -> Vec<Customer> {
+    (1..=CUSTOMERS)
+        .map(|i| Customer {
+            id: i,
+            name: format!("c{i}"),
+            city: CITIES[(i % 5) as usize].to_string(),
+            vip: i % 7 == 0,
+        })
+        .collect()
+}
+
+fn orders() -> Vec<Order> {
+    (1..=ORDERS)
+        .map(|j| Order {
+            id: j,
+            customer: (j * 7) % CUSTOMERS + 1,
+            amount: (j * 37) % 1000,
+        })
+        .collect()
+}
+
+/// INSERT statements of 100 rows each.
+fn inserts<T>(table: &str, rows: &[T], sql: impl Fn(&T) -> String) -> String {
+    rows.chunks(100)
+        .map(|chunk| {
+            let values: Vec<String> = chunk.iter().map(&sql).collect();
+            format!("INSERT INTO {table} VALUES\n  {};\n", values.join(",\n  "))
+        })
+        .collect()
+}
+
+fn rows_result(columns: &[&str], rows: Vec<Vec<Value>>) -> String {
+    render(&StatementResult::Rows {
+        columns: columns.iter().map(|c| c.to_string()).collect(),
+        rows,
+    })
+}
+
+fn affected(count: u64) -> String {
+    render(&StatementResult::Affected { count })
+}
+
+#[test]
+fn thousands_of_rows_survive_a_new_process() {
+    let dir = temp_dir("acceptance");
+    let mut cs = customers();
+    let mut os = orders();
+
+    // Run 1: build, query, change.
+    let mut script = String::from(
+        "CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT NOT NULL, city TEXT, vip BOOLEAN);\n\
+         CREATE TABLE orders (id INTEGER PRIMARY KEY, customer INTEGER NOT NULL, amount INTEGER);\n",
+    );
+    script += &inserts("customers", &cs, |c| {
+        format!(
+            "({}, '{}', '{}', {})",
+            c.id,
+            c.name,
+            c.city,
+            c.vip.to_string().to_uppercase()
+        )
+    });
+    script += &inserts("orders", &os, |o| {
+        format!("({}, {}, {})", o.id, o.customer, o.amount)
+    });
+    script +=
+        "SELECT id, name FROM customers WHERE city = 'lima' AND vip ORDER BY id DESC LIMIT 3;\n\
+               UPDATE orders SET amount = amount + 1 WHERE amount < 100;\n\
+               DELETE FROM orders WHERE customer > 2900;\n\
+               UPDATE customers SET city = 'bern' WHERE id <= 10;\n";
+
+    let mut expected = "created table customers\ncreated table orders\n".to_string();
+    expected += &affected(100).repeat((CUSTOMERS / 100 + ORDERS / 100) as usize);
+    let mut lima: Vec<&Customer> = cs.iter().filter(|c| c.city == "lima" && c.vip).collect();
+    lima.sort_by_key(|c| -c.id);
+    expected += &rows_result(
+        &["id", "name"],
+        lima.iter()
+            .take(3)
+            .map(|c| vec![Value::Integer(c.id), Value::Text(c.name.clone())])
+            .collect(),
+    );
+    let raised = os
+        .iter_mut()
+        .filter(|o| o.amount < 100)
+        .map(|o| o.amount += 1)
+        .count();
+    expected += &affected(raised as u64);
+    let before = os.len();
+    os.retain(|o| o.customer <= 2900);
+    expected += &affected((before - os.len()) as u64);
+    cs.iter_mut().take(10).for_each(|c| c.city = "bern".into());
+    expected += &affected(10);
+
+    let run = rustdb(&["sql", "shop.rdb"], &dir, script.as_bytes());
+    assert_eq!(run.stderr, "");
+    assert!(run.ok);
+    assert_eq!(run.stdout, expected);
+
+    // Run 2: a new process reads the same file.
+    let script = "SELECT id FROM orders WHERE amount <= 100;\n\
+                  SELECT id, customer, amount FROM orders ORDER BY amount DESC, id LIMIT 5;\n\
+                  SELECT name, city FROM customers WHERE city = 'bern' OR id > 2998 ORDER BY id;\n\
+                  SELECT id FROM customers WHERE vip;\n\
+                  SELECT id FROM orders;\n";
+    let mut expected = String::new();
+    let low: Vec<&Order> = os.iter().filter(|o| o.amount <= 100).collect();
+    // Only the row count is compared for this one: storage order is not specified.
+    let mut top = os.clone();
+    top.sort_by(|a, b| b.amount.cmp(&a.amount).then(a.id.cmp(&b.id)));
+    let top_rows = top
+        .iter()
+        .take(5)
+        .map(|o| {
+            vec![
+                Value::Integer(o.id),
+                Value::Integer(o.customer),
+                Value::Integer(o.amount),
+            ]
+        })
+        .collect();
+    expected += &rows_result(&["id", "customer", "amount"], top_rows);
+    expected += &rows_result(
+        &["name", "city"],
+        cs.iter()
+            .filter(|c| c.city == "bern" || c.id > 2998)
+            .map(|c| vec![Value::Text(c.name.clone()), Value::Text(c.city.clone())])
+            .collect(),
+    );
+    let run = rustdb(&["sql", "shop.rdb"], &dir, script.as_bytes());
+    assert_eq!(run.stderr, "");
+    assert!(run.ok);
+    let footers: Vec<&str> = run
+        .stdout
+        .lines()
+        .filter(|l| l.starts_with('(') && l.ends_with(')'))
+        .collect();
+    let vips = cs.iter().filter(|c| c.vip).count();
+    assert_eq!(
+        footers,
+        [
+            format!("({} rows)", low.len()),
+            "(5 rows)".into(),
+            "(12 rows)".into(),
+            format!("({vips} rows)"),
+            format!("({} rows)", os.len()),
+        ]
+    );
+    assert!(run.stdout.contains(&expected), "{}", run.stdout);
+
+    // The file is sound.
+    let run = rustdb(&["check", "shop.rdb"], &dir, b"");
+    assert!(run.ok, "{}", run.stderr);
+    assert!(run.stdout.contains("tables:    2"), "{}", run.stdout);
+    let rows = cs.len() + os.len();
+    assert!(
+        run.stdout.contains(&format!("rows:      {rows}")),
+        "{}",
+        run.stdout
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_script_stops_at_its_first_error() {
+    let dir = temp_dir("stops");
+    let run = rustdb(
+        &["sql", "t.rdb"],
+        &dir,
+        b"CREATE TABLE t (a INTEGER);\nINSERT INTO t VALUES (1);\n\nINSERT INTO t VALUES ('x');\nINSERT INTO t VALUES (2);\n",
+    );
+    assert!(!run.ok);
+    assert_eq!(run.stdout, "created table t\n1 row affected\n");
+    assert_eq!(
+        run.stderr,
+        "error: invalid input: type error: column t.a is INTEGER, but 'x' is TEXT (line 4)\n"
+    );
+    let run = rustdb(&["sql", "t.rdb"], &dir, b"SELECT a FROM t");
+    assert!(run.ok);
+    assert_eq!(
+        run.stdout, "a\n-\n1\n(1 row)\n",
+        "the statement after the error did not run"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn byte_order_mark_and_crlf_input() {
+    let dir = temp_dir("bom");
+    let run = rustdb(
+        &["sql", "b.rdb"],
+        &dir,
+        "\u{FEFF}CREATE TABLE b (s TEXT);\r\nINSERT INTO b VALUES ('é');\r\nSELECT s FROM b;\r\n"
+            .as_bytes(),
+    );
+    assert_eq!(run.stderr, "");
+    assert_eq!(
+        run.stdout,
+        "created table b\n1 row affected\ns\n-\né\n(1 row)\n"
+    );
+    assert!(!run.stdout.contains("rustdb>"), "no prompt when piped");
+}
+
+#[test]
+fn open_and_create_database_use_the_current_folder() {
+    let dir = temp_dir("open");
+    let run = rustdb(&["sql"], &dir, b"CREATE TABLE x (a INTEGER);\n");
+    assert!(!run.ok);
+    assert!(run.stderr.contains("no database is open"), "{}", run.stderr);
+
+    let run = rustdb(
+        &["sql"],
+        &dir,
+        b".open main.rdb\nCREATE DATABASE shop;\nCREATE TABLE x (a INTEGER);\n.tables\n.open main.rdb\n.schema\n",
+    );
+    assert_eq!(run.stderr, "");
+    assert!(run.ok);
+    assert_eq!(
+        run.stdout,
+        "created main.rdb\n\
+         created database shop (shop.rdb)\n\
+         created table x\n\
+         x\n\
+         opened main.rdb\n\
+         CREATE TABLE x (a INTEGER);\n"
+    );
+    assert!(dir.join("main.rdb").exists() && dir.join("shop.rdb").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn help_lists_the_sql_command() {
+    let run = rustdb(&["--help"], &std::env::temp_dir(), b"");
+    assert!(run.ok);
+    assert!(run.stdout.contains("sql [FILE]"), "{}", run.stdout);
+}

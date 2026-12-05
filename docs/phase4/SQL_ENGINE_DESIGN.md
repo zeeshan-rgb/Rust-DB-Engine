@@ -260,6 +260,32 @@ session: decision **D2**.
 - **Line editing:** none, to keep within the dependency rules. Arrow-key history could
   come with a library later if approved.
 - **Exit code:** non-zero when any statement failed (for scripts).
+- **As built (step 5)**, in `rustdb_cli::shell` (a library module, so tests drive it):
+  - Lines are collected until the text ends with `;` outside a string or comment, then
+    run through the `Session`. A line starting with `.` while nothing is being
+    collected is a dot command; `.exit` also works.
+  - **Interactive** (stdin is a terminal): prompts `rustdb> ` and `   ...> `, a banner,
+    keeps going after an error.
+  - **Script** (stdin is a file or pipe): no prompt or banner, and it stops at the
+    first failed statement or dot command, as the SQL spec says a failing statement
+    stops the rest of the input. Errors go to stderr as
+    `error: <message> (line N)`, where N is the script line the statement starts on.
+    Syntax errors give the script's own `line:column`.
+  - A leading UTF-8 byte order mark is skipped, and CRLF line ends work, so scripts
+    saved by Windows editors and PowerShell run unchanged.
+  - The last statement may omit its `;`. A string left open runs to the end of the
+    input, as in other SQL shells.
+  - **Output:**
+    - SELECT prints an aligned table with integers right-aligned and a `(N rows)`
+      footer;
+    - INSERT, UPDATE and DELETE print `N rows affected`;
+    - other statements print their message.
+    - Text is shown without quotes, with control characters escaped. So a text
+      `'NULL'` and NULL look alike in the table, and widths count characters, so
+      wide characters can misalign columns.
+  - `.open FILE` prints `created FILE` or `opened FILE`. `.tables` and `.schema`
+    list in name order.
+  - The exit code is 1 if anything failed, also in interactive mode.
 
 ## 13. Tests (planned)
 
@@ -282,6 +308,17 @@ session: decision **D2**.
   rows, selects with WHERE, ORDER BY and LIMIT, updates and deletes; then the database
   is closed, reopened and checked again.
 - **CLI:** a script piped into `rustdb sql`, checking output and exit code.
+
+**As built:**
+
+| Planned | Where |
+|---------|-------|
+| Lexer, parser, round trips, random expressions | `rustdb-sql` unit tests, `tests/step1_audit.rs` |
+| Binder, expressions | `rustdb-execution` unit tests, `tests/bind_and_eval.rs` |
+| Executor and end to end | `rustdb-execution/tests/session.rs` (12 tests); script files `rustdb-cli/tests/scripts/*.sql` with expected `*.out` (`RUSTDB_BLESS=1` rewrites them, to be read before committing) |
+| Model test | `rustdb-execution/tests/model.rs`: 5 seeds × 600 random statements against a separate in-memory model (its own three-valued WHERE, sort and key rules), reopening every 50, comparing every 25. It asserts that every seed reached refused INSERTs, refused UPDATEs, key moves, non-empty SELECTs and deletes. |
+| Acceptance | `rustdb-cli/tests/acceptance.rs`: one `rustdb sql` process builds 3,000 customers and 6,000 orders, queries, updates and deletes; a second process on the same file checks the results computed in Rust; `rustdb check` passes |
+| CLI | `rustdb-cli/tests/acceptance.rs`: stops at the first error with exit code 1 and `(line N)`, BOM + CRLF input, no prompt when piped, `.open` and CREATE DATABASE in the current folder |
 
 ## 14. Decisions (approved by the owner on 2026-12-06: all six recommendations, option (a))
 

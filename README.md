@@ -5,9 +5,12 @@ SQL engine, indexes and transactions.
 
 [![CI](https://github.com/zeeshan-rgb/Rust-DB-Engine/actions/workflows/ci.yml/badge.svg)](https://github.com/zeeshan-rgb/Rust-DB-Engine/actions/workflows/ci.yml)
 
-Status: **Phase 3 (records and catalog) complete**. RustDB stores tables
-and rows in its own file format, keeps them across restarts and detects damage. SQL comes
-in Phase 4; until then tables are used through the `rustdb_catalog::Database` Rust API.
+Status: **Phase 4 (SQL engine) built, awaiting the owner's approval**. RustDB stores
+tables and rows in its own file format, keeps them across restarts and detects damage,
+and runs SQL (CREATE/DROP TABLE, INSERT, SELECT with WHERE, ORDER BY and LIMIT, UPDATE,
+DELETE) from the `rustdb sql` shell. There are no indexes (Phase 5) and no crash
+atomicity or transactions yet (Phases 6 and 7). The SQL supported is in
+[docs/RUSTDB_SQL_SPECIFICATION.md](docs/RUSTDB_SQL_SPECIFICATION.md).
 
 ## Build and test
 
@@ -22,15 +25,33 @@ in Phase 4; until then tables are used through the `rustdb_catalog::Database` Ru
     cargo run -p rustdb-catalog --example company -- demo.rdb
     cargo run -p rustdb-cli -- tables demo.rdb
 
+    # SQL: interactive at a terminal (.help lists the shell commands) ...
+    cargo run -p rustdb-cli -- sql shop.rdb
+    # ... or a script piped in: stops at the first error, exit code 1 if one failed
+    cargo run -p rustdb-cli -- sql shop.rdb < script.sql
+
+    rustdb> CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER);
+    created table people
+    rustdb> INSERT INTO people VALUES (1, 'ada', 36), (2, 'bob', NULL);
+    2 rows affected
+    rustdb> SELECT name, age + 1 AS next FROM people ORDER BY age DESC;
+    name | next
+    -----+-----
+    ada  |   37
+    bob  | NULL
+    (2 rows)
+
 ## Layout
 
-    crates/rustdb-common   errors, logging, shared constants
-    crates/rustdb-storage  pages, database file, free pages, buffer pool
-    crates/rustdb-catalog  data types, rows, slotted pages, table heaps, catalog, Database
-    crates/rustdb-cli      the `rustdb` program
-    docs/                  architecture, requirements, file format, SQL, roadmap, test plan
+    crates/rustdb-common     errors, logging, shared constants
+    crates/rustdb-storage    pages, database file, free pages, buffer pool
+    crates/rustdb-catalog    data types, rows, slotted pages, table heaps, catalog, Database
+    crates/rustdb-sql        SQL lexer, syntax tree, parser
+    crates/rustdb-execution  binder, expressions, planner, executor, Session
+    crates/rustdb-cli        the `rustdb` program and its SQL shell
+    docs/                    architecture, requirements, file format, SQL, roadmap, test plan
 
-Other crates (storage, catalog, sql, execution, index, transaction, protocol, server)
+Other crates (index, transaction, protocol, server)
 are added in the phase that needs them; see docs/RUSTDB_DEVELOPMENT_ROADMAP.md.
 
 ## Conventions

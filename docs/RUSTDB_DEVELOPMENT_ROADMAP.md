@@ -106,7 +106,10 @@ Design: [phase4/SQL_ENGINE_DESIGN.md](phase4/SQL_ENGINE_DESIGN.md). Crates: `rus
 - [x] Step 4: planner, executor (pull-based operators), session, check-first
   INSERT/UPDATE/DELETE. An UPDATE that moves a key onto another changed row is refused
   before writing (needs Phase 7).
-- [ ] Step 5: `rustdb sql` shell, script tests, model and acceptance tests, docs
+- [x] Step 5: `rustdb sql [FILE]` shell (interactive, or piped scripts that stop at the
+  first error), dot commands `.open .tables .schema .help .quit`, script tests with
+  expected output, model test, acceptance test through the program in two processes,
+  docs
 - [ ] Phase approval (owner)
 
 Phase 4b (separate approvals): GROUP BY and aggregates, JOIN, subqueries.

@@ -1,0 +1,49 @@
+created table n
+4 rows affected
+a + b * 3 | (a + b) * 3 | a - b - 1 | -a | - -a
+----------+-------------+-----------+----+-----
+       -1 |         -15 |       -10 |  7 |   -7
+       15 |          15 |        -6 |  0 |    0
+       13 |          27 |         4 | -7 |    7
+(3 rows)
+a / b | -a / b
+------+-------
+   -3 |      3
+    0 |      0
+    3 |     -3
+(3 rows)
+s
+-----
+apple
+(1 row)
+s
+------
+Apple
+banana
+(2 rows)
+s
+------
+Apple
+apple
+banana
+äpfel
+(4 rows)
+s      | s < 'b' | s = 'apple'
+-------+---------+------------
+Apple  | TRUE    | FALSE
+apple  | TRUE    | TRUE
+banana | FALSE   | FALSE
+äpfel  | FALSE   | FALSE
+(4 rows)
+FALSE < TRUE | TRUE < FALSE | FALSE = FALSE
+-------------+--------------+--------------
+TRUE         | FALSE        | TRUE
+(1 row)
+TRUE = (a > 0) | 'x' <> 'y' | 3 >= 3
+---------------+------------+-------
+TRUE           | TRUE       | TRUE
+(1 row)
+-9223372036854775808 | 9223372036854775807
+---------------------+--------------------
+-9223372036854775808 | 9223372036854775807
+(1 row)

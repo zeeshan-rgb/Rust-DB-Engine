@@ -22,3 +22,4 @@ rustdb-common = { path = "crates/rustdb-common" }
 rustdb-storage = { path = "crates/rustdb-storage" }
 rustdb-catalog = { path = "crates/rustdb-catalog" }
 rustdb-sql = { path = "crates/rustdb-sql" }
+rustdb-execution = { path = "crates/rustdb-execution" }

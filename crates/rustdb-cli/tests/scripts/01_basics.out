@@ -1,0 +1,66 @@
+no tables
+created table people
+created table notes
+notes
+people
+CREATE TABLE notes (body TEXT);
+CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER, active BOOLEAN);
+CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER, active BOOLEAN);
+2 rows affected
+1 row affected
+3 rows affected
+id | name | age  | active
+---+------+------+-------
+ 1 | ada  |   36 | TRUE
+ 2 | bob  | NULL | FALSE
+ 3 | cy   | NULL | NULL
+ 4 | di   |   52 | TRUE
+ 5 | ed   |   17 | NULL
+ 6 | fay  |   29 | TRUE
+(6 rows)
+name | age
+-----+----
+di   |  52
+ada  |  36
+fay  |  29
+(3 rows)
+who | next_year | age * 2
+----+-----------+--------
+ada |        37 |      72
+di  |        53 |     104
+ed  |        18 |      34
+(3 rows)
+id
+--
+ 6
+ 5
+(2 rows)
+id
+--
+(0 rows)
+1 row affected
+4 rows affected
+0 rows affected
+id | name | age  | active
+---+------+------+-------
+ 1 | ada  |   37 | FALSE
+ 2 | bob  | NULL | TRUE
+ 3 | cy   | NULL | NULL
+ 4 | di   |   52 | FALSE
+ 5 | ed   |   17 | NULL
+ 6 | fay  |   29 | FALSE
+(6 rows)
+2 rows affected
+id
+--
+ 1
+ 2
+ 3
+ 4
+(4 rows)
+4 rows affected
+id | name | age | active
+---+------+-----+-------
+(0 rows)
+dropped table notes
+people

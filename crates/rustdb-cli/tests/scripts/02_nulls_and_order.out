@@ -1,0 +1,66 @@
+created table t
+6 rows affected
+label
+-----
+n1
+n2
+a1
+a2
+b1
+b2
+(6 rows)
+label
+-----
+b1
+b2
+a1
+a2
+n1
+n2
+(6 rows)
+label
+-----
+a1
+b2
+n1
+b1
+a2
+n2
+(6 rows)
+label
+-----
+(0 rows)
+label
+-----
+b1
+b2
+(2 rows)
+label
+-----
+a1
+a2
+(2 rows)
+label
+-----
+n1
+n2
+(2 rows)
+label | flag AND k = 2 | flag OR k = 2
+------+----------------+--------------
+b1    | TRUE           | TRUE
+n1    | FALSE          | NULL
+a1    | FALSE          | NULL
+b2    | FALSE          | TRUE
+n2    | NULL           | TRUE
+a2    | FALSE          | TRUE
+(6 rows)
+NULL AND FALSE | NULL AND TRUE | NULL OR TRUE | NULL OR FALSE | NOT NULL
+---------------+---------------+--------------+---------------+---------
+FALSE          | NULL          | TRUE         | NULL          | NULL
+(1 row)
+k + 1 | k * NULL | NULL / 0 | k IS NULL
+------+----------+----------+----------
+NULL  | NULL     | NULL     | TRUE
+NULL  | NULL     | NULL     | TRUE
+    2 | NULL     | NULL     | FALSE
+(3 rows)

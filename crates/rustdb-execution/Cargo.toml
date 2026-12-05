@@ -1,6 +1,6 @@
 [package]
 name = "rustdb-execution"
-description = "RustDB query execution: binder, expression evaluation (planner and executor come next)"
+description = "RustDB query execution: binder, expressions, planner, executor, session"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

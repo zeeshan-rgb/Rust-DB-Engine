@@ -1,7 +1,10 @@
 ﻿//! `rustdb` command-line program.
 
+use std::io::IsTerminal;
 use std::process::ExitCode;
 
+use rustdb_cli::shell::{Options, Output, Shell, StdOutput};
+use rustdb_execution::Session;
 use rustdb_storage::{DiskManager, PageType};
 
 const HELP: &str = "\
@@ -14,6 +17,8 @@ Commands:
   info <FILE>     Show the database header
   check <FILE>    Read every page and report damage
   tables <FILE>   List the tables and their columns
+  sql [FILE]      Run SQL against FILE (created if missing): interactive at a
+                  terminal, or a script piped in (rustdb sql db.rdb < script.sql)
 
 Options:
   -V, --version   Print version information
@@ -30,6 +35,7 @@ enum Action {
     Info(String),
     Check(String),
     Tables(String),
+    Sql(Option<String>),
     Unknown(String),
 }
 
@@ -46,6 +52,7 @@ fn parse_args(args: &[String]) -> Action {
         (Some("info"), Some(f)) => Action::Info(f),
         (Some("check"), Some(f)) => Action::Check(f),
         (Some("tables"), Some(f)) => Action::Tables(f),
+        (Some("sql"), f) => Action::Sql(f),
         (Some(cmd @ ("create" | "info" | "check" | "tables")), None) => {
             Action::Unknown(format!("{cmd} (missing FILE)"))
         }
@@ -127,9 +134,37 @@ fn run(action: Action) -> rustdb_common::Result<()> {
                 );
             }
         }
-        Action::Unknown(_) => unreachable!("handled in main"),
+        Action::Sql(_) | Action::Unknown(_) => unreachable!("handled in main"),
     }
     Ok(())
+}
+
+/// `rustdb sql [FILE]`. Returns whether every statement succeeded.
+fn sql(file: Option<String>) -> rustdb_common::Result<bool> {
+    let interactive = std::io::stdin().is_terminal();
+    let mut session = Session::new();
+    if let Some(file) = &file {
+        session.open(file)?;
+    }
+    let mut out = StdOutput;
+    if interactive {
+        out.out(&format!(
+            "{}\nType .help for help. Statements end with ';'.\n",
+            version_line()
+        ));
+        if file.is_none() {
+            out.out("No database is open: use .open FILE\n");
+        }
+    }
+    let options = if interactive {
+        Options::INTERACTIVE
+    } else {
+        Options::SCRIPT
+    };
+    let mut shell = Shell::new(session, options);
+    let ok = shell.run(std::io::stdin().lock(), &mut out);
+    shell.close()?;
+    Ok(ok)
 }
 
 fn main() -> ExitCode {
@@ -140,6 +175,14 @@ fn main() -> ExitCode {
             eprintln!("rustdb: unknown argument '{arg}'\n\n{HELP}");
             ExitCode::from(2)
         }
+        Action::Sql(file) => match sql(file) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::FAILURE,
+            Err(e) => {
+                eprintln!("rustdb: {e}");
+                ExitCode::FAILURE
+            }
+        },
         action => match run(action) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -195,6 +238,15 @@ mod tests {
             parse_args(&args(&["tables", "a.rdb"])),
             Action::Tables("a.rdb".into())
         );
+        assert_eq!(parse_args(&args(&["sql"])), Action::Sql(None));
+        assert_eq!(
+            parse_args(&args(&["sql", "a.rdb"])),
+            Action::Sql(Some("a.rdb".into()))
+        );
+        assert!(matches!(
+            parse_args(&args(&["sql", "a.rdb", "b"])),
+            Action::Unknown(_)
+        ));
     }
 
     #[test]

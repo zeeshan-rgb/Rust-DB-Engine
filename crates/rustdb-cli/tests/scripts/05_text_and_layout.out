@@ -1,0 +1,26 @@
+created table words
+3 rows affected
+2 rows affected
+1 row affected
+1 row affected
+w                | n
+-----------------+--
+semi;colon       | 1
+it's             | 2
+-- not a comment | 3
+two\nlines       | 4
+ünïcödé ✓        | 5
+                 | 6
+NULL             | 7
+(7 rows)
+n | w = ''
+--+-------
+6 | TRUE
+7 | NULL
+(2 rows)
+error: invalid input: table words has no column named count (line 15)
+n
+-
+6
+7
+(2 rows)
