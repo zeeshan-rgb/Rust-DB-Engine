@@ -1,6 +1,6 @@
 # Phase 3 — Records and Catalog Design
 
-Status: **draft for review** (2026-12-05). No Phase 3 code exists yet.
+Status: **approved** (2026-12-05), decisions D1–D4 in §13.
 Builds on the approved Phase 2 storage engine and follows the rules in
 [phase2/PHASE6_RECOVERY_COMPATIBILITY.md §4](../phase2/PHASE6_RECOVERY_COMPATIBILITY.md).
 
@@ -100,8 +100,12 @@ Content layout (offsets relative to the page content, which starts at file offse
 | 0 | 4 | next page in this table's chain (0 = last page) |
 | 4 | 2 | slot count |
 | 6 | 2 | start of record area (records grow down from the end of the page) |
-| 8 | 8 | reserved, zero |
+| 8 | 4 | owner: table id for Table pages, 0 for catalog (Metadata) pages |
+| 12 | 4 | reserved, zero |
 | 16 | 4 × slot count | slot array: per slot, record offset u16 + record length u16 |
+
+The owner field lets RustDB refuse a row id that points into another table's page, and
+detect a page chain that wanders into another table.
 
     | header 16 | slot 0 | slot 1 | ... -> free space <- ... | record 1 | record 0 |
 
@@ -166,7 +170,8 @@ db.create_table("users", vec![
 ])?;
 let rid = db.insert("users", vec![Value::Integer(1), "Ada".into(), true.into()])?;
 let row = db.get("users", rid)?;                          // Option<Row>
-let rid = db.update("users", rid, new_values)?;           // may return a new row id (D2)
+let rid = db.update("users", rid, new_values)?;           // Option: None if no such row;
+                                                          // the row id can change (D2)
 db.delete("users", rid)?;                                 // bool
 let mut scan = db.scan("users")?;
 while let Some((rid, row)) = scan.next(&mut db)? { ... }
@@ -212,10 +217,10 @@ A future `rustdb check` extension (Phase 11) can find pages that no table uses.
   in-memory model, as in Phase 2.
 - **CLI:** `rustdb tables <file>` lists tables and column definitions (read-only).
 
-## 13. Open decisions
+## 13. Decisions (approved by the owner on 2026-12-05: all four recommendations, option (a))
 
-| # | Decision | Options | Recommendation |
-|---|----------|---------|----------------|
+| # | Decision | Options | Chosen |
+|---|----------|---------|--------|
 | D1 | PRIMARY KEY uniqueness | (a) enforce in Phase 5 with the index; Phase 3 stores the flag and enforces NOT NULL. (b) enforce now by scanning the table on each insert | **(a)**: a full scan per insert is O(n), and Phase 5 replaces it anyway |
 | D2 | Update that no longer fits in its page | (a) move the row and return a new row id. (b) leave a forwarding pointer so the row id never changes | **(a)**: simpler, and Phase 5 updates indexes on every change anyway |
 | D3 | Maximum row size | (a) one page (about 4,000 bytes) until overflow pages are added later. (b) overflow pages now | **(a)**: keeps Phase 3 small; long TEXT gets a clear error |

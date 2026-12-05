@@ -1,4 +1,4 @@
-[package]
+﻿[package]
 name = "rustdb-cli"
 description = "RustDB command-line program"
 version.workspace = true
@@ -14,3 +14,4 @@ path = "src/main.rs"
 [dependencies]
 rustdb-common.workspace = true
 rustdb-storage.workspace = true
+rustdb-catalog.workspace = true

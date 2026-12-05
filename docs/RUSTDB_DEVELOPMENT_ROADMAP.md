@@ -8,7 +8,7 @@ documentation, approval. A phase starts only after the previous one is approved.
 | 0     | Rust preparation                     | 1         | Owner       |
 | 1     | Project foundation                   | 1         | Done        |
 | 2     | Storage engine                       | 1         | Done        |
-| 3     | Records and catalog                  | 1         | Design in review |
+| 3     | Records and catalog                  | 1         | Built, awaiting approval |
 | 4     | SQL query engine                     | 1 (v0.1)  | Not started |
 | 5     | Indexing                             | 2         | Not started |
 | 6     | WAL and crash recovery               | 2         | Not started |
@@ -64,15 +64,20 @@ Design: [phase3/RECORDS_AND_CATALOG_DESIGN.md](phase3/RECORDS_AND_CATALOG_DESIGN
 Crate: `rustdb-catalog`.
 
 - [x] Design note drafted
-- [ ] Design decisions D1–D4 approved (owner)
-- [ ] Data types and values
-- [ ] Row serialization and deserialization
-- [ ] Slotted pages
-- [ ] Table heap: insert, get, update, delete, scan; row identifiers
-- [ ] Catalog: create, drop, list tables; persisted
-- [ ] `Database` API and `rustdb tables` command
-- [ ] Acceptance: thousands of rows in several tables survive a restart
+- [x] Design decisions D1–D4 approved (owner), 2026-12-05
+- [x] Data types and values (INTEGER, TEXT, BOOLEAN, NULL)
+- [x] Row serialization and deserialization
+- [x] Slotted pages
+- [x] Table heap: insert, get, update, delete, scan; row identifiers
+- [x] Catalog: create, drop, list tables; persisted
+- [x] `Database` API and `rustdb tables` command; example `cargo run -p rustdb-catalog --example company`
+- [x] Acceptance: 3 tables × 5,000 rows survive a restart; updates, deletes and
+      dropped tables persist; random operations match a model across restarts
+- [x] File format documented: [RUSTDB_STORAGE_FORMAT.md §9](RUSTDB_STORAGE_FORMAT.md)
 - [ ] Phase approval (owner)
+
+Not in Phase 3 (by decision): PRIMARY KEY uniqueness (Phase 5), rows larger than one
+page, reusing free space across pages, detecting overlapping records in a damaged page.
 
 ## First real milestone
 

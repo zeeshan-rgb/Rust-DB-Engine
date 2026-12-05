@@ -1,0 +1,424 @@
+//! Data types, values, columns and table schemas.
+
+use std::collections::HashSet;
+use std::fmt;
+
+use rustdb_common::{Error, Result};
+
+/// Most columns a table can have.
+pub const MAX_COLUMNS: usize = 255;
+/// Longest table or column name, in bytes.
+pub const MAX_NAME_LEN: usize = 63;
+
+/// Identifies a table. Ids start at 1 and are never reused.
+pub type TableId = u32;
+
+/// A column type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DataType {
+    Integer,
+    Text,
+    Boolean,
+}
+
+impl DataType {
+    /// The number stored in the catalog. Part of the file format; never change.
+    pub fn code(self) -> u8 {
+        match self {
+            DataType::Integer => 1,
+            DataType::Text => 2,
+            DataType::Boolean => 3,
+        }
+    }
+
+    pub fn from_code(code: u8) -> Option<DataType> {
+        match code {
+            1 => Some(DataType::Integer),
+            2 => Some(DataType::Text),
+            3 => Some(DataType::Boolean),
+            _ => None,
+        }
+    }
+
+    pub fn sql_name(self) -> &'static str {
+        match self {
+            DataType::Integer => "INTEGER",
+            DataType::Text => "TEXT",
+            DataType::Boolean => "BOOLEAN",
+        }
+    }
+}
+
+impl fmt::Display for DataType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.sql_name())
+    }
+}
+
+/// One value in a row.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    Null,
+    Integer(i64),
+    Text(String),
+    Boolean(bool),
+}
+
+impl Value {
+    /// The type of this value; `None` for NULL, which fits any column type.
+    pub fn data_type(&self) -> Option<DataType> {
+        match self {
+            Value::Null => None,
+            Value::Integer(_) => Some(DataType::Integer),
+            Value::Text(_) => Some(DataType::Text),
+            Value::Boolean(_) => Some(DataType::Boolean),
+        }
+    }
+
+    pub fn is_null(&self) -> bool {
+        matches!(self, Value::Null)
+    }
+}
+
+impl From<i64> for Value {
+    fn from(v: i64) -> Value {
+        Value::Integer(v)
+    }
+}
+
+impl From<&str> for Value {
+    fn from(v: &str) -> Value {
+        Value::Text(v.to_string())
+    }
+}
+
+impl From<String> for Value {
+    fn from(v: String) -> Value {
+        Value::Text(v)
+    }
+}
+
+impl From<bool> for Value {
+    fn from(v: bool) -> Value {
+        Value::Boolean(v)
+    }
+}
+
+impl fmt::Display for Value {
+    /// SQL literal form: `NULL`, `42`, `'it''s'`, `TRUE`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Value::Null => f.write_str("NULL"),
+            Value::Integer(v) => write!(f, "{v}"),
+            Value::Text(v) => write!(f, "'{}'", v.replace('\'', "''")),
+            Value::Boolean(true) => f.write_str("TRUE"),
+            Value::Boolean(false) => f.write_str("FALSE"),
+        }
+    }
+}
+
+/// A row: one value per column, in column order.
+pub type Row = Vec<Value>;
+
+/// A column definition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Column {
+    pub name: String,
+    pub data_type: DataType,
+    pub not_null: bool,
+    /// Phase 3 stores this flag and treats the column as NOT NULL. Uniqueness is
+    /// enforced from Phase 5, when the index exists (decision D1).
+    pub primary_key: bool,
+}
+
+impl Column {
+    pub fn new(name: impl Into<String>, data_type: DataType) -> Column {
+        Column {
+            name: name.into(),
+            data_type,
+            not_null: false,
+            primary_key: false,
+        }
+    }
+
+    pub fn not_null(mut self) -> Column {
+        self.not_null = true;
+        self
+    }
+
+    /// Marks the primary key column. A primary key is always NOT NULL.
+    pub fn primary_key(mut self) -> Column {
+        self.primary_key = true;
+        self.not_null = true;
+        self
+    }
+}
+
+impl fmt::Display for Column {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.name, self.data_type)?;
+        if self.primary_key {
+            f.write_str(" PRIMARY KEY")
+        } else if self.not_null {
+            f.write_str(" NOT NULL")
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// A table definition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableSchema {
+    pub id: TableId,
+    pub name: String,
+    pub columns: Vec<Column>,
+}
+
+impl TableSchema {
+    /// Position of a column, by name (case-insensitive).
+    pub fn column_index(&self, name: &str) -> Option<usize> {
+        let name = name.to_ascii_lowercase();
+        self.columns.iter().position(|c| c.name == name)
+    }
+
+    pub fn column_types(&self) -> Vec<DataType> {
+        self.columns.iter().map(|c| c.data_type).collect()
+    }
+
+    pub fn primary_key(&self) -> Option<usize> {
+        self.columns.iter().position(|c| c.primary_key)
+    }
+
+    /// Checks that `values` can be stored as a row of this table.
+    pub fn check_row(&self, values: &[Value]) -> Result<()> {
+        if values.len() != self.columns.len() {
+            return Err(Error::InvalidInput(format!(
+                "table {} has {} columns, but {} values were given",
+                self.name,
+                self.columns.len(),
+                values.len()
+            )));
+        }
+        for (column, value) in self.columns.iter().zip(values) {
+            match value.data_type() {
+                None if column.not_null => {
+                    return Err(Error::InvalidInput(format!(
+                        "column {}.{} cannot be NULL",
+                        self.name, column.name
+                    )));
+                }
+                Some(t) if t != column.data_type => {
+                    return Err(Error::InvalidInput(format!(
+                        "column {}.{} is {}, but the value {value} is {t}",
+                        self.name, column.name, column.data_type
+                    )));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for TableSchema {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} (", self.name)?;
+        for (i, column) in self.columns.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{column}")?;
+        }
+        f.write_str(")")
+    }
+}
+
+/// Lowercases a table or column name and checks it: ASCII letters, digits and `_`,
+/// not starting with a digit, 1 to 63 bytes.
+pub fn normalize_name(name: &str, what: &str) -> Result<String> {
+    let lower = name.to_ascii_lowercase();
+    let valid_start = lower
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c == '_');
+    let valid_rest = lower
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+    if !valid_start || !valid_rest || lower.len() > MAX_NAME_LEN {
+        return Err(Error::InvalidInput(format!(
+            "invalid {what} name '{name}': use 1 to {MAX_NAME_LEN} letters, digits or '_', \
+             not starting with a digit"
+        )));
+    }
+    Ok(lower)
+}
+
+/// Checks a new table definition and returns it with normalized names.
+pub(crate) fn check_new_table(name: &str, columns: Vec<Column>) -> Result<(String, Vec<Column>)> {
+    let name = normalize_name(name, "table")?;
+    if columns.is_empty() || columns.len() > MAX_COLUMNS {
+        return Err(Error::InvalidInput(format!(
+            "table {name} must have 1 to {MAX_COLUMNS} columns, not {}",
+            columns.len()
+        )));
+    }
+    let mut seen = HashSet::new();
+    let mut primary_keys = 0;
+    let mut out = Vec::with_capacity(columns.len());
+    for mut column in columns {
+        column.name = normalize_name(&column.name, "column")?;
+        if !seen.insert(column.name.clone()) {
+            return Err(Error::InvalidInput(format!(
+                "table {name} has two columns named {}",
+                column.name
+            )));
+        }
+        if column.primary_key {
+            primary_keys += 1;
+            column.not_null = true;
+        }
+        out.push(column);
+    }
+    if primary_keys > 1 {
+        return Err(Error::InvalidInput(format!(
+            "table {name} has {primary_keys} PRIMARY KEY columns; only one is supported"
+        )));
+    }
+    Ok((name, out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn users() -> TableSchema {
+        TableSchema {
+            id: 1,
+            name: "users".into(),
+            columns: vec![
+                Column::new("id", DataType::Integer).primary_key(),
+                Column::new("name", DataType::Text).not_null(),
+                Column::new("active", DataType::Boolean),
+            ],
+        }
+    }
+
+    #[test]
+    fn type_codes_are_fixed() {
+        assert_eq!(DataType::Integer.code(), 1);
+        assert_eq!(DataType::Text.code(), 2);
+        assert_eq!(DataType::Boolean.code(), 3);
+        for code in 0..=255u8 {
+            if let Some(t) = DataType::from_code(code) {
+                assert_eq!(t.code(), code);
+            }
+        }
+        assert_eq!(DataType::from_code(0), None);
+    }
+
+    #[test]
+    fn values_print_as_sql_literals() {
+        assert_eq!(Value::Null.to_string(), "NULL");
+        assert_eq!(Value::from(-7).to_string(), "-7");
+        assert_eq!(Value::from("it's").to_string(), "'it''s'");
+        assert_eq!(Value::from(true).to_string(), "TRUE");
+    }
+
+    #[test]
+    fn valid_rows_pass() {
+        let t = users();
+        t.check_row(&[1.into(), "Ada".into(), true.into()]).unwrap();
+        t.check_row(&[2.into(), "Bob".into(), Value::Null]).unwrap();
+    }
+
+    #[test]
+    fn wrong_count_type_and_null_are_refused() {
+        let t = users();
+        let count = t.check_row(&[1.into()]).unwrap_err();
+        assert!(
+            count.to_string().contains("3 columns, but 1 values"),
+            "{count}"
+        );
+        let ty = t
+            .check_row(&["1".into(), "Ada".into(), Value::Null])
+            .unwrap_err();
+        assert!(ty.to_string().contains("users.id is INTEGER"), "{ty}");
+        let null = t
+            .check_row(&[1.into(), Value::Null, Value::Null])
+            .unwrap_err();
+        assert!(
+            null.to_string().contains("users.name cannot be NULL"),
+            "{null}"
+        );
+        let pk = t
+            .check_row(&[Value::Null, "Ada".into(), Value::Null])
+            .unwrap_err();
+        assert!(pk.to_string().contains("users.id cannot be NULL"), "{pk}");
+    }
+
+    #[test]
+    fn names_are_lowercased_and_checked() {
+        assert_eq!(normalize_name("Users_2", "table").unwrap(), "users_2");
+        assert_eq!(normalize_name("_x", "table").unwrap(), "_x");
+        for bad in ["", "2x", "a-b", "a b", "naïve", &"a".repeat(64)] {
+            assert!(normalize_name(bad, "table").is_err(), "{bad:?} accepted");
+        }
+        assert!(normalize_name(&"a".repeat(63), "table").is_ok());
+    }
+
+    #[test]
+    fn new_table_rules() {
+        let (name, cols) = check_new_table(
+            "Users",
+            vec![Column::new("ID", DataType::Integer).primary_key()],
+        )
+        .unwrap();
+        assert_eq!(name, "users");
+        assert_eq!(cols[0].name, "id");
+        assert!(cols[0].not_null);
+
+        assert!(check_new_table("t", vec![]).is_err());
+        let dup = check_new_table(
+            "t",
+            vec![
+                Column::new("a", DataType::Integer),
+                Column::new("A", DataType::Text),
+            ],
+        )
+        .unwrap_err();
+        assert!(dup.to_string().contains("two columns named a"), "{dup}");
+        let two_pk = check_new_table(
+            "t",
+            vec![
+                Column::new("a", DataType::Integer).primary_key(),
+                Column::new("b", DataType::Integer).primary_key(),
+            ],
+        );
+        assert!(two_pk.is_err());
+        let many: Vec<_> = (0..=MAX_COLUMNS)
+            .map(|i| Column::new(format!("c{i}"), DataType::Integer))
+            .collect();
+        assert!(check_new_table("t", many).is_err());
+    }
+
+    #[test]
+    fn primary_key_flag_without_not_null_is_corrected() {
+        let mut col = Column::new("id", DataType::Integer);
+        col.primary_key = true; // set by hand, not via primary_key()
+        let (_, cols) = check_new_table("t", vec![col]).unwrap();
+        assert!(cols[0].not_null);
+    }
+
+    #[test]
+    fn schema_display_and_lookup() {
+        let t = users();
+        assert_eq!(
+            t.to_string(),
+            "users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, active BOOLEAN)"
+        );
+        assert_eq!(t.column_index("NAME"), Some(1));
+        assert_eq!(t.column_index("nope"), None);
+        assert_eq!(t.primary_key(), Some(0));
+    }
+}

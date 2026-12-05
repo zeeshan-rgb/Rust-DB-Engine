@@ -5,8 +5,9 @@ SQL engine, indexes and transactions.
 
 [![CI](https://github.com/zeeshan-rgb/Rust-DB-Engine/actions/workflows/ci.yml/badge.svg)](https://github.com/zeeshan-rgb/Rust-DB-Engine/actions/workflows/ci.yml)
 
-Status: **Phase 2 (storage engine) complete**. RustDB can store pages in its own file
-format and detect damage. Phase 3 (records and catalog) is next; SQL comes in Phase 4.
+Status: **Phase 3 (records and catalog) built, awaiting approval**. RustDB stores tables
+and rows in its own file format, keeps them across restarts and detects damage. SQL comes
+in Phase 4; until then tables are used through the `rustdb_catalog::Database` Rust API.
 
 ## Build and test
 
@@ -17,10 +18,15 @@ format and detect damage. Phase 3 (records and catalog) is next; SQL comes in Ph
     cargo run -p rustdb-cli -- info company.rdb
     cargo run -p rustdb-cli -- check company.rdb
 
+    # a database with two tables, made through the Rust API
+    cargo run -p rustdb-catalog --example company -- demo.rdb
+    cargo run -p rustdb-cli -- tables demo.rdb
+
 ## Layout
 
     crates/rustdb-common   errors, logging, shared constants
     crates/rustdb-storage  pages, database file, free pages, buffer pool
+    crates/rustdb-catalog  data types, rows, slotted pages, table heaps, catalog, Database
     crates/rustdb-cli      the `rustdb` program
     docs/                  architecture, requirements, file format, SQL, roadmap, test plan
 

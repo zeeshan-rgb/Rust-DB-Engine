@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/rustdb-common",
     "crates/rustdb-storage",
+    "crates/rustdb-catalog",
     "crates/rustdb-cli",
 ]
 
@@ -17,3 +18,4 @@ repository = "https://github.com/zeeshan-rgb/Rust-DB-Engine"
 [workspace.dependencies]
 rustdb-common = { path = "crates/rustdb-common" }
 rustdb-storage = { path = "crates/rustdb-storage" }
+rustdb-catalog = { path = "crates/rustdb-catalog" }

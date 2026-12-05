@@ -143,8 +143,75 @@ that page is a complete, valid page with the next page number, it is the result 
 interrupted growing allocation. Its number was never returned to anyone, so `open`
 removes it (truncates the file) and logs a warning. Any other length mismatch is damage.
 
-## 9. Table pages (Phase 3)
+## 9. Table and catalog pages (Phase 3)
 
-Slotted page: after the page header, next page number, slot count and free-space offset;
-the slot array grows forward and record data grows backward from the end of the page.
-A row identifier is (page number, slot number). Finalized in Phase 3.
+Defined in Phase 3 (design: [phase3/RECORDS_AND_CATALOG_DESIGN.md](phase3/RECORDS_AND_CATALOG_DESIGN.md)).
+No file written by Phase 2 contains these pages, so the format version stays 1.
+
+### 9.1 Slotted page
+
+Table pages (type 3) and catalog pages (type 2, Metadata) share one layout. Offsets are
+from the start of the page content (byte 24 of the page).
+
+| offset | size | field                                                        |
+|--------|------|--------------------------------------------------------------|
+| 0      | 4    | next page in the chain, 0 = last page                        |
+| 4      | 2    | slot count                                                   |
+| 6      | 2    | record start: lowest content offset used by record data      |
+| 8      | 4    | owner: table id, 0 for the catalog                           |
+| 12     | 4    | reserved, zero                                               |
+| 16     | 4×n  | slots: record offset u16, record length u16; (0, 0) = empty  |
+
+Record data grows backward from the end of the content (4072 bytes); the slot array grows
+forward. A record is 1 to 4052 bytes (`MAX_RECORD_SIZE`: one record and its slot on an
+empty page). Reading a page checks: page type and owner match the chain, the reserved
+field is zero, the slot array ends before record start, and every non-empty slot lies
+inside the record area. (Overlapping records are not detected yet.) Deleting a record empties its slot (slot numbers of other rows never change);
+trailing empty slots are removed. Free space inside a page is compacted when an insert or
+growing update needs it, and is reused only by that page.
+
+A **row identifier** is (page number, slot number). It stays valid until the row is
+deleted, or until an update makes the row too large for its page: then the row moves to
+the table's last page and gets a new row identifier, which the update returns.
+
+A table's pages form a chain from its first page through "next". New rows go to the last
+page; a full last page gets a new page linked after it.
+
+### 9.2 Row
+
+| field        | size                | notes                                       |
+|--------------|---------------------|---------------------------------------------|
+| column count | u16                 |                                             |
+| null bitmap  | ceil(count / 8)     | bit i (byte i/8, bit i%8, LSB first) = 1 if column i is NULL; unused bits zero |
+| values       | per non-null column | INTEGER: i64, 8 bytes. BOOLEAN: 1 byte, 0 or 1. TEXT: u32 length + UTF-8 |
+
+Columns are stored in schema order; types come from the catalog, not the row. A row with
+fewer stored columns than the schema reads the missing ones as NULL. Example:
+`(1, 'Ada', NULL)` is `03 00 | 04 | 01 00 00 00 00 00 00 00 | 03 00 00 00 41 64 61`
+(18 bytes).
+
+### 9.3 Catalog
+
+The catalog is a chain of Metadata pages with owner 0, starting at the header's
+`catalog root` (0 = no tables yet). Each record describes one table:
+
+| field        | size                                              |
+|--------------|---------------------------------------------------|
+| table id     | u32, never 0, never reused                        |
+| first page   | u32                                               |
+| last page    | u32                                               |
+| reserved     | u32, zero                                         |
+| table name   | u16 length + bytes                                |
+| column count | u16, 1 to 255                                     |
+| each column  | name (u16 length + bytes), type u8 (1 INTEGER, 2 TEXT, 3 BOOLEAN), flags u8 (bit 0 NOT NULL, bit 1 PRIMARY KEY, others zero) |
+
+Names are stored lowercase: ASCII letters, digits and `_`, not starting with a digit,
+1 to 63 bytes, unique within a table. At most one PRIMARY KEY column, which is always
+NOT NULL (uniqueness of its values is enforced from Phase 5). Loading
+rejects any record that breaks these rules, duplicate table ids or names, and page
+numbers outside the file.
+
+Write order: creating a table writes the catalog page (if new), the table's first page,
+then the catalog record; dropping a table deletes the catalog record, then frees the
+table's pages. A process crash between steps leaves at worst unused pages, never a
+catalog entry pointing at freed pages. (Full crash safety comes with the WAL in Phase 6.)

@@ -1,4 +1,4 @@
-//! `rustdb` command-line program.
+﻿//! `rustdb` command-line program.
 
 use std::process::ExitCode;
 
@@ -13,6 +13,7 @@ Commands:
   create <FILE>   Create a new, empty database file
   info <FILE>     Show the database header
   check <FILE>    Read every page and report damage
+  tables <FILE>   List the tables and their columns
 
 Options:
   -V, --version   Print version information
@@ -28,6 +29,7 @@ enum Action {
     Create(String),
     Info(String),
     Check(String),
+    Tables(String),
     Unknown(String),
 }
 
@@ -43,7 +45,8 @@ fn parse_args(args: &[String]) -> Action {
         (Some("create"), Some(f)) => Action::Create(f),
         (Some("info"), Some(f)) => Action::Info(f),
         (Some("check"), Some(f)) => Action::Check(f),
-        (Some(cmd @ ("create" | "info" | "check")), None) => {
+        (Some("tables"), Some(f)) => Action::Tables(f),
+        (Some(cmd @ ("create" | "info" | "check" | "tables")), None) => {
             Action::Unknown(format!("{cmd} (missing FILE)"))
         }
         (Some(other), _) => Action::Unknown(other.to_string()),
@@ -96,6 +99,16 @@ fn run(action: Action) -> rustdb_common::Result<()> {
                     report.orphaned_free_pages.len(),
                     report.orphaned_free_pages
                 );
+            }
+        }
+        Action::Tables(file) => {
+            let db = rustdb_catalog::Database::open(&file)?;
+            let tables = db.tables();
+            if tables.is_empty() {
+                println!("{file}: no tables");
+            }
+            for table in tables {
+                println!("{table}");
             }
         }
         Action::Unknown(_) => unreachable!("handled in main"),
@@ -162,11 +175,16 @@ mod tests {
             parse_args(&args(&["check", "a.rdb"])),
             Action::Check("a.rdb".into())
         );
+        assert_eq!(
+            parse_args(&args(&["tables", "a.rdb"])),
+            Action::Tables("a.rdb".into())
+        );
     }
 
     #[test]
     fn missing_or_extra_arguments_are_reported() {
         assert!(matches!(parse_args(&args(&["create"])), Action::Unknown(_)));
+        assert!(matches!(parse_args(&args(&["tables"])), Action::Unknown(_)));
         assert!(matches!(
             parse_args(&args(&["info", "a.rdb", "b.rdb"])),
             Action::Unknown(_)
