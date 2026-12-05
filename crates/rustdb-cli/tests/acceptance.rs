@@ -1,6 +1,7 @@
 //! Phase 4 acceptance test, through the real `rustdb` program: one run pipes a script
 //! that creates tables, inserts thousands of rows, selects, updates and deletes; a
-//! second run (a new process on the same file) checks everything again; then
+//! second run (a new process on the same file) checks everything again, and runs
+//! grouped queries (Phase 4b); then
 //! `rustdb check` checks the file. The expected results are computed here, in Rust,
 //! from a plain model of the data.
 //!
@@ -8,6 +9,7 @@
 //! lines, stopping at the first error, BOM and CRLF input, `.open` and CREATE DATABASE
 //! relative to the current folder.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -170,7 +172,12 @@ fn thousands_of_rows_survive_a_new_process() {
                   SELECT id, customer, amount FROM orders ORDER BY amount DESC, id LIMIT 5;\n\
                   SELECT name, city FROM customers WHERE city = 'bern' OR id > 2998 ORDER BY id;\n\
                   SELECT id FROM customers WHERE vip;\n\
-                  SELECT id FROM orders;\n";
+                  SELECT id FROM orders;\n\
+                  SELECT city, COUNT(*) AS n FROM customers GROUP BY city ORDER BY city;\n\
+                  SELECT customer, COUNT(*) AS n, SUM(amount) AS total, MIN(amount), MAX(amount) \
+                  FROM orders GROUP BY customer HAVING SUM(amount) > 1000 \
+                  ORDER BY total DESC, customer LIMIT 5;\n\
+                  SELECT COUNT(*), SUM(amount), MIN(amount), MAX(amount) FROM orders;\n";
     let mut expected = String::new();
     let low: Vec<&Order> = os.iter().filter(|o| o.amount <= 100).collect();
     // Only the row count is compared for this one: storage order is not specified.
@@ -212,9 +219,66 @@ fn thousands_of_rows_survive_a_new_process() {
             "(12 rows)".into(),
             format!("({vips} rows)"),
             format!("({} rows)", os.len()),
+            "(6 rows)".into(),
+            "(5 rows)".into(),
+            "(1 row)".into(),
         ]
     );
     assert!(run.stdout.contains(&expected), "{}", run.stdout);
+
+    // Phase 4b: the grouped queries, computed here from the model.
+    let mut by_city: BTreeMap<&str, i64> = BTreeMap::new();
+    for c in &cs {
+        *by_city.entry(c.city.as_str()).or_default() += 1;
+    }
+    let mut grouped = rows_result(
+        &["city", "n"],
+        by_city
+            .iter()
+            .map(|(city, n)| vec![Value::Text(city.to_string()), Value::Integer(*n)])
+            .collect(),
+    );
+    // customer -> (count, sum, min, max)
+    let mut by_customer: BTreeMap<i64, (i64, i64, i64, i64)> = BTreeMap::new();
+    for o in &os {
+        let e = by_customer
+            .entry(o.customer)
+            .or_insert((0, 0, i64::MAX, i64::MIN));
+        *e = (
+            e.0 + 1,
+            e.1 + o.amount,
+            e.2.min(o.amount),
+            e.3.max(o.amount),
+        );
+    }
+    let mut top: Vec<(i64, (i64, i64, i64, i64))> = by_customer
+        .into_iter()
+        .filter(|(_, (_, sum, _, _))| *sum > 1000)
+        .collect();
+    top.sort_by(|(c1, a), (c2, b)| b.1.cmp(&a.1).then(c1.cmp(c2)));
+    grouped += &rows_result(
+        &["customer", "n", "total", "MIN(amount)", "MAX(amount)"],
+        top.iter()
+            .take(5)
+            .map(|(c, (n, sum, min, max))| {
+                [*c, *n, *sum, *min, *max]
+                    .into_iter()
+                    .map(Value::Integer)
+                    .collect()
+            })
+            .collect(),
+    );
+    let amounts: Vec<i64> = os.iter().map(|o| o.amount).collect();
+    grouped += &rows_result(
+        &["COUNT(*)", "SUM(amount)", "MIN(amount)", "MAX(amount)"],
+        vec![vec![
+            Value::Integer(amounts.len() as i64),
+            Value::Integer(amounts.iter().sum()),
+            Value::Integer(*amounts.iter().min().unwrap()),
+            Value::Integer(*amounts.iter().max().unwrap()),
+        ]],
+    );
+    assert!(run.stdout.ends_with(&grouped), "{}", run.stdout);
 
     // The file is sound.
     let run = rustdb(&["check", "shop.rdb"], &dir, b"");

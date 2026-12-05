@@ -5,10 +5,11 @@ SQL engine, indexes and transactions.
 
 [![CI](https://github.com/zeeshan-rgb/Rust-DB-Engine/actions/workflows/ci.yml/badge.svg)](https://github.com/zeeshan-rgb/Rust-DB-Engine/actions/workflows/ci.yml)
 
-Status: **Phase 4 (SQL engine) complete**. RustDB stores
-tables and rows in its own file format, keeps them across restarts and detects damage,
-and runs SQL (CREATE/DROP TABLE, INSERT, SELECT with WHERE, ORDER BY and LIMIT, UPDATE,
-DELETE) from the `rustdb sql` shell. There are no indexes (Phase 5) and no crash
+Status: **Phase 4 (SQL engine) complete; Phase 4b part 1 (GROUP BY and aggregates)
+built, awaiting approval**. RustDB stores tables and rows in its own file format, keeps
+them across restarts and detects damage, and runs SQL (CREATE/DROP TABLE, INSERT, SELECT
+with WHERE, GROUP BY, HAVING, COUNT/SUM/MIN/MAX, ORDER BY and LIMIT, UPDATE, DELETE)
+from the `rustdb sql` shell. There are no indexes (Phase 5) and no crash
 atomicity or transactions yet (Phases 6 and 7). The SQL supported is in
 [docs/RUSTDB_SQL_SPECIFICATION.md](docs/RUSTDB_SQL_SPECIFICATION.md).
 
@@ -40,6 +41,11 @@ atomicity or transactions yet (Phases 6 and 7). The SQL supported is in
     ada  |   37
     bob  | NULL
     (2 rows)
+    rustdb> SELECT COUNT(*), COUNT(age), MAX(age) FROM people;
+    COUNT(*) | COUNT(age) | MAX(age)
+    ---------+------------+---------
+           2 |          1 |       36
+    (1 row)
 
 ## Layout
 

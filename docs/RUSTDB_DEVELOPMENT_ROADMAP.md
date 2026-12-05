@@ -128,7 +128,8 @@ subqueries.
   aggregate calls, HAVING, ORDER BY aliases (D4; sort keys are now expressions)
 - [x] Part 1 step 3: executor: Aggregate plan step and hash-aggregation operator,
   HAVING filter, optional row ids on operator rows, end-to-end tests
-- [ ] Part 1 step 4: script test, model test, acceptance queries, spec and docs
+- [x] Part 1 step 4: script test 06_group_by, grouped model test, acceptance queries,
+  SQL specification section, README
 - [ ] Part 1 approval (owner)
 - [ ] Part 2: JOIN
 - [ ] Part 3: subqueries

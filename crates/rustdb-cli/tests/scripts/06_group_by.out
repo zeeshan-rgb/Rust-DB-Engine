@@ -1,0 +1,72 @@
+created table sales
+7 rows affected
+region | orders | counted | total | MIN(qty) | MAX(qty)
+-------+--------+---------+-------+----------+---------
+NULL   |      2 |       1 |     4 |        4 |        4
+north  |      3 |       3 |    14 |        1 |       10
+south  |      2 |       1 |     2 |        2 |        2
+(3 rows)
+COUNT(*) | COUNT(qty) | SUM(qty) | MIN(item) | MAX(item)
+---------+------------+----------+-----------+----------
+       7 |          5 |       20 | ink       | pen
+(1 row)
+COUNT(*) | SUM(qty) | MAX(item)
+---------+----------+----------
+       0 | NULL     | NULL
+(1 row)
+region | COUNT(*)
+-------+---------
+(0 rows)
+region | item | SUM(qty)
+-------+------+---------
+NULL   | pad  | NULL
+NULL   | pen  |        4
+north  | ink  |       10
+north  | pen  |        4
+south  | ink  |        2
+south  | pen  | NULL
+(6 rows)
+paid  | COUNT(*)
+------+---------
+NULL  |        1
+FALSE |        2
+TRUE  |        4
+(3 rows)
+item
+----
+ink
+pad
+pen
+(3 rows)
+item | total
+-----+------
+ink  |    12
+pen  |     8
+(2 rows)
+item
+----
+pad
+(1 row)
+region | n
+-------+--
+north  | 3
+NULL   | 2
+(2 rows)
+region | SUM(qty) * 10 | spread
+-------+---------------+-------
+north  |           130 |      7
+south  |            20 |      0
+NULL   | NULL          | NULL
+(3 rows)
+error: invalid input: column item must be in GROUP BY or inside an aggregate (line 44)
+error: invalid input: aggregates are not allowed in WHERE (use HAVING to filter groups): COUNT(*) (line 45)
+error: invalid input: AVG is not supported yet: RustDB has no decimal type for a fractional average (use SUM(x) and COUNT(x)) (line 46)
+error: invalid input: type error: SUM needs INTEGER, but its argument is TEXT, in SUM(item) (line 47)
+error: syntax error at 48:41: expected ';' or end of input, found '+'
+created table big
+2 rows affected
+error: invalid input: integer overflow in SUM(n) (line 53)
+MAX(n)              | COUNT(*)
+--------------------+---------
+9223372036854775807 |        2
+(1 row)

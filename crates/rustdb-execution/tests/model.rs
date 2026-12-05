@@ -1,10 +1,11 @@
-//! Model test: random INSERT, UPDATE, DELETE and SELECT statements run against the
+//! Model test: random INSERT, UPDATE, DELETE and SELECT statements (also grouped:
+//! GROUP BY, aggregates, HAVING) run against the
 //! engine and against a plain in-memory model of the same table, which must agree
 //! after every statement: same success or failure, same rows. The database is closed
 //! and reopened every few statements.
 //!
 //! The model is small and written separately from the engine: its own WHERE
-//! evaluation (three-valued), its own sort, its own key checks.
+//! evaluation (three-valued), its own sort, its own key checks, its own grouping.
 
 use std::cmp::Ordering;
 use std::path::PathBuf;
@@ -191,7 +192,7 @@ type Change = Box<dyn Fn(&Row) -> Row>;
 struct Model {
     rows: Vec<Row>,
     /// How often each interesting case came up, to show the test reaches them.
-    seen: [u32; 5],
+    seen: [u32; 6],
 }
 
 const REFUSED_INSERT: usize = 0;
@@ -199,6 +200,7 @@ const REFUSED_UPDATE: usize = 1;
 const MOVED_KEY: usize = 2;
 const SELECTED_ROWS: usize = 3;
 const DELETED_ROWS: usize = 4;
+const GROUPED_ROWS: usize = 5;
 
 /// How the engine's result compares with what the model expects.
 fn check_ok(result: &Result<StatementResult, Error>, sql: &str) -> StatementResult {
@@ -416,9 +418,151 @@ impl Model {
             other => panic!("{sql}: {other:?}"),
         }
     }
+
+    /// A grouped SELECT: random WHERE, GROUP BY (none, a, b, c or b and c), every
+    /// aggregate, sometimes HAVING and LIMIT. ORDER BY the GROUP BY columns fixes the
+    /// order, since each group has its own key.
+    fn group_select(&mut self, rng: &mut Rng, s: &mut Session) {
+        let pred = Pred::random(rng, 1);
+        let (by_a, by_b, by_c) = match rng.below(5) {
+            0 => (false, false, false),
+            1 => (true, false, false),
+            2 => (false, true, false),
+            3 => (false, false, true),
+            _ => (false, true, true),
+        };
+        let keys: Vec<&str> = [(by_a, "a"), (by_b, "b"), (by_c, "c")]
+            .into_iter()
+            .filter_map(|(on, name)| on.then_some(name))
+            .collect();
+        let having = match rng.below(3) {
+            0 => None,
+            1 => Some(Having::CountAbove(rng.below(3) as i64)),
+            _ => Some(Having::SumBelow(rng.below(40) as i64 - 20)),
+        };
+        let limit = rng.chance(30).then(|| rng.below(5));
+
+        let mut list: Vec<&str> = keys.clone();
+        list.extend(AGGREGATES);
+        let mut sql = format!("SELECT {} FROM t WHERE {}", list.join(", "), pred.sql());
+        if !keys.is_empty() {
+            sql.push_str(&format!(" GROUP BY {}", keys.join(", ")));
+        }
+        if let Some(h) = &having {
+            sql.push_str(&match h {
+                Having::CountAbove(k) => format!(" HAVING COUNT(*) > {k}"),
+                Having::SumBelow(k) => format!(" HAVING SUM(a) < {k}"),
+            });
+        }
+        if !keys.is_empty() {
+            sql.push_str(&format!(" ORDER BY {}", keys.join(", ")));
+        }
+        if let Some(limit) = limit {
+            sql.push_str(&format!(" LIMIT {limit}"));
+        }
+
+        // The model: a group's key holds only the GROUP BY columns (others None, so
+        // equal everywhere); NULL keys are equal to each other here, as in GROUP BY.
+        let mut groups: Vec<(Row, Vec<&Row>)> = Vec::new();
+        for row in self.rows.iter().filter(|r| pred.keeps(r)) {
+            let key = Row {
+                id: 0,
+                a: if by_a { row.a } else { None },
+                b: if by_b { row.b.clone() } else { None },
+                c: if by_c { row.c } else { None },
+            };
+            match groups.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, members)) => members.push(row),
+                None => groups.push((key, vec![row])),
+            }
+        }
+        // Without GROUP BY there is always one group, even with no rows.
+        if keys.is_empty() && groups.is_empty() {
+            let none = Row {
+                id: 0,
+                a: None,
+                b: None,
+                c: None,
+            };
+            groups.push((none, Vec::new()));
+        }
+        groups.sort_by(|(x, _), (y, _)| {
+            cmp_opt(&x.a, &y.a)
+                .then(cmp_opt(
+                    &x.b.as_ref().map(|b| b.as_bytes()),
+                    &y.b.as_ref().map(|b| b.as_bytes()),
+                ))
+                .then(cmp_opt(&x.c, &y.c))
+        });
+        let mut expected = Vec::new();
+        for (key, members) in &groups {
+            let a_values: Vec<i64> = members.iter().filter_map(|r| r.a).collect();
+            let sum = (!a_values.is_empty()).then(|| a_values.iter().sum::<i64>());
+            let kept = match &having {
+                None => true,
+                Some(Having::CountAbove(k)) => members.len() as i64 > *k,
+                Some(Having::SumBelow(k)) => sum.is_some_and(|s| s < *k),
+            };
+            if !kept {
+                continue;
+            }
+            let printed = key.printed();
+            let mut out: Vec<String> = Vec::new();
+            for (on, i) in [(by_a, 1), (by_b, 2), (by_c, 3)] {
+                if on {
+                    out.push(printed[i].clone());
+                }
+            }
+            let min_b = members
+                .iter()
+                .filter_map(|r| r.b.as_ref())
+                .min_by(|x, y| x.as_bytes().cmp(y.as_bytes()));
+            let max_c = members.iter().filter_map(|r| r.c).max();
+            out.extend([
+                members.len().to_string(),
+                a_values.len().to_string(),
+                int_or_null(sum),
+                int_or_null(a_values.iter().min().copied()),
+                int_or_null(a_values.iter().max().copied()),
+                min_b.map_or("NULL".into(), |b| format!("'{}'", b.replace('\'', "''"))),
+                max_c.map_or("NULL".into(), |c| c.to_string().to_uppercase()),
+            ]);
+            expected.push(out);
+        }
+        if let Some(limit) = limit {
+            expected.truncate(limit as usize);
+        }
+        match check_ok(&run(s, &sql), &sql) {
+            StatementResult::Rows { rows, .. } => {
+                let actual: Vec<Vec<String>> = rows
+                    .iter()
+                    .map(|r| r.iter().map(|v| v.to_string()).collect())
+                    .collect();
+                assert_eq!(actual, expected, "{sql}");
+                if actual.len() >= 2 {
+                    self.seen[GROUPED_ROWS] += 1;
+                }
+            }
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
 }
 
-fn model_run(seed: u64, steps: usize) -> [u32; 5] {
+/// Every grouped SELECT computes all of these, after the GROUP BY columns.
+const AGGREGATES: [&str; 7] = [
+    "COUNT(*)", "COUNT(a)", "SUM(a)", "MIN(a)", "MAX(a)", "MIN(b)", "MAX(c)",
+];
+
+enum Having {
+    CountAbove(i64),
+    SumBelow(i64),
+}
+
+fn int_or_null(v: Option<i64>) -> String {
+    v.map_or("NULL".into(), |v| v.to_string())
+}
+
+fn model_run(seed: u64, steps: usize) -> [u32; 6] {
     let dir = std::env::temp_dir().join(format!("rustdb-model-{}-{seed}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -433,14 +577,15 @@ fn model_run(seed: u64, steps: usize) -> [u32; 5] {
     let mut rng = Rng(seed);
     let mut model = Model {
         rows: Vec::new(),
-        seen: [0; 5],
+        seen: [0; 6],
     };
     for step in 0..steps {
         match rng.below(10) {
             0..=3 => model.insert(&mut rng, &mut s),
             4..=5 => model.update(&mut rng, &mut s),
             6 => model.delete(&mut rng, &mut s),
-            _ => model.select(&mut rng, &mut s),
+            7..=8 => model.select(&mut rng, &mut s),
+            _ => model.group_select(&mut rng, &mut s),
         }
         if step % 50 == 49 {
             // Restart: everything must come back from the file.
@@ -468,7 +613,7 @@ fn engine_agrees_with_the_model() {
         assert!(
             seen.iter().all(|&n| n >= 3),
             "seed {seed} rarely reached some cases (refused insert, refused update, \
-             moved key, selected rows, deleted rows): {seen:?}"
+             moved key, selected rows, deleted rows, grouped rows): {seen:?}"
         );
     }
 }

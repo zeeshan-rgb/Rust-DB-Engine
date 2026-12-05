@@ -1,7 +1,9 @@
 # RustDB SQL Specification (v0.1 subset)
 
 Status: **approved** (2026-12-06) with the Phase 4 design
-([phase4/SQL_ENGINE_DESIGN.md](phase4/SQL_ENGINE_DESIGN.md)).
+([phase4/SQL_ENGINE_DESIGN.md](phase4/SQL_ENGINE_DESIGN.md)). GROUP BY and aggregates
+follow the Phase 4b design ([phase4b/GROUP_BY_DESIGN.md](phase4b/GROUP_BY_DESIGN.md)),
+whose decisions were approved 2026-12-06.
 
 ## Lexical rules
 
@@ -23,7 +25,9 @@ No implicit conversions: `'5' = 5` is a type error.
     CREATE TABLE name (col type [NOT NULL] [PRIMARY KEY], ...);
     DROP TABLE name;
     INSERT INTO name [(col, ...)] VALUES (expr, ...), ...;
-    SELECT * | expr [AS alias], ... FROM name [WHERE expr] [ORDER BY col [ASC|DESC], ...] [LIMIT n];
+    SELECT * | expr [AS alias], ... FROM name [WHERE expr]
+        [GROUP BY col, ...] [HAVING expr]
+        [ORDER BY col [ASC|DESC], ...] [LIMIT n];
     UPDATE name SET col = expr, ... [WHERE expr];
     DELETE FROM name [WHERE expr];
 
@@ -35,6 +39,33 @@ No implicit conversions: `'5' = 5` is a type error.
   standard SQL. NULL sorts first in ASC and last in DESC. The sort is stable.
 - LIMIT takes an integer literal ≥ 0.
 - UPDATE expressions see the row's values before the update.
+
+## GROUP BY and aggregates
+
+Aggregates: `COUNT(*)`, `COUNT(x)`, `SUM(x)`, `MIN(x)`, `MAX(x)`. `SUM` needs
+INTEGER; `MIN` and `MAX` take any type and return it; `COUNT` returns INTEGER. `AVG`
+is not supported yet: RustDB has no fractional type (use `SUM(x)` and `COUNT(x)`).
+Function names are not reserved words.
+
+- **Grouping:** GROUP BY takes column names only. Rows with equal values in them form a
+  group; all NULLs in a GROUP BY column count as equal. Each group gives one row.
+- **No GROUP BY, but an aggregate** (in the select list or HAVING): the whole table
+  (after WHERE) is one group, so the result has exactly one row, even when no row
+  matches. With GROUP BY, no matching rows means no groups and no result rows.
+- **What may be selected:** in a grouped SELECT, every column outside an aggregate must
+  be a GROUP BY column. `*` is not allowed. An aggregate's argument cannot hold another
+  aggregate.
+- **Order of work:** WHERE filters rows, then rows are grouped, then HAVING filters
+  groups, then ORDER BY and LIMIT. So aggregates are not allowed in WHERE (use HAVING);
+  HAVING keeps a group only when it is TRUE, and needs GROUP BY or an aggregate. In a
+  grouped SELECT, ORDER BY may name a GROUP BY column or a select-list alias (which may
+  stand for an aggregate).
+- **NULLs:** every aggregate except `COUNT(*)` skips NULL values. Over no values,
+  `SUM`, `MIN` and `MAX` give NULL, and `COUNT` gives 0.
+- **Overflow:** a `SUM` past the INTEGER range is an error ("integer overflow in
+  SUM(x)"), never a silent wrap.
+- **Order of groups:** without ORDER BY the order of result rows is unspecified, as for
+  any SELECT.
 
 ## Expressions
 
@@ -97,5 +128,5 @@ that file already exists. It does not switch to the new database; the shell comm
 
 ## Later additions
 
-Phase 4b, each designed and approved separately: GROUP BY and aggregates, then JOIN,
-then subqueries.
+Phase 4b, each designed and approved separately: GROUP BY and aggregates (above), then
+JOIN, then subqueries.

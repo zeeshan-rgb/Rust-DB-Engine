@@ -168,7 +168,7 @@ select-list alias.
   `ORDER BY` an alias is no longer an error.
 - Grouped SELECTs bound but answered "not implemented yet" until step 3 (done).
 
-## 8. Tests (planned)
+## 8. Tests
 
 - **Parser:** calls, `COUNT(*)`, GROUP BY, HAVING; errors with positions; round
   trips; random expressions with calls.
@@ -183,6 +183,21 @@ select-list alias.
   independent in-memory computation, with restarts.
 - **Acceptance:** grouped queries over the 9,000-row CLI acceptance data, with results
   computed in Rust.
+
+**As built (step 4):**
+
+- `06_group_by.sql`: 7 sales rows with NULL regions, NULL quantities and NULL
+  booleans; every rule of §5, GROUP BY on TEXT, two columns and BOOLEAN, HAVING
+  dropping a NULL sum, ORDER BY an alias with LIMIT, five binder/parser errors and SUM
+  overflow. Every output line was worked out by hand before blessing, and all matched.
+- Model test: one statement in ten is a grouped SELECT: random WHERE, GROUP BY none /
+  `a` / `b` / `c` / `b, c`, all seven aggregates (`COUNT(*)`, `COUNT(a)`,
+  `SUM(a)`, `MIN(a)`, `MAX(a)`, `MIN(b)`, `MAX(c)`), sometimes HAVING
+  (`COUNT(*) > k` or `SUM(a) < k`) and LIMIT, compared with the model's own
+  grouping. Each seed must produce at least three results with two or more groups.
+- Acceptance: the second process runs three grouped queries (per city; per customer
+  with HAVING, ORDER BY an alias, LIMIT; whole-table totals) over the data left after
+  run 1 (3,000 customers, about 5,800 orders).
 
 ## 9. Decisions (approved 2026-12-06: all eight, option (a))
 
@@ -207,4 +222,4 @@ Each step is tested, pushed and CI-checked before the next, as in Phase 4:
 1. `rustdb-sql`: GROUP, HAVING, function-call syntax, AST, printer, parser tests.
 2. Binder: grouping rules, group-row binding, ORDER BY aliases (D4).
 3. Executor: Aggregate operator (D5), HAVING, tuple row ids optional, plan Display.
-4. Script, model and acceptance tests; specification and docs; owner approval.
+4. Script, model and acceptance tests; specification and docs (done); owner approval.
