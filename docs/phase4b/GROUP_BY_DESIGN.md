@@ -1,7 +1,8 @@
 # Phase 4b, part 1 — GROUP BY and Aggregates: Design Note
 
 Status: **approved** by the owner on 2026-12-06: all eight recommendations in §9,
-option (a) each.
+option (a) each. Built in four steps, and part 1 **approved** by the owner on
+2026-12-06.
 
 Phase 4b adds SQL in three separately approved parts: (1) GROUP BY and aggregates,
 (2) JOIN, (3) subqueries. This note covers part 1 only. It builds on Phase 4

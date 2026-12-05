@@ -130,7 +130,7 @@ subqueries.
   HAVING filter, optional row ids on operator rows, end-to-end tests
 - [x] Part 1 step 4: script test 06_group_by, grouped model test, acceptance queries,
   SQL specification section, README
-- [ ] Part 1 approval (owner)
+- [x] Part 1 approval (owner), 2026-12-06 (built in a4177041 and earlier steps, CI green)
 - [ ] Part 2: JOIN
 - [ ] Part 3: subqueries
 
