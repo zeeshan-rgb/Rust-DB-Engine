@@ -9,7 +9,7 @@ documentation, approval. A phase starts only after the previous one is approved.
 | 1     | Project foundation                   | 1         | Done        |
 | 2     | Storage engine                       | 1         | Done        |
 | 3     | Records and catalog                  | 1         | Done        |
-| 4     | SQL query engine                     | 1 (v0.1)  | Not started |
+| 4     | SQL query engine                     | 1 (v0.1)  | In progress |
 | 5     | Indexing                             | 2         | Not started |
 | 6     | WAL and crash recovery               | 2         | Not started |
 | 7     | Transactions and concurrency         | 2         | Not started |
@@ -85,6 +85,22 @@ Phase 3 complete on 2026-12-06.
 Not in Phase 3 (by decision): rows larger than one page, reusing free space across
 pages, crash atomicity (Phase 6), snapshot isolation for scans (Phase 7), indexed
 PRIMARY KEY lookups (Phase 5), DEFAULT values and adding NOT NULL columns.
+
+## Phase 4 checklist
+
+Design: [phase4/SQL_ENGINE_DESIGN.md](phase4/SQL_ENGINE_DESIGN.md). Crates: `rustdb-sql`,
+`rustdb-execution`.
+
+- [x] Design note drafted
+- [x] Design decisions D1–D6 approved (owner), 2026-12-06; SQL specification approved
+- [ ] Step 1: `rustdb-sql` (tokens, lexer, AST, parser)
+- [ ] Step 2: `Error::Syntax` and `Error::Constraint`
+- [ ] Step 3: binder and expression evaluation
+- [ ] Step 4: planner, executor, session, check-first INSERT/UPDATE/DELETE
+- [ ] Step 5: `rustdb sql` shell, script tests, model and acceptance tests, docs
+- [ ] Phase approval (owner)
+
+Phase 4b (separate approvals): GROUP BY and aggregates, JOIN, subqueries.
 
 ## First real milestone
 

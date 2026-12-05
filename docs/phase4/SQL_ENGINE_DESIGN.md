@@ -1,0 +1,231 @@
+# Phase 4 — SQL Query Engine: Design Note
+
+Status: **approved** (2026-12-06): decisions D1–D6 in §14, all recommendations (a).
+
+## 1. Goal
+
+Users talk to RustDB in SQL. Completion requirement (roadmap): *a user can create tables,
+insert information, run SELECT queries, update records and delete records using SQL*,
+and the data survives a restart. This makes RustDB a working, disk-persistent relational
+database (v0.1). It still has no transactions, no crash safety and no concurrency.
+
+SQL supported: the v0.1 subset in [RUSTDB_SQL_SPECIFICATION.md](../RUSTDB_SQL_SPECIFICATION.md):
+
+    CREATE DATABASE name;
+    CREATE TABLE name (col type [NOT NULL] [PRIMARY KEY], ...);
+    DROP TABLE name;
+    INSERT INTO name [(col, ...)] VALUES (expr, ...), ...;
+    SELECT * | col, ... FROM name [WHERE expr] [ORDER BY col [ASC|DESC], ...] [LIMIT n];
+    UPDATE name SET col = expr, ... [WHERE expr];
+    DELETE FROM name [WHERE expr];
+
+GROUP BY, aggregates, JOIN and subqueries: decision **D4**.
+
+The front end is our own. We use no SQL parser library and no other database.
+
+## 2. Crates and the path of one statement
+
+Two new crates, as planned in RUSTDB_ARCHITECTURE.md:
+
+| Crate | Modules | Depends on |
+|-------|---------|------------|
+| `rustdb-sql` | `token`, `lexer`, `ast`, `parser` | rustdb-common only: it knows nothing about tables |
+| `rustdb-execution` | `binder`, `expr` (evaluation), `planner`, `executor`, `session` | rustdb-sql, rustdb-catalog |
+
+`rustdb-cli` gains a `sql` command on top of `rustdb-execution`.
+
+```
+"SELECT name FROM users WHERE id > 1 ORDER BY name;"
+  │ lexer      → tokens: SELECT, Ident(name), FROM, Ident(users), WHERE, ...  (with line:column)
+  │ parser     → AST: Select { columns, from, where, order_by, limit }       (syntax only)
+  │ binder     → bound statement: table found, columns → indexes, types checked
+  │ planner    → plan: Project(Limit(Sort(Filter(Scan users))))
+  │ executor   → runs the plan against rustdb_catalog::Database
+  ▼ result     → columns + rows, or "N rows affected"
+```
+
+Each stage has its own job and its own unit tests, and each can be debugged alone. For
+example, a parse error never reaches the binder.
+
+## 3. Lexer (`rustdb-sql::lexer`)
+
+- **Tokens:** keywords, identifiers, integer literals, string literals, and the
+  operators `= <> != < <= > >= + - * /`, plus `( ) , ; .`.
+- **Every token records its line and column**, which syntax errors report.
+- **Keywords and identifiers:** keywords are case-insensitive. Identifiers are
+  lowercased, matching the catalog rules: letters, digits and `_`, not starting with a
+  digit, 1 to 63 bytes. Quoted identifiers come later.
+- **Strings:** single quotes, with `''` for a quote inside. Any UTF-8 is allowed. An
+  unterminated string is an error.
+- **Integers:** digits only. The value is checked during parsing, so `-9223372036854775808`
+  (`i64::MIN`) works.
+- **Comments:** `--` to the end of the line. Whitespace is ignored.
+
+## 4. AST (`rustdb-sql::ast`)
+
+Plain Rust enums and structs: `Statement`, `Expr`, `SelectItem`, `OrderBy` and so on.
+
+- Every AST node implements `Display` that prints valid SQL.
+- The tests use this for round trips: parse → print → parse must give the same AST.
+
+## 5. Parser (`rustdb-sql::parser`)
+
+- **Hand-written recursive descent**, one function per grammar rule, so it is easy to
+  step through in a debugger.
+- **Expressions use precedence climbing.** From lowest to highest:
+
+| Level | Operators |
+|-------|-----------|
+| 1 | `OR` |
+| 2 | `AND` |
+| 3 | `NOT` (prefix) |
+| 4 | `= <> != < <= > >=`, `IS [NOT] NULL` (not chained: `a < b < c` is an error) |
+| 5 | `+ -` |
+| 6 | `* /` |
+| 7 | unary `-` |
+| 8 | literal, column, `( expr )` |
+
+- **Several statements in one input** are separated by `;`. The last `;` is optional.
+- **Errors** look like `syntax error at 1:15: expected FROM, found WHERE`.
+
+## 6. Binder (`rustdb-execution::binder`)
+
+The binder turns the AST into a bound statement using the catalog:
+
+- **Names:** tables and columns are looked up by name. An unknown table or column is an
+  error. `SELECT *` expands to every column in order.
+- **Column references:** each becomes a column index.
+- **Types are checked before anything runs**, so a mistake is reported before any row is
+  touched:
+  - arithmetic needs INTEGER operands;
+  - comparisons need two operands of the same type;
+  - `AND`, `OR` and `NOT` need BOOLEAN;
+  - WHERE must be BOOLEAN;
+  - `SET col = expr` and INSERT values must match the column type.
+  - NULL fits anywhere.
+- **INSERT:** checks the column list (no duplicates, all columns exist). Columns that
+  aren't listed get NULL, so a NOT NULL column that isn't listed is an error at bind time.
+- **VALUES** may contain only expressions without column references.
+- **ORDER BY** may name any column of the table, also one that isn't selected.
+- **LIMIT** takes an integer literal ≥ 0.
+
+## 7. Expression rules (`rustdb-execution::expr`)
+
+- **NULL logic is three-valued:**
+  - a comparison or arithmetic with NULL gives NULL;
+  - `NULL AND FALSE` = FALSE, `NULL OR TRUE` = TRUE (SQL truth tables);
+  - WHERE keeps a row only when the result is TRUE.
+  - `IS NULL` and `IS NOT NULL` never give NULL.
+- **INTEGER:** 64-bit. Overflow is an error (`integer overflow`), never a silent wrap.
+  `/` truncates toward zero, and division by zero is an error.
+- **TEXT:** compared byte by byte (binary order, case-sensitive), like the PRIMARY KEY
+  check in Phase 3.
+- **BOOLEAN:** FALSE < TRUE.
+- **No implicit conversions:** `'5' = 5` is a type error at bind time.
+
+## 8. Planner (`rustdb-execution::planner`)
+
+A fixed, rule-based plan; cost-based choices are Phase 8.
+
+- **SELECT:** `Scan(table) → Filter(WHERE) → Sort(ORDER BY) → Limit → Project(columns)`.
+  Project comes last, so ORDER BY can use columns that aren't selected.
+- **UPDATE and DELETE:** `Scan → Filter` first collects the matching rows (row id and
+  current values), then changes them.
+  - Collecting first is required: Phase 3's cursor can return a moved row twice.
+    This is the classic "Halloween problem".
+  - It costs memory proportional to the rows changed.
+- **No index use yet** (Phase 5). `WHERE id = 5` scans the table.
+- **EXPLAIN** comes in Phase 8. A `Display` for plans is written now for tests and
+  debugging.
+
+## 9. Executor (`rustdb-execution::executor`)
+
+Model: decision **D3**.
+
+- **Sort:** keeps every row in memory, then does a stable sort. Two sorted rows with equal
+  keys stay in scan order.
+- **NULL order:** NULLs come first in ASC and last in DESC, because NULL counts as the
+  smallest value. This is the SQLite and MySQL behaviour; PostgreSQL does the opposite.
+- **Constraints:** the executor checks NOT NULL and PRIMARY KEY through the Phase 3
+  `Database` API, which already enforces both.
+
+## 10. Statement results and errors
+
+```rust
+pub enum StatementResult {
+    Rows { columns: Vec<String>, rows: Vec<Row> },
+    Affected { count: u64 },                 // INSERT, UPDATE, DELETE
+    Done { message: String },                // CREATE TABLE, DROP TABLE, CREATE DATABASE
+}
+```
+
+Error kinds: decision **D5**. A failing statement stops the input; earlier statements
+stay done. What a failing statement leaves behind: decision **D1**.
+
+## 11. Session and CREATE DATABASE
+
+`rustdb_execution::Session` holds the open database (or none) and runs SQL text:
+`session.execute(sql) -> Result<Vec<StatementResult>>`. What CREATE DATABASE does to the
+session: decision **D2**.
+
+## 12. CLI: `rustdb sql [FILE]`
+
+- **Input:**
+  - interactive: prompt `rustdb>`, statements end with `;`, results shown as a table;
+  - from a file or pipe: `rustdb sql company.rdb < script.sql`. No prompt is shown when
+    input isn't a terminal.
+- **Dot commands** (not SQL, handled by the shell):
+  - `.open FILE`
+  - `.tables`
+  - `.schema [TABLE]`
+  - `.help`
+  - `.quit`
+- **Line editing:** none, to keep within the dependency rules. Arrow-key history could
+  come with a library later if approved.
+- **Exit code:** non-zero when any statement failed (for scripts).
+
+## 13. Tests (planned)
+
+- **Lexer:** every token kind, positions, string escapes, comments, bad characters,
+  unterminated strings, integer limits.
+- **Parser:**
+  - every statement form;
+  - precedence table cases;
+  - an error for each kind of mistake, with its position;
+  - AST round trips;
+  - random expressions generated, printed and re-parsed.
+- **Binder:** unknown table or column, type errors, INSERT column lists, NOT NULL
+  without a value.
+- **Expressions:** NULL truth tables, overflow, division by zero, text ordering.
+- **Executor and end to end:** `.sql` script files with their expected output, checked
+  in `tests/`, covering every statement and clause.
+- **Model test:** random INSERT, UPDATE, DELETE and SELECT … WHERE … ORDER BY … LIMIT
+  statements against an in-memory model, with restarts.
+- **Acceptance (completion requirement):** a script creates tables, inserts thousands of
+  rows, selects with WHERE, ORDER BY and LIMIT, updates and deletes; then the database
+  is closed, reopened and checked again.
+- **CLI:** a script piped into `rustdb sql`, checking output and exit code.
+
+## 14. Decisions (approved by the owner on 2026-12-06: all six recommendations, option (a))
+
+| # | Decision | Options | Recommendation |
+|---|----------|---------|----------------|
+| D1 | What a failing INSERT, UPDATE or DELETE leaves behind | (a) **check first, then write**: compute every new row and check types, NOT NULL and keys (including duplicates inside the same statement) before changing anything. Most errors then change nothing. A failure during writing (disk error, or a key clash only visible mid-way, e.g. `SET id = id + 1`) can still leave the statement half done until Phase 7. (b) row by row: stop at the first failing row; earlier rows stay changed | **(a)** |
+| D2 | CREATE DATABASE and the session | (a) creates `name.rdb` next to the open database (or in the current folder if none is open) and **does not switch** to it; `.open name.rdb` switches. (b) creates and switches at once | **(a)**: no surprise about which file later statements change |
+| D3 | Executor model | (a) **pull-based iterators** ("Volcano"): each plan step asks the one below for the next row. Rows stream, LIMIT stops the scan early, and Phase 5 and 8 add operators easily. (b) each step builds a full `Vec` of rows, then passes it up: simplest, but uses memory for every step | **(a)**: still simple, and it is how real engines work |
+| D4 | GROUP BY, aggregates, JOIN, subqueries | (a) Phase 4 = the SQL spec above. Once that works and is approved, **Phase 4b** adds GROUP BY and aggregates, then JOIN, then subqueries, each designed and approved separately. (b) all of it in one go | **(a)**: smaller steps you can follow and debug |
+| D5 | Error kinds | (a) add `Error::Syntax` and `Error::Constraint` (NOT NULL, duplicate key) to rustdb-common; everything else stays `InvalidInput`. (b) keep `InvalidInput` for all with message prefixes | **(a)**: programs (later SDKs) can tell the kinds apart |
+| D6 | SELECT list | (a) **expressions with optional `AS` alias**, e.g. `SELECT name, id * 2 AS double FROM t`. Small extension of the spec; the evaluator exists anyway. (b) only `*` or column names, as the spec says | **(a)** |
+
+The SQL specification has been updated with the rules from §3 to §9 and these decisions.
+
+## 15. Build order
+
+Each step is tested and pushed before the next:
+
+1. `rustdb-sql`: tokens, lexer, AST, parser.
+2. `rustdb-common`: `Error::Syntax` and `Error::Constraint` (D5); `rustdb-catalog`
+   reports NOT NULL and duplicate keys as `Constraint`.
+3. `rustdb-execution`: binder and expression evaluation.
+4. Planner, executor (pull-based, D3) and `Session` (D2), with check-first DML (D1).
+5. `rustdb sql` shell, script tests, model test, acceptance test, docs.

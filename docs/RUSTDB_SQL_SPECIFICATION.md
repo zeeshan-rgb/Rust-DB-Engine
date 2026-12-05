@@ -1,16 +1,21 @@
 # RustDB SQL Specification (v0.1 subset)
 
-Status: draft. To be approved before Phase 4.
+Status: **approved** (2026-12-06) with the Phase 4 design
+([phase4/SQL_ENGINE_DESIGN.md](phase4/SQL_ENGINE_DESIGN.md)).
 
 ## Lexical rules
 
 - Keywords are case-insensitive. Identifiers are case-insensitive and stored lowercase.
-- Strings use single quotes; `''` is an escaped quote.
-- Statements end with `;`. Comments start with `--`.
+  An identifier is letters, digits and `_`, not starting with a digit, 1 to 63 bytes.
+  Quoted identifiers are not supported yet.
+- Strings use single quotes; `''` is an escaped quote. Any UTF-8 is allowed.
+- Integer literals are decimal digits; `-9223372036854775808` is accepted.
+- Statements end with `;` (optional after the last one). Comments start with `--`.
 
 ## Types
 
-`INTEGER` (64-bit signed), `TEXT` (UTF-8), `BOOLEAN`, and `NULL`.
+`INTEGER` (64-bit signed), `TEXT` (UTF-8), `BOOLEAN` (`TRUE`, `FALSE`), and `NULL`.
+No implicit conversions: `'5' = 5` is a type error.
 
 ## Statements
 
@@ -18,22 +23,62 @@ Status: draft. To be approved before Phase 4.
     CREATE TABLE name (col type [NOT NULL] [PRIMARY KEY], ...);
     DROP TABLE name;
     INSERT INTO name [(col, ...)] VALUES (expr, ...), ...;
-    SELECT * | col, ... FROM name [WHERE expr] [ORDER BY col [ASC|DESC], ...] [LIMIT n];
+    SELECT * | expr [AS alias], ... FROM name [WHERE expr] [ORDER BY col [ASC|DESC], ...] [LIMIT n];
     UPDATE name SET col = expr, ... [WHERE expr];
     DELETE FROM name [WHERE expr];
 
+- INSERT: unlisted columns get NULL. VALUES expressions cannot refer to columns.
+- SELECT list: `*`, or expressions with an optional `AS alias`. Without an alias, a column
+  is named after itself and any other expression after its SQL text.
+- ORDER BY may name any column of the table, including one not selected. NULL sorts
+  first in ASC and last in DESC. The sort is stable.
+- LIMIT takes an integer literal ≥ 0.
+- UPDATE expressions see the row's values before the update.
+
 ## Expressions
 
-Literals, column names, `= <> < <= > >=`, `AND OR NOT`, `IS NULL`, `IS NOT NULL`,
-`+ - * /` on integers, parentheses.
+Literals, column names, `= <> != < <= > >=`, `AND OR NOT`, `IS NULL`, `IS NOT NULL`,
+`+ - * /` on integers, unary `-`, parentheses.
 
-Comparisons with NULL give NULL. WHERE keeps a row only when the result is TRUE.
+Precedence, lowest first: `OR`; `AND`; `NOT`; comparisons and `IS [NOT] NULL` (not
+chained); `+ -`; `* /`; unary `-`.
+
+Types are checked before a statement runs:
+- arithmetic needs INTEGER;
+- comparisons need equal types;
+- `AND OR NOT` need BOOLEAN;
+- WHERE must be BOOLEAN;
+- NULL fits any type.
+
+**Values:**
+- Comparisons and arithmetic with NULL give NULL. `AND`/`OR` follow SQL's three-valued
+  truth tables. WHERE keeps a row only when the result is TRUE.
+- Integer overflow and division by zero are errors. `/` truncates toward zero.
+- TEXT compares byte by byte (case-sensitive). FALSE < TRUE.
+
+## Errors
+
+| Kind | When |
+|------|------|
+| Syntax | The text is not valid SQL (with line:column) |
+| Constraint | NOT NULL violated, duplicate PRIMARY KEY |
+| InvalidInput | Unknown table or column, type error, overflow, division by zero, other misuse |
+| Corrupt | Damaged database file |
+
+INSERT, UPDATE and DELETE compute and check every changed row before writing. A
+statement that fails those checks changes nothing. Before Phase 7 (transactions), a
+failure while writing (for example a disk error, or a key clash that only shows mid-way
+such as `SET id = id + 1`) can leave a statement partly applied. A failing statement
+stops the rest of the input; earlier statements stay done.
 
 ## CREATE DATABASE
 
 Each database is one file. `CREATE DATABASE company` creates `company.rdb` in the same
-folder as the current database, and fails if that file already exists.
+folder as the current database (or the current folder if none is open), and fails if
+that file already exists. It does not switch to the new database; the shell command
+`.open company.rdb` does.
 
 ## Later additions
 
-Before v0.2: GROUP BY, aggregates, JOIN, subqueries.
+Phase 4b, each designed and approved separately: GROUP BY and aggregates, then JOIN,
+then subqueries.
