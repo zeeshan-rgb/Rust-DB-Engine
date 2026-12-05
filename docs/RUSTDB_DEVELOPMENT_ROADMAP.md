@@ -101,7 +101,8 @@ Design: [phase4/SQL_ENGINE_DESIGN.md](phase4/SQL_ENGINE_DESIGN.md). Crates: `rus
   a NULL in a NOT NULL column and a duplicate PRIMARY KEY as `Constraint`; a wrong
   value count or type stays `InvalidInput`, and a stored row that breaks a rule is
   still `Corrupt` in `check_tables`.
-- [ ] Step 3: binder and expression evaluation
+- [x] Step 3: binder and expression evaluation (new crate `rustdb-execution`:
+  `binder`, `expr`). `AND`/`OR` stop early, left to right.
 - [ ] Step 4: planner, executor, session, check-first INSERT/UPDATE/DELETE
 - [ ] Step 5: `rustdb sql` shell, script tests, model and acceptance tests, docs
 - [ ] Phase approval (owner)

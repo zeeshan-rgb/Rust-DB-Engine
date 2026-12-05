@@ -1,0 +1,457 @@
+//! Bound expressions and how they are evaluated (design note §7).
+//!
+//! A [`BoundExpr`] is what the binder makes of a parsed expression: column names are
+//! now positions in the row, and the types have been checked. Evaluating it against
+//! one row gives a [`Value`].
+//!
+//! Rules:
+//! - **NULL:** arithmetic, comparisons, `NOT` and unary minus with a NULL operand give
+//!   NULL. `AND` and `OR` follow SQL's three-valued truth tables. `IS [NOT] NULL` never
+//!   gives NULL.
+//! - **AND / OR stop early, left to right:** `FALSE AND x` is FALSE and `TRUE OR x` is
+//!   TRUE without evaluating `x`. So `b <> 0 AND a / b > 1` never divides by zero.
+//! - **INTEGER:** 64-bit; overflow is an error, never a silent wrap. `/` truncates
+//!   toward zero; division by zero is an error.
+//! - **TEXT** compares byte by byte (case-sensitive); **BOOLEAN**: FALSE < TRUE.
+//!
+//! The binder guarantees operand types. If one is wrong anyway (a bug), evaluation
+//! returns an "internal error" instead of panicking.
+
+use std::cmp::Ordering;
+
+use rustdb_catalog::Value;
+use rustdb_common::{Error, Result};
+use rustdb_sql::BinaryOp;
+
+/// An expression whose names are resolved and whose types are checked.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BoundExpr {
+    Literal(Value),
+    /// The value of the row's column at this position.
+    Column(usize),
+    Not(Box<BoundExpr>),
+    /// Arithmetic minus.
+    Neg(Box<BoundExpr>),
+    Binary {
+        op: BinaryOp,
+        left: Box<BoundExpr>,
+        right: Box<BoundExpr>,
+    },
+    /// `IS NULL`, or `IS NOT NULL` when `negated`.
+    IsNull {
+        expr: Box<BoundExpr>,
+        negated: bool,
+    },
+}
+
+impl BoundExpr {
+    /// Evaluates the expression for one row (`row[i]` is column `i`). Expressions
+    /// without columns, such as INSERT values, are evaluated with an empty row.
+    pub fn eval(&self, row: &[Value]) -> Result<Value> {
+        match self {
+            BoundExpr::Literal(v) => Ok(v.clone()),
+            BoundExpr::Column(i) => row.get(*i).cloned().ok_or_else(|| {
+                internal(format!("column {i} asked of a row of {} values", row.len()))
+            }),
+            BoundExpr::Not(e) => Ok(match truth(e.eval(row)?, "NOT")? {
+                None => Value::Null,
+                Some(b) => Value::Boolean(!b),
+            }),
+            BoundExpr::Neg(e) => match e.eval(row)? {
+                Value::Null => Ok(Value::Null),
+                Value::Integer(n) => n
+                    .checked_neg()
+                    .map(Value::Integer)
+                    .ok_or_else(|| overflow(format!("-({n})"))),
+                other => Err(internal(format!("minus applied to {other}"))),
+            },
+            BoundExpr::IsNull { expr, negated } => {
+                Ok(Value::Boolean(expr.eval(row)?.is_null() != *negated))
+            }
+            BoundExpr::Binary { op, left, right } => match op {
+                BinaryOp::And => and(left, right, row),
+                BinaryOp::Or => or(left, right, row),
+                _ => apply(*op, left.eval(row)?, right.eval(row)?),
+            },
+        }
+    }
+}
+
+/// A BOOLEAN or NULL value as `Some(bool)` / `None`.
+fn truth(value: Value, op: &str) -> Result<Option<bool>> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Boolean(b) => Ok(Some(b)),
+        other => Err(internal(format!("{op} applied to {other}"))),
+    }
+}
+
+/// `left AND right`: FALSE if either side is FALSE, else NULL if either is NULL,
+/// else TRUE. The right side is not evaluated when the left is FALSE.
+fn and(left: &BoundExpr, right: &BoundExpr, row: &[Value]) -> Result<Value> {
+    let l = truth(left.eval(row)?, "AND")?;
+    if l == Some(false) {
+        return Ok(Value::Boolean(false));
+    }
+    let r = truth(right.eval(row)?, "AND")?;
+    Ok(match (l, r) {
+        (_, Some(false)) => Value::Boolean(false),
+        (Some(true), Some(true)) => Value::Boolean(true),
+        _ => Value::Null,
+    })
+}
+
+/// `left OR right`: TRUE if either side is TRUE, else NULL if either is NULL, else
+/// FALSE. The right side is not evaluated when the left is TRUE.
+fn or(left: &BoundExpr, right: &BoundExpr, row: &[Value]) -> Result<Value> {
+    let l = truth(left.eval(row)?, "OR")?;
+    if l == Some(true) {
+        return Ok(Value::Boolean(true));
+    }
+    let r = truth(right.eval(row)?, "OR")?;
+    Ok(match (l, r) {
+        (_, Some(true)) => Value::Boolean(true),
+        (Some(false), Some(false)) => Value::Boolean(false),
+        _ => Value::Null,
+    })
+}
+
+/// An arithmetic or comparison operator applied to two values. NULL on either side
+/// gives NULL (before any other check, so `NULL / 0` is NULL).
+fn apply(op: BinaryOp, l: Value, r: Value) -> Result<Value> {
+    if l.is_null() || r.is_null() {
+        return Ok(Value::Null);
+    }
+    let ints = |l: &Value, r: &Value| match (l, r) {
+        (Value::Integer(a), Value::Integer(b)) => Ok((*a, *b)),
+        _ => Err(internal(format!("{l} {} {r}", op.as_str()))),
+    };
+    let checked = |result: Option<i64>, a: i64, b: i64| {
+        result
+            .map(Value::Integer)
+            .ok_or_else(|| overflow(format!("{a} {} {b}", op.as_str())))
+    };
+    match op {
+        BinaryOp::Add => {
+            let (a, b) = ints(&l, &r)?;
+            checked(a.checked_add(b), a, b)
+        }
+        BinaryOp::Sub => {
+            let (a, b) = ints(&l, &r)?;
+            checked(a.checked_sub(b), a, b)
+        }
+        BinaryOp::Mul => {
+            let (a, b) = ints(&l, &r)?;
+            checked(a.checked_mul(b), a, b)
+        }
+        BinaryOp::Div => {
+            let (a, b) = ints(&l, &r)?;
+            if b == 0 {
+                return Err(Error::InvalidInput(format!("division by zero: {a} / 0")));
+            }
+            // Truncates toward zero. Only i64::MIN / -1 overflows.
+            checked(a.checked_div(b), a, b)
+        }
+        BinaryOp::Eq
+        | BinaryOp::NotEq
+        | BinaryOp::Lt
+        | BinaryOp::LtEq
+        | BinaryOp::Gt
+        | BinaryOp::GtEq => {
+            let ord = compare(&l, &r)?;
+            Ok(Value::Boolean(match op {
+                BinaryOp::Eq => ord == Ordering::Equal,
+                BinaryOp::NotEq => ord != Ordering::Equal,
+                BinaryOp::Lt => ord == Ordering::Less,
+                BinaryOp::LtEq => ord != Ordering::Greater,
+                BinaryOp::Gt => ord == Ordering::Greater,
+                _ => ord != Ordering::Less,
+            }))
+        }
+        BinaryOp::And | BinaryOp::Or => Err(internal(format!(
+            "{} reached the arithmetic code",
+            op.as_str()
+        ))),
+    }
+}
+
+/// Orders two non-NULL values of the same type: integers by value, TEXT byte by byte
+/// (so `'B' < 'a'`, and `'z' < 'é'`), FALSE before TRUE. Used by comparisons, and by
+/// ORDER BY in step 4. Values of different types, or NULL, are an internal error: the
+/// binder never lets them meet.
+pub fn compare(a: &Value, b: &Value) -> Result<Ordering> {
+    match (a, b) {
+        (Value::Integer(x), Value::Integer(y)) => Ok(x.cmp(y)),
+        (Value::Text(x), Value::Text(y)) => Ok(x.as_bytes().cmp(y.as_bytes())),
+        (Value::Boolean(x), Value::Boolean(y)) => Ok(x.cmp(y)),
+        _ => Err(internal(format!("cannot compare {a} with {b}"))),
+    }
+}
+
+fn overflow(what: String) -> Error {
+    Error::InvalidInput(format!("integer overflow: {what}"))
+}
+
+/// Something the binder should have prevented.
+fn internal(what: String) -> Error {
+    Error::InvalidInput(format!("internal error: {what}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lit(v: impl Into<Value>) -> BoundExpr {
+        BoundExpr::Literal(v.into())
+    }
+
+    const NULL: BoundExpr = BoundExpr::Literal(Value::Null);
+
+    fn bin(op: BinaryOp, l: BoundExpr, r: BoundExpr) -> BoundExpr {
+        BoundExpr::Binary {
+            op,
+            left: Box::new(l),
+            right: Box::new(r),
+        }
+    }
+
+    fn eval(e: &BoundExpr) -> Result<Value> {
+        e.eval(&[])
+    }
+
+    /// TRUE, FALSE, NULL as expressions, and the same as Option<bool>.
+    fn three() -> [(BoundExpr, Option<bool>); 3] {
+        [
+            (lit(true), Some(true)),
+            (lit(false), Some(false)),
+            (NULL, None),
+        ]
+    }
+
+    fn value(b: Option<bool>) -> Value {
+        b.map_or(Value::Null, Value::Boolean)
+    }
+
+    #[test]
+    fn and_or_not_truth_tables() {
+        for (l, lv) in three() {
+            for (r, rv) in three() {
+                // SQL's tables, written out from their definition.
+                let and = match (lv, rv) {
+                    (Some(false), _) | (_, Some(false)) => Some(false),
+                    (Some(true), Some(true)) => Some(true),
+                    _ => None,
+                };
+                let or = match (lv, rv) {
+                    (Some(true), _) | (_, Some(true)) => Some(true),
+                    (Some(false), Some(false)) => Some(false),
+                    _ => None,
+                };
+                let got = eval(&bin(BinaryOp::And, l.clone(), r.clone())).unwrap();
+                assert_eq!(got, value(and), "{lv:?} AND {rv:?}");
+                let got = eval(&bin(BinaryOp::Or, l.clone(), r.clone())).unwrap();
+                assert_eq!(got, value(or), "{lv:?} OR {rv:?}");
+            }
+            let not = eval(&BoundExpr::Not(Box::new(l.clone()))).unwrap();
+            assert_eq!(not, value(lv.map(|b| !b)), "NOT {lv:?}");
+        }
+        // The rows that matter most, spelled out.
+        assert_eq!(
+            eval(&bin(BinaryOp::And, NULL, lit(false))).unwrap(),
+            false.into()
+        );
+        assert_eq!(
+            eval(&bin(BinaryOp::Or, NULL, lit(true))).unwrap(),
+            true.into()
+        );
+        assert_eq!(
+            eval(&bin(BinaryOp::And, NULL, lit(true))).unwrap(),
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn is_null_never_gives_null() {
+        for (e, is_null) in [
+            (NULL, true),
+            (lit(0), false),
+            (lit(""), false),
+            (lit(false), false),
+        ] {
+            let is = BoundExpr::IsNull {
+                expr: Box::new(e.clone()),
+                negated: false,
+            };
+            let is_not = BoundExpr::IsNull {
+                expr: Box::new(e),
+                negated: true,
+            };
+            assert_eq!(eval(&is).unwrap(), Value::Boolean(is_null));
+            assert_eq!(eval(&is_not).unwrap(), Value::Boolean(!is_null));
+        }
+    }
+
+    #[test]
+    fn null_in_arithmetic_and_comparisons_gives_null() {
+        for op in [
+            BinaryOp::Add,
+            BinaryOp::Sub,
+            BinaryOp::Mul,
+            BinaryOp::Div,
+            BinaryOp::Eq,
+            BinaryOp::NotEq,
+            BinaryOp::Lt,
+            BinaryOp::LtEq,
+            BinaryOp::Gt,
+            BinaryOp::GtEq,
+        ] {
+            assert_eq!(eval(&bin(op, NULL, lit(1))).unwrap(), Value::Null, "{op:?}");
+            assert_eq!(eval(&bin(op, lit(1), NULL)).unwrap(), Value::Null, "{op:?}");
+            assert_eq!(eval(&bin(op, NULL, NULL)).unwrap(), Value::Null, "{op:?}");
+        }
+        // NULL = NULL is NULL, not TRUE; NULL / 0 is NULL, not an error.
+        assert_eq!(eval(&bin(BinaryOp::Eq, NULL, NULL)).unwrap(), Value::Null);
+        assert_eq!(
+            eval(&bin(BinaryOp::Div, NULL, lit(0))).unwrap(),
+            Value::Null
+        );
+        assert_eq!(eval(&BoundExpr::Neg(Box::new(NULL))).unwrap(), Value::Null);
+    }
+
+    #[test]
+    fn integer_arithmetic_is_checked() {
+        let ok = |op, a: i64, b: i64| eval(&bin(op, lit(a), lit(b))).unwrap();
+        let err = |op, a: i64, b: i64| eval(&bin(op, lit(a), lit(b))).unwrap_err().to_string();
+        assert_eq!(ok(BinaryOp::Add, 2, 3), 5.into());
+        assert_eq!(ok(BinaryOp::Sub, 2, 3), (-1).into());
+        assert_eq!(ok(BinaryOp::Mul, -4, 3), (-12).into());
+        assert_eq!(ok(BinaryOp::Add, i64::MAX - 1, 1), i64::MAX.into());
+        assert_eq!(ok(BinaryOp::Sub, i64::MIN + 1, 1), i64::MIN.into());
+        assert_eq!(
+            err(BinaryOp::Add, i64::MAX, 1),
+            "invalid input: integer overflow: 9223372036854775807 + 1"
+        );
+        assert!(err(BinaryOp::Sub, i64::MIN, 1).contains("integer overflow"));
+        assert!(err(BinaryOp::Mul, i64::MAX, 2).contains("integer overflow"));
+        assert!(err(BinaryOp::Mul, i64::MIN, -1).contains("integer overflow"));
+        assert!(err(BinaryOp::Div, i64::MIN, -1).contains("integer overflow"));
+        let neg = |n: i64| eval(&BoundExpr::Neg(Box::new(lit(n))));
+        assert_eq!(neg(5).unwrap(), (-5).into());
+        assert_eq!(neg(i64::MAX).unwrap(), (-i64::MAX).into());
+        assert!(neg(i64::MIN)
+            .unwrap_err()
+            .to_string()
+            .contains("integer overflow"));
+    }
+
+    #[test]
+    fn division_truncates_toward_zero_and_refuses_zero() {
+        let div = |a: i64, b: i64| eval(&bin(BinaryOp::Div, lit(a), lit(b)));
+        assert_eq!(div(7, 2).unwrap(), 3.into());
+        assert_eq!(div(-7, 2).unwrap(), (-3).into());
+        assert_eq!(div(7, -2).unwrap(), (-3).into());
+        assert_eq!(div(-7, -2).unwrap(), 3.into());
+        assert_eq!(div(0, 5).unwrap(), 0.into());
+        assert_eq!(div(i64::MIN, 1).unwrap(), i64::MIN.into());
+        for a in [0, 1, -1, i64::MIN] {
+            let e = div(a, 0).unwrap_err();
+            assert!(matches!(e, Error::InvalidInput(_)));
+            assert_eq!(
+                e.to_string(),
+                format!("invalid input: division by zero: {a} / 0")
+            );
+        }
+    }
+
+    #[test]
+    fn comparisons_and_orders() {
+        let cmp = |op, l: BoundExpr, r: BoundExpr| eval(&bin(op, l, r)).unwrap();
+        // Every operator on integers.
+        for (op, lt, eq, gt) in [
+            (BinaryOp::Eq, false, true, false),
+            (BinaryOp::NotEq, true, false, true),
+            (BinaryOp::Lt, true, false, false),
+            (BinaryOp::LtEq, true, true, false),
+            (BinaryOp::Gt, false, false, true),
+            (BinaryOp::GtEq, false, true, true),
+        ] {
+            assert_eq!(cmp(op, lit(1), lit(2)), lt.into(), "{op:?} 1 2");
+            assert_eq!(cmp(op, lit(2), lit(2)), eq.into(), "{op:?} 2 2");
+            assert_eq!(cmp(op, lit(3), lit(2)), gt.into(), "{op:?} 3 2");
+        }
+        assert_eq!(cmp(BinaryOp::Lt, lit(i64::MIN), lit(i64::MAX)), true.into());
+        // TEXT: byte order, case-sensitive.
+        for (a, b) in [
+            ("", "a"),
+            ("B", "a"),
+            ("a", "ab"),
+            ("ab", "b"),
+            ("z", "é"),
+            ("Z", "z"),
+        ] {
+            assert_eq!(
+                cmp(BinaryOp::Lt, lit(a), lit(b)),
+                true.into(),
+                "{a:?} < {b:?}"
+            );
+            assert_eq!(cmp(BinaryOp::Gt, lit(b), lit(a)), true.into());
+        }
+        assert_eq!(cmp(BinaryOp::Eq, lit("a"), lit("A")), false.into());
+        assert_eq!(cmp(BinaryOp::Eq, lit("é"), lit("é")), true.into());
+        // BOOLEAN: FALSE < TRUE.
+        assert_eq!(cmp(BinaryOp::Lt, lit(false), lit(true)), true.into());
+        assert_eq!(cmp(BinaryOp::Eq, lit(true), lit(true)), true.into());
+        assert_eq!(
+            compare(&false.into(), &true.into()).unwrap(),
+            Ordering::Less
+        );
+    }
+
+    #[test]
+    fn and_or_stop_early_left_to_right() {
+        let div_zero = bin(BinaryOp::Eq, bin(BinaryOp::Div, lit(1), lit(0)), lit(1));
+        assert_eq!(
+            eval(&bin(BinaryOp::And, lit(false), div_zero.clone())).unwrap(),
+            false.into()
+        );
+        assert_eq!(
+            eval(&bin(BinaryOp::Or, lit(true), div_zero.clone())).unwrap(),
+            true.into()
+        );
+        // Otherwise the right side runs, and its error is reported.
+        for left in [lit(true), NULL] {
+            assert!(eval(&bin(BinaryOp::And, left, div_zero.clone())).is_err());
+        }
+        for left in [lit(false), NULL] {
+            assert!(eval(&bin(BinaryOp::Or, left, div_zero.clone())).is_err());
+        }
+        // The left side always runs.
+        assert!(eval(&bin(BinaryOp::And, div_zero.clone(), lit(false))).is_err());
+    }
+
+    #[test]
+    fn columns_come_from_the_row() {
+        let row: Vec<Value> = vec![7.into(), "x".into(), Value::Null];
+        let sum = bin(BinaryOp::Add, BoundExpr::Column(0), lit(1));
+        assert_eq!(sum.eval(&row).unwrap(), 8.into());
+        assert_eq!(BoundExpr::Column(1).eval(&row).unwrap(), "x".into());
+        assert_eq!(BoundExpr::Column(2).eval(&row).unwrap(), Value::Null);
+    }
+
+    #[test]
+    fn wrong_types_are_internal_errors_not_panics() {
+        // The binder prevents all of these; evaluation must still not panic.
+        for e in [
+            bin(BinaryOp::Add, lit("a"), lit(1)),
+            bin(BinaryOp::Lt, lit(1), lit("a")),
+            bin(BinaryOp::And, lit(1), lit(true)),
+            bin(BinaryOp::Or, lit(false), lit("x")),
+            BoundExpr::Not(Box::new(lit(1))),
+            BoundExpr::Neg(Box::new(lit(true))),
+            BoundExpr::Column(9),
+        ] {
+            let err = e.eval(&[1.into()]).unwrap_err().to_string();
+            assert!(err.contains("internal error"), "{e:?}: {err}");
+        }
+    }
+}

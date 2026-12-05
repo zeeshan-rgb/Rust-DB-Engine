@@ -118,6 +118,18 @@ The binder turns the AST into a bound statement using the catalog:
 - **VALUES** may contain only expressions without column references.
 - **ORDER BY** may name any column of the table, also one that isn't selected.
 - **LIMIT** takes an integer literal ≥ 0.
+- **As built (step 3):**
+  - The binder reads tables through a one-method trait, `Schemas` ("the table called
+    this name, if any"). `Database` implements it, and so does a plain list of
+    schemas, which the unit tests use. So the binder never reads or writes a page.
+  - An expression's type is `Option<DataType>`; `None` means "always NULL" (`NULL`
+    itself). An operator gives its own type even with a NULL operand: `NULL + 1` is
+    INTEGER, `NOT NULL` is BOOLEAN.
+  - A type error names the smallest wrong part: in `a > 1 AND (name + 1 = 2)` the
+    message ends `in name + 1`.
+  - INSERT rows are bound into full rows in table order; unlisted columns get NULL.
+  - Errors: wrong name, type or count → `InvalidInput`; a NOT NULL column left out of
+    an INSERT → `Constraint`.
 
 ## 7. Expression rules (`rustdb-execution::expr`)
 
@@ -132,6 +144,12 @@ The binder turns the AST into a bound statement using the catalog:
   check in Phase 3.
 - **BOOLEAN:** FALSE < TRUE.
 - **No implicit conversions:** `'5' = 5` is a type error at bind time.
+- **`AND` / `OR` stop early** (decided in step 3, as SQLite does): left to right,
+  `FALSE AND x` and `TRUE OR x` skip `x`, so a guard like `b <> 0 AND a / b > 1` works.
+  `NULL AND x` still evaluates `x`, because `x` = FALSE makes the result FALSE.
+- **NULL wins first:** `NULL / 0` is NULL, not a division error.
+- **A wrong type at run time** cannot happen after binding. If a bug let one through,
+  evaluation returns `internal error: ...` instead of panicking.
 
 ## 8. Planner (`rustdb-execution::planner`)
 

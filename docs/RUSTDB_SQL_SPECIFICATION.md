@@ -30,7 +30,8 @@ No implicit conversions: `'5' = 5` is a type error.
 - INSERT: unlisted columns get NULL. VALUES expressions cannot refer to columns.
 - SELECT list: `*`, or expressions with an optional `AS alias`. Without an alias, a column
   is named after itself and any other expression after its SQL text.
-- ORDER BY may name any column of the table, including one not selected. NULL sorts
+- ORDER BY may name any column of the table, including one not selected (but not an
+  `AS` alias). NULL sorts
   first in ASC and last in DESC. The sort is stable.
 - LIMIT takes an integer literal ≥ 0.
 - UPDATE expressions see the row's values before the update.
@@ -61,7 +62,10 @@ Types are checked before a statement runs:
 **Values:**
 - Comparisons and arithmetic with NULL give NULL. `AND`/`OR` follow SQL's three-valued
   truth tables. WHERE keeps a row only when the result is TRUE.
-- Integer overflow and division by zero are errors. `/` truncates toward zero.
+- `AND` and `OR` are evaluated left to right and stop early: `FALSE AND x` and
+  `TRUE OR x` do not evaluate `x`, so `b <> 0 AND a / b > 1` is safe.
+- Integer overflow and division by zero are errors. `/` truncates toward zero. NULL
+  wins first: `NULL / 0` is NULL.
 - TEXT compares byte by byte (case-sensitive). FALSE < TRUE.
 
 ## Errors
