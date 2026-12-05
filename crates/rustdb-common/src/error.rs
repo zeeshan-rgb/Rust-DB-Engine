@@ -22,6 +22,9 @@ pub enum Error {
     NotImplemented(&'static str),
     /// SQL text that is not valid SQL. The message starts with `line:column`.
     Syntax(String),
+    /// A change would break a rule of the table: a NULL in a NOT NULL column, or a
+    /// PRIMARY KEY value another row already has. Nothing was changed.
+    Constraint(String),
 }
 
 impl fmt::Display for Error {
@@ -33,6 +36,7 @@ impl fmt::Display for Error {
             Error::Locked(msg) => write!(f, "database locked: {msg}"),
             Error::NotImplemented(what) => write!(f, "not implemented yet: {what}"),
             Error::Syntax(msg) => write!(f, "syntax error at {msg}"),
+            Error::Constraint(msg) => write!(f, "constraint violated: {msg}"),
         }
     }
 }
@@ -75,6 +79,11 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "syntax error at 1:8: expected FROM, found WHERE"
+        );
+        let err = Error::Constraint("column users.name cannot be NULL".into());
+        assert_eq!(
+            err.to_string(),
+            "constraint violated: column users.name cannot be NULL"
         );
     }
 }

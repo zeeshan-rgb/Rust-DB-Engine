@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use rustdb_catalog::{Column, DataType, Database, Row, RowId, Value};
+use rustdb_common::Error;
 use rustdb_storage::PageType;
 
 struct TempDir(PathBuf);
@@ -329,6 +330,7 @@ fn random_operations_match_a_model() {
                     let mut dup = row.clone();
                     dup[0] = existing;
                     let err = db.insert(table, dup).unwrap_err();
+                    assert!(matches!(err, Error::Constraint(_)), "{err}");
                     assert!(err.to_string().contains("duplicate PRIMARY KEY"), "{err}");
                 }
                 89..=97 if !live.is_empty() => {

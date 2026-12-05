@@ -194,8 +194,8 @@ Added 2026-12-06: `add_column(table, Column)` (nullable only),
 
 | Situation | Error |
 |-----------|-------|
-| Unknown table, duplicate name, bad name, wrong value count or type, NOT NULL violated, row too large | `InvalidInput` |
-| Primary key already exists | `InvalidInput` (a dedicated constraint error can come in Phase 4) |
+| Unknown table, duplicate name, bad name, wrong value count or type, row too large | `InvalidInput` |
+| NOT NULL violated, primary key already exists | `Constraint` (since Phase 4 step 2; `InvalidInput` before) |
 | Bad row bytes, bad slot array, bad catalog record, broken page chain | `Corrupt` |
 
 ## 11. Crash behaviour in Phase 3

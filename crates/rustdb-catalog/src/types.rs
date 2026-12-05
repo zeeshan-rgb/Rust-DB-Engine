@@ -191,7 +191,9 @@ impl TableSchema {
         self.columns.iter().position(|c| c.primary_key)
     }
 
-    /// Checks that `values` can be stored as a row of this table.
+    /// Checks that `values` can be stored as a row of this table. A wrong number of
+    /// values or a wrong type is `InvalidInput` (a mistake by the caller); a NULL in a
+    /// NOT NULL column is `Constraint` (a rule of the table).
     pub fn check_row(&self, values: &[Value]) -> Result<()> {
         if values.len() != self.columns.len() {
             return Err(Error::InvalidInput(format!(
@@ -204,7 +206,7 @@ impl TableSchema {
         for (column, value) in self.columns.iter().zip(values) {
             match value.data_type() {
                 None if column.not_null => {
-                    return Err(Error::InvalidInput(format!(
+                    return Err(Error::Constraint(format!(
                         "column {}.{} cannot be NULL",
                         self.name, column.name
                     )));
@@ -403,7 +405,9 @@ mod tests {
     #[test]
     fn wrong_count_type_and_null_are_refused() {
         let t = users();
+        // Caller mistakes: InvalidInput.
         let count = t.check_row(&[1.into()]).unwrap_err();
+        assert!(matches!(count, Error::InvalidInput(_)), "{count}");
         assert!(
             count.to_string().contains("3 columns, but 1 values"),
             "{count}"
@@ -411,17 +415,21 @@ mod tests {
         let ty = t
             .check_row(&["1".into(), "Ada".into(), Value::Null])
             .unwrap_err();
+        assert!(matches!(ty, Error::InvalidInput(_)), "{ty}");
         assert!(ty.to_string().contains("users.id is INTEGER"), "{ty}");
+        // NULL in a NOT NULL column (and so in the primary key): Constraint.
         let null = t
             .check_row(&[1.into(), Value::Null, Value::Null])
             .unwrap_err();
-        assert!(
-            null.to_string().contains("users.name cannot be NULL"),
-            "{null}"
+        assert!(matches!(null, Error::Constraint(_)), "{null}");
+        assert_eq!(
+            null.to_string(),
+            "constraint violated: column users.name cannot be NULL"
         );
         let pk = t
             .check_row(&[Value::Null, "Ada".into(), Value::Null])
             .unwrap_err();
+        assert!(matches!(pk, Error::Constraint(_)), "{pk}");
         assert!(pk.to_string().contains("users.id cannot be NULL"), "{pk}");
     }
 

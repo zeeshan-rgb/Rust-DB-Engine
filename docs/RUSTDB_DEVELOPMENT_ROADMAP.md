@@ -97,7 +97,10 @@ Design: [phase4/SQL_ENGINE_DESIGN.md](phase4/SQL_ENGINE_DESIGN.md). Crates: `rus
   ahead of step 2, because the lexer and parser report it. Audited and hardened
   ([phase4/STEP1_AUDIT_REPORT.md](phase4/STEP1_AUDIT_REPORT.md)): deep input was a stack
   overflow, now a syntax error (limits: 128 tree levels, 32 brackets).
-- [ ] Step 2: `Error::Syntax` and `Error::Constraint`
+- [x] Step 2: `Error::Constraint` ("constraint violated: ..."). The catalog now reports
+  a NULL in a NOT NULL column and a duplicate PRIMARY KEY as `Constraint`; a wrong
+  value count or type stays `InvalidInput`, and a stored row that breaks a rule is
+  still `Corrupt` in `check_tables`.
 - [ ] Step 3: binder and expression evaluation
 - [ ] Step 4: planner, executor, session, check-first INSERT/UPDATE/DELETE
 - [ ] Step 5: `rustdb sql` shell, script tests, model and acceptance tests, docs

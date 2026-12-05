@@ -178,7 +178,7 @@ impl Database {
             return Ok(());
         };
         if let Some(other) = self.find_key(info, pk, &values[pk], except)? {
-            return Err(Error::InvalidInput(format!(
+            return Err(Error::Constraint(format!(
                 "duplicate PRIMARY KEY {}.{} = {}: row {other} already has it",
                 info.schema.name, info.schema.columns[pk].name, values[pk]
             )));
@@ -433,14 +433,15 @@ mod tests {
         let b = db.insert("users", user(2, "b")).unwrap();
 
         let err = db.insert("users", user(1, "again")).unwrap_err();
-        assert!(matches!(err, Error::InvalidInput(_)), "{err}");
+        assert!(matches!(err, Error::Constraint(_)), "{err}");
         assert!(
             err.to_string()
                 .contains("duplicate PRIMARY KEY users.id = 1"),
             "{err}"
         );
         // Changing b's key to a's is refused; keeping or changing to a free key works.
-        assert!(db.update("users", b, user(1, "b")).is_err());
+        let err = db.update("users", b, user(1, "b")).unwrap_err();
+        assert!(matches!(err, Error::Constraint(_)), "{err}");
         let b = db.update("users", b, user(2, "b2")).unwrap().unwrap();
         let b = db.update("users", b, user(3, "b3")).unwrap().unwrap();
         assert_eq!(db.find_by_primary_key("users", &3.into()).unwrap(), Some(b));
@@ -454,9 +455,12 @@ mod tests {
         );
         assert_eq!(all_rows(&mut db, "users").len(), 2);
         // NULL keys are still refused (NOT NULL); tables without a key say so.
-        assert!(db
+        let err = db
             .insert("users", vec![Value::Null, "x".into(), Value::Null])
-            .is_err());
+            .unwrap_err();
+        assert!(matches!(err, Error::Constraint(_)), "{err}");
+        // A refused change changes nothing.
+        assert_eq!(all_rows(&mut db, "users").len(), 2);
         db.create_table("log", vec![Column::new("x", DataType::Integer)])
             .unwrap();
         db.insert("log", vec![1.into()]).unwrap();
