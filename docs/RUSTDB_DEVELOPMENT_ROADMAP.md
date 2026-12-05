@@ -94,7 +94,9 @@ Design: [phase4/SQL_ENGINE_DESIGN.md](phase4/SQL_ENGINE_DESIGN.md). Crates: `rus
 - [x] Design note drafted
 - [x] Design decisions D1–D6 approved (owner), 2026-12-06; SQL specification approved
 - [x] Step 1: `rustdb-sql` (tokens, lexer, AST, parser). `Error::Syntax` was added here,
-  ahead of step 2, because the lexer and parser report it.
+  ahead of step 2, because the lexer and parser report it. Audited and hardened
+  ([phase4/STEP1_AUDIT_REPORT.md](phase4/STEP1_AUDIT_REPORT.md)): deep input was a stack
+  overflow, now a syntax error (limits: 128 tree levels, 32 brackets).
 - [ ] Step 2: `Error::Syntax` and `Error::Constraint`
 - [ ] Step 3: binder and expression evaluation
 - [ ] Step 4: planner, executor, session, check-first INSERT/UPDATE/DELETE

@@ -50,7 +50,8 @@ example, a parse error never reaches the binder.
 ## 3. Lexer (`rustdb-sql::lexer`)
 
 - **Tokens:** keywords, identifiers, integer literals, string literals, and the
-  operators `= <> != < <= > >= + - * /`, plus `( ) , ; .`.
+  operators `= <> != < <= > >= + - * /`, plus `( ) , ;`. (`.` comes with qualified
+  names, `t.a`, in Phase 4b.)
 - **Every token records its line and column**, which syntax errors report.
 - **Keywords and identifiers:** keywords are case-insensitive. Identifiers are
   lowercased, matching the catalog rules: letters, digits and `_`, not starting with a
@@ -67,6 +68,9 @@ Plain Rust enums and structs: `Statement`, `Expr`, `SelectItem`, `OrderBy` and s
 
 - Every AST node implements `Display` that prints valid SQL.
 - The tests use this for round trips: parse → print → parse must give the same AST.
+- Printing writes only the brackets the tree needs, so it never writes more brackets
+  than the parsed text had (`- -a`, not `-(-a)`). That keeps everything the printer
+  writes within the parser's bracket limit.
 
 ## 5. Parser (`rustdb-sql::parser`)
 
@@ -85,6 +89,12 @@ Plain Rust enums and structs: `Statement`, `Expr`, `SelectItem`, `OrderBy` and s
 | 7 | unary `-` |
 | 8 | literal, column, `( expr )` |
 
+- **Depth limits (step 1 audit):** a stack overflow aborts the whole process, so deep
+  input must fail first. The tree may be at most `MAX_EXPRESSION_DEPTH` = 128 levels
+  (this also bounds printing, comparing and dropping the tree, and later evaluating it).
+  Brackets may nest at most `MAX_BRACKET_DEPTH` = 32, because each bracket re-enters
+  all eight expression functions. Tests check both limits on a 1 MiB stack in a debug
+  build.
 - **Several statements in one input** are separated by `;`. The last `;` is optional.
 - **Errors** look like `syntax error at 1:15: expected FROM, found WHERE`.
 

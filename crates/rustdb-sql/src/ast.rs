@@ -220,10 +220,27 @@ impl fmt::Display for Expr {
                 op: UnaryOp::Neg,
                 expr,
             } => {
-                // `-x` for a column; anything else in parentheses, so a number is not
-                // read back as a negative literal and `--` never appears (a comment).
-                f.write_str("-")?;
-                sub(f, expr, !matches!(**expr, Expr::Column(_)))
+                // Brackets only where the text needs them, so printing never writes
+                // more brackets than the parsed text had (the parser limits them):
+                // - around a number that is not negative: `-(5)` is minus applied
+                //   to 5, while `-5` would be read back as the literal -5;
+                // - around anything weaker than minus: `-(a + 1)`.
+                // A space before an operand that starts with `-` itself (`- -a`,
+                // `- -5`), because `--` starts a comment.
+                let parens = matches!(**expr, Expr::Literal(Literal::Integer(n)) if n >= 0)
+                    || expr.precedence() < NEG;
+                let starts_with_minus = matches!(
+                    **expr,
+                    Expr::Literal(Literal::Integer(n)) if n < 0
+                ) || matches!(
+                    **expr,
+                    Expr::Unary {
+                        op: UnaryOp::Neg,
+                        ..
+                    }
+                );
+                f.write_str(if starts_with_minus { "- " } else { "-" })?;
+                sub(f, expr, parens)
             }
             Expr::Binary { op, left, right } => {
                 let p = op.precedence();

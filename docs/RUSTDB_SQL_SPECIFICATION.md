@@ -43,6 +43,14 @@ Literals, column names, `= <> != < <= > >=`, `AND OR NOT`, `IS NULL`, `IS NOT NU
 Precedence, lowest first: `OR`; `AND`; `NOT`; comparisons and `IS [NOT] NULL` (not
 chained); `+ -`; `* /`; unary `-`.
 
+- Because `NOT` is weaker than comparisons and arithmetic, it needs brackets as their
+  operand: `a = (NOT b)`, not `a = NOT b`.
+- `-5` is a negative literal; `- -5` and `-(5)` apply minus to a value.
+- **Limits:** an expression tree may be at most 128 levels deep. A literal or name is one
+  level, and each operator adds one, so `a OR b OR c` is 3 levels; a chain of comparisons
+  joined by `OR` holds up to 127 of them. Brackets may be nested at most 32 deep. Deeper
+  input is a syntax error, never a crash.
+
 Types are checked before a statement runs:
 - arithmetic needs INTEGER;
 - comparisons need equal types;

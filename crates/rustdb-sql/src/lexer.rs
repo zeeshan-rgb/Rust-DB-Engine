@@ -61,11 +61,13 @@ impl Lexer {
     fn bump(&mut self) -> Option<char> {
         let c = self.peek()?;
         self.at += 1;
+        // Saturating: a line of over 4 billion characters must not panic in a
+        // debug build. Positions past u32::MAX just stop counting.
         if c == '\n' {
-            self.pos.line += 1;
+            self.pos.line = self.pos.line.saturating_add(1);
             self.pos.column = 1;
         } else {
-            self.pos.column += 1;
+            self.pos.column = self.pos.column.saturating_add(1);
         }
         Some(c)
     }
@@ -197,7 +199,21 @@ impl Lexer {
                     "quoted names (\"...\") are not supported; strings use single quotes",
                 ))
             }
-            other => return Err(syntax(pos, format!("unexpected character '{other}'"))),
+            // A name that starts with a non-ASCII letter gets the same message as
+            // one that contains one.
+            other if other.is_alphanumeric() => {
+                return Err(syntax(
+                    pos,
+                    format!("'{other}' is not allowed in a name (use ASCII letters, digits, '_')"),
+                ))
+            }
+            // `escape_debug` so a control character shows as `\u{7}`, not raw.
+            other => {
+                return Err(syntax(
+                    pos,
+                    format!("unexpected character '{}'", other.escape_debug()),
+                ))
+            }
         })
     }
 }

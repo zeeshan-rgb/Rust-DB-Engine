@@ -24,6 +24,7 @@ use crate::ast::{
 };
 use crate::lexer::tokenize;
 use crate::token::{Keyword, Pos, Token, TokenKind};
+use crate::{MAX_BRACKET_DEPTH, MAX_EXPRESSION_DEPTH};
 
 /// Parses one or more statements separated by `;`. The last `;` is optional.
 /// Empty statements (`;;`) are allowed and skipped; empty input gives no statements.
@@ -53,6 +54,10 @@ pub fn parse_expression(sql: &str) -> Result<Expr> {
 struct Parser {
     tokens: Vec<Token>,
     at: usize,
+    /// Brackets the parser is inside of right now.
+    brackets: usize,
+    /// NOT and minus signs the parser is inside of right now.
+    unary_nesting: usize,
 }
 
 impl Parser {
@@ -60,6 +65,8 @@ impl Parser {
         Ok(Parser {
             tokens: tokenize(sql)?,
             at: 0,
+            brackets: 0,
+            unary_nesting: 0,
         })
     }
 
@@ -376,53 +383,77 @@ impl Parser {
     }
 
     // ----- expressions, lowest precedence first -----
+    //
+    // Each method returns a `Node`: the expression and the depth of its tree. Three
+    // guards keep deep input from overflowing the stack (an overflow aborts the
+    // process; it cannot be caught like a panic):
+    // - `brackets` counts the brackets the parser is inside of right now. Each one
+    //   re-enters all eight methods below, so this limit is small.
+    // - `unary_nesting` counts the NOT and minus signs it is inside of. Each costs
+    //   one call. Every one also adds a level to the tree, so its limit is the tree
+    //   limit and it rejects nothing the tree check would accept.
+    // - `Node::depth` bounds the finished tree. A long chain like `1 + 1 + ...` is
+    //   parsed by a loop, but its tree is as deep as the chain is long, and printing,
+    //   comparing or dropping a tree recurses once per level.
 
     fn expr(&mut self) -> Result<Expr> {
-        self.or()
+        Ok(self.or()?.expr)
     }
 
-    fn or(&mut self) -> Result<Expr> {
+    fn or(&mut self) -> Result<Node> {
         let mut left = self.and()?;
-        while self.eat_keyword(Keyword::Or) {
+        loop {
+            let pos = self.pos();
+            if !self.eat_keyword(Keyword::Or) {
+                return Ok(left);
+            }
             let right = self.and()?;
-            left = binary(BinaryOp::Or, left, right);
+            left = binary(pos, BinaryOp::Or, left, right)?;
         }
-        Ok(left)
     }
 
-    fn and(&mut self) -> Result<Expr> {
+    fn and(&mut self) -> Result<Node> {
         let mut left = self.not()?;
-        while self.eat_keyword(Keyword::And) {
+        loop {
+            let pos = self.pos();
+            if !self.eat_keyword(Keyword::And) {
+                return Ok(left);
+            }
             let right = self.not()?;
-            left = binary(BinaryOp::And, left, right);
+            left = binary(pos, BinaryOp::And, left, right)?;
         }
-        Ok(left)
     }
 
-    fn not(&mut self) -> Result<Expr> {
-        if self.eat_keyword(Keyword::Not) {
-            let expr = self.not()?;
-            return Ok(Expr::Unary {
-                op: UnaryOp::Not,
-                expr: Box::new(expr),
-            });
+    fn not(&mut self) -> Result<Node> {
+        let pos = self.pos();
+        if !self.eat_keyword(Keyword::Not) {
+            return self.comparison();
         }
-        self.comparison()
+        self.enter_unary(pos)?;
+        let operand = self.not()?;
+        self.unary_nesting -= 1;
+        unary(pos, UnaryOp::Not, operand)
     }
 
-    fn comparison(&mut self) -> Result<Expr> {
+    fn comparison(&mut self) -> Result<Node> {
         let left = self.additive()?;
-        let expr = if let Some(op) = self.comparison_op() {
+        let pos = self.pos();
+        let node = if let Some(op) = self.comparison_op() {
             self.advance();
             let right = self.additive()?;
-            binary(op, left, right)
+            binary(pos, op, left, right)?
         } else if self.eat_keyword(Keyword::Is) {
             let negated = self.eat_keyword(Keyword::Not);
             self.expect_keyword(Keyword::Null)?;
-            Expr::IsNull {
-                expr: Box::new(left),
-                negated,
-            }
+            let depth = left.depth + 1;
+            node(
+                pos,
+                depth,
+                Expr::IsNull {
+                    expr: Box::new(left.expr),
+                    negated,
+                },
+            )?
         } else {
             return Ok(left);
         };
@@ -432,7 +463,7 @@ impl Parser {
                 "{pos}: comparisons cannot be chained; use AND, or parentheses"
             )));
         }
-        Ok(expr)
+        Ok(node)
     }
 
     fn comparison_op(&self) -> Option<BinaryOp> {
@@ -447,9 +478,10 @@ impl Parser {
         })
     }
 
-    fn additive(&mut self) -> Result<Expr> {
+    fn additive(&mut self) -> Result<Node> {
         let mut left = self.term()?;
         loop {
+            let pos = self.pos();
             let op = match self.peek().kind {
                 TokenKind::Plus => BinaryOp::Add,
                 TokenKind::Minus => BinaryOp::Sub,
@@ -457,13 +489,14 @@ impl Parser {
             };
             self.advance();
             let right = self.term()?;
-            left = binary(op, left, right);
+            left = binary(pos, op, left, right)?;
         }
     }
 
-    fn term(&mut self) -> Result<Expr> {
+    fn term(&mut self) -> Result<Node> {
         let mut left = self.unary()?;
         loop {
+            let pos = self.pos();
             let op = match self.peek().kind {
                 TokenKind::Star => BinaryOp::Mul,
                 TokenKind::Slash => BinaryOp::Div,
@@ -471,14 +504,14 @@ impl Parser {
             };
             self.advance();
             let right = self.unary()?;
-            left = binary(op, left, right);
+            left = binary(pos, op, left, right)?;
         }
     }
 
     /// `-` followed directly by a number is a negative literal (so the smallest
     /// INTEGER, -9223372036854775808, can be written); otherwise it is arithmetic
     /// minus.
-    fn unary(&mut self) -> Result<Expr> {
+    fn unary(&mut self) -> Result<Node> {
         if !self.at(&TokenKind::Minus) {
             return self.primary();
         }
@@ -487,20 +520,19 @@ impl Parser {
         if let TokenKind::Integer(n) = self.peek().kind {
             self.advance();
             return match 0i64.checked_sub_unsigned(n) {
-                Some(v) => Ok(Expr::Literal(Literal::Integer(v))),
+                Some(v) => Ok(Node::leaf(Expr::Literal(Literal::Integer(v)))),
                 None => Err(Error::Syntax(format!(
                     "{pos}: integer is too small (INTEGER is 64-bit)"
                 ))),
             };
         }
-        let expr = self.unary()?;
-        Ok(Expr::Unary {
-            op: UnaryOp::Neg,
-            expr: Box::new(expr),
-        })
+        self.enter_unary(pos)?;
+        let operand = self.unary()?;
+        self.unary_nesting -= 1;
+        unary(pos, UnaryOp::Neg, operand)
     }
 
-    fn primary(&mut self) -> Result<Expr> {
+    fn primary(&mut self) -> Result<Node> {
         let token = self.peek().clone();
         let expr = match token.kind {
             TokenKind::Integer(n) => match i64::try_from(n) {
@@ -519,23 +551,93 @@ impl Parser {
             TokenKind::Ident(name) => Expr::Column(name),
             TokenKind::LParen => {
                 self.advance();
-                let expr = self.expr()?;
+                self.brackets += 1;
+                if self.brackets > MAX_BRACKET_DEPTH {
+                    return Err(Error::Syntax(format!(
+                        "{}: brackets are nested too deeply (at most {MAX_BRACKET_DEPTH})",
+                        token.pos
+                    )));
+                }
+                let inner = self.or()?;
+                self.brackets -= 1;
                 self.expect(&TokenKind::RParen, "')'")?;
-                return Ok(expr);
+                return Ok(inner);
+            }
+            // NOT binds more loosely than comparisons and arithmetic, so it cannot
+            // be their operand without brackets. Say so instead of "expected an
+            // expression, found NOT", which reads as if NOT b were not one.
+            TokenKind::Keyword(Keyword::Not) => {
+                return Err(Error::Syntax(format!(
+                    "{}: NOT here needs brackets, as in a = (NOT b)",
+                    token.pos
+                )))
             }
             _ => return Err(self.unexpected("an expression")),
         };
         self.advance();
-        Ok(expr)
+        Ok(Node::leaf(expr))
+    }
+
+    /// Steps into a NOT or minus sign at `pos`. A chain of `k` of them over one value
+    /// is a tree of depth `k + 1`, so `k` may be at most the tree limit minus one.
+    fn enter_unary(&mut self, pos: Pos) -> Result<()> {
+        self.unary_nesting += 1;
+        if self.unary_nesting >= MAX_EXPRESSION_DEPTH {
+            return Err(too_deep(pos));
+        }
+        Ok(())
     }
 }
 
-fn binary(op: BinaryOp, left: Expr, right: Expr) -> Expr {
-    Expr::Binary {
-        op,
-        left: Box::new(left),
-        right: Box::new(right),
+/// An expression and the depth of its tree (a literal or a name is 1).
+struct Node {
+    expr: Expr,
+    depth: usize,
+}
+
+impl Node {
+    fn leaf(expr: Expr) -> Node {
+        Node { expr, depth: 1 }
     }
+}
+
+fn too_deep(pos: Pos) -> Error {
+    Error::Syntax(format!(
+        "{pos}: expression is nested too deeply (at most {MAX_EXPRESSION_DEPTH} levels)"
+    ))
+}
+
+/// A new node of `depth`, or an error at `pos` (its operator) if that is too deep.
+fn node(pos: Pos, depth: usize, expr: Expr) -> Result<Node> {
+    if depth > MAX_EXPRESSION_DEPTH {
+        return Err(too_deep(pos));
+    }
+    Ok(Node { expr, depth })
+}
+
+fn binary(pos: Pos, op: BinaryOp, left: Node, right: Node) -> Result<Node> {
+    let depth = 1 + left.depth.max(right.depth);
+    node(
+        pos,
+        depth,
+        Expr::Binary {
+            op,
+            left: Box::new(left.expr),
+            right: Box::new(right.expr),
+        },
+    )
+}
+
+fn unary(pos: Pos, op: UnaryOp, operand: Node) -> Result<Node> {
+    let depth = 1 + operand.depth;
+    node(
+        pos,
+        depth,
+        Expr::Unary {
+            op,
+            expr: Box::new(operand.expr),
+        },
+    )
 }
 
 #[cfg(test)]
@@ -573,6 +675,14 @@ mod tests {
 
     fn int(n: i64) -> Expr {
         Expr::Literal(Literal::Integer(n))
+    }
+
+    fn binary(op: BinaryOp, left: Expr, right: Expr) -> Expr {
+        Expr::Binary {
+            op,
+            left: Box::new(left),
+            right: Box::new(right),
+        }
     }
 
     #[test]
@@ -937,7 +1047,7 @@ mod tests {
             ),
             (
                 "select -a, -(1), - -5, -(a+1) from t",
-                "SELECT -a, -(1), -(-5), -(a + 1) from t",
+                "SELECT -a, -(1), - -5, -(a + 1) from t",
             ),
             ("drop table t", "DROP TABLE t"),
             ("create database d", "CREATE DATABASE d"),

@@ -23,3 +23,14 @@ pub use token::{Keyword, Pos, Token, TokenKind};
 
 /// Longest identifier, in bytes (same as the catalog's name limit).
 pub const MAX_IDENTIFIER_LEN: usize = 63;
+
+/// Deepest expression tree the parser accepts (a literal or a name is depth 1;
+/// `a + b` is 2, `a OR b OR c` is 3). Deeper input is a syntax error rather than a
+/// stack overflow, which would abort the whole process. The limit tests check that
+/// parsing, printing, comparing and dropping trees at these limits fit in 1 MiB of
+/// stack (a Windows main thread) in a debug build.
+pub const MAX_EXPRESSION_DEPTH: usize = 128;
+
+/// Most brackets one inside another in an expression. Smaller than the tree limit
+/// because each bracket re-enters every precedence level of the parser.
+pub const MAX_BRACKET_DEPTH: usize = 32;
