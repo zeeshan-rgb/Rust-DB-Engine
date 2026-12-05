@@ -3,6 +3,10 @@
 //! The same code stores table rows (Table pages, owner = table id) and catalog records
 //! (Metadata pages, owner = 0). A [`Chain`] says which kind of page and which owner to
 //! expect; every page read is checked against it.
+//!
+//! Every page change goes through the buffer pool's `write` closure. Phase 6 hooks the
+//! write-ahead log in there (see docs/phase3/PHASE3_HARDENING_REPORT.md §WAL); nothing
+//! in this module writes to the file directly.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -10,18 +14,21 @@ use std::fmt;
 use rustdb_common::{Error, Result};
 use rustdb_storage::{BufferPool, Page, PageId, PageType};
 
-use crate::slotted::{self, UpdateOutcome, MAX_RECORD_SIZE};
+use crate::slotted::{self, Header, UpdateOutcome, MAX_RECORD_SIZE};
 
-/// Where a row lives: page number and slot number.
+/// Where a row lives: page number, slot number, and the generation of the record in
+/// that slot. The generation makes a row id of a deleted row useless even after its
+/// slot is reused: such a row id finds nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RowId {
     pub page: PageId,
     pub slot: u16,
+    pub generation: u32,
 }
 
 impl fmt::Display for RowId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "({}, {})", self.page, self.slot)
+        write!(f, "({}, {}, g{})", self.page, self.slot, self.generation)
     }
 }
 
@@ -63,6 +70,9 @@ impl Chain {
 
     /// Adds a record after the chain's current last page. Returns its row id and the
     /// chain's last page afterwards (a new page if one was needed).
+    ///
+    /// No crash guarantee before Phase 6: the buffer pool writes dirty pages back in
+    /// eviction order, so the steps below can reach the disk in any order.
     pub fn insert(
         &self,
         pool: &mut BufferPool,
@@ -70,15 +80,31 @@ impl Chain {
         rec: &[u8],
     ) -> Result<(RowId, PageId)> {
         check_record_size(rec)?;
-        if let Some(slot) = self.write(pool, last, Source::Chain, |c, id| {
-            slotted::insert(c, id, rec)
-        })? {
-            return Ok((RowId { page: last, slot }, last));
+        let placed = self.write(pool, last, Source::Chain, |c, id| {
+            let placed = slotted::insert(c, id, rec)?;
+            let next = slotted::check(c, id)?.next;
+            if placed.is_none() && next.is_some() {
+                // Checked before allocating, so a damaged "last page" wastes nothing.
+                return Err(Error::Corrupt(format!(
+                    "page {id} is recorded as the last page of its chain but links to page {}",
+                    next.map_or(0, |p| p.0)
+                )));
+            }
+            Ok(placed)
+        })?;
+        if let Some((slot, generation)) = placed {
+            return Ok((
+                RowId {
+                    page: last,
+                    slot,
+                    generation,
+                },
+                last,
+            ));
         }
-        // Order matters for crashes: the new page is complete before anything points
-        // to it, so a crash leaves at worst an unused page, never a broken chain.
+        // The new page is filled before the old last page points to it.
         let new = self.create_page(pool)?;
-        let slot = self
+        let (slot, generation) = self
             .write(pool, new, Source::Chain, |c, id| {
                 slotted::insert(c, id, rec)
             })?
@@ -89,13 +115,21 @@ impl Chain {
             slotted::set_next(c, Some(new));
             Ok(())
         })?;
-        Ok((RowId { page: new, slot }, new))
+        Ok((
+            RowId {
+                page: new,
+                slot,
+                generation,
+            },
+            new,
+        ))
     }
 
-    /// The record at `rid`, or `None` if that slot is empty.
+    /// The record at `rid`, or `None` if there is no such row (deleted, or the slot now
+    /// holds a newer row).
     pub fn get(&self, pool: &mut BufferPool, rid: RowId) -> Result<Option<Vec<u8>>> {
         self.read(pool, rid.page, Source::Caller, |c, id| {
-            Ok(slotted::record(c, id, rid.slot)?.map(<[u8]>::to_vec))
+            Ok(slotted::record(c, id, rid.slot, rid.generation)?.map(<[u8]>::to_vec))
         })
     }
 
@@ -111,14 +145,13 @@ impl Chain {
     ) -> Result<Option<(RowId, PageId)>> {
         check_record_size(rec)?;
         let outcome = self.write(pool, rid.page, Source::Caller, |c, id| {
-            slotted::update(c, id, rid.slot, rec)
+            slotted::update(c, id, rid.slot, rid.generation, rec)
         })?;
         match outcome {
             UpdateOutcome::Updated => Ok(Some((rid, last))),
             UpdateOutcome::NotFound => Ok(None),
             UpdateOutcome::NoRoom => {
-                // Insert the new copy first, then delete the old one: a crash in
-                // between leaves two copies rather than none.
+                // New copy first, then delete the old one. Not atomic before Phase 6.
                 let (new_rid, new_last) = self.insert(pool, last, rec)?;
                 self.delete(pool, rid)?;
                 Ok(Some((new_rid, new_last)))
@@ -129,13 +162,20 @@ impl Chain {
     /// Deletes the record at `rid`. Returns `false` if there was none.
     pub fn delete(&self, pool: &mut BufferPool, rid: RowId) -> Result<bool> {
         self.write(pool, rid.page, Source::Caller, |c, id| {
-            slotted::delete(c, id, rid.slot)
+            slotted::delete(c, id, rid.slot, rid.generation)
         })
     }
 
-    /// Every page of the chain, in order.
-    pub fn pages(&self, pool: &mut BufferPool, first: PageId) -> Result<Vec<PageId>> {
-        let mut pages = Vec::new();
+    /// Visits every page of the chain in order, checking each one (page type, owner,
+    /// slotted-page structure) and stopping with `Corrupt` at a loop, a link outside
+    /// the file, or a link to a free page. `f` gets the page, its checked header and
+    /// its content; it returns `false` to stop early.
+    pub fn walk(
+        &self,
+        pool: &mut BufferPool,
+        first: PageId,
+        mut f: impl FnMut(PageId, &Header, &[u8]) -> Result<bool>,
+    ) -> Result<()> {
         let mut seen = HashSet::new();
         let mut current = Some(first);
         while let Some(id) = current {
@@ -144,12 +184,66 @@ impl Chain {
                     "page chain starting at page {first} reaches page {id} twice"
                 )));
             }
-            pages.push(id);
-            current = self.read(pool, id, Source::Chain, |c, id| {
-                Ok(slotted::check(c, id)?.next)
+            let (keep_going, next) = self.read(pool, id, Source::Chain, |c, id| {
+                let h = slotted::check(c, id)?;
+                Ok((f(id, &h, c)?, h.next))
             })?;
+            if !keep_going {
+                return Ok(());
+            }
+            current = next;
         }
+        Ok(())
+    }
+
+    /// Checks the two ends of a chain cheaply: `first` and `last` are valid pages of
+    /// this chain and `last` links nowhere. [`Chain::walk`] checks everything between.
+    pub fn check_ends(&self, pool: &mut BufferPool, first: PageId, last: PageId) -> Result<()> {
+        self.read(pool, first, Source::Chain, |c, id| {
+            slotted::check(c, id).map(|_| ())
+        })?;
+        let next = self.read(pool, last, Source::Chain, |c, id| {
+            Ok(slotted::check(c, id)?.next)
+        })?;
+        match next {
+            None => Ok(()),
+            Some(next) => Err(Error::Corrupt(format!(
+                "page {last} is recorded as the last page of its chain but links to page {next}"
+            ))),
+        }
+    }
+
+    /// Every page of the chain, in order.
+    pub fn pages(&self, pool: &mut BufferPool, first: PageId) -> Result<Vec<PageId>> {
+        let mut pages = Vec::new();
+        self.walk(pool, first, |id, _, _| {
+            pages.push(id);
+            Ok(true)
+        })?;
         Ok(pages)
+    }
+
+    /// Calls `f` for every record of the chain, one page read per page. `f` returns
+    /// `false` to stop.
+    pub fn for_each_record(
+        &self,
+        pool: &mut BufferPool,
+        first: PageId,
+        mut f: impl FnMut(RowId, &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        self.walk(pool, first, |page, h, c| {
+            for (slot, generation, rec) in slotted::live_records(c, h, 0) {
+                let rid = RowId {
+                    page,
+                    slot,
+                    generation,
+                };
+                if !f(rid, rec)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })
     }
 
     /// Frees every page of the chain.
@@ -167,10 +261,12 @@ impl Chain {
         source: Source,
         f: impl FnOnce(&[u8], PageId) -> Result<R>,
     ) -> Result<R> {
-        pool.read(page, |p| {
+        self.check_page_number(pool, page, source)?;
+        let result = pool.read(page, |p| {
             self.check_page(p, source)?;
             f(p.content(), page)
-        })?
+        });
+        flatten(result, source)
     }
 
     fn write<R>(
@@ -180,10 +276,26 @@ impl Chain {
         source: Source,
         f: impl FnOnce(&mut [u8], PageId) -> Result<R>,
     ) -> Result<R> {
-        pool.write(page, |p| {
+        self.check_page_number(pool, page, source)?;
+        let result = pool.write(page, |p| {
             self.check_page(p, source)?;
             f(p.content_mut(), page)
-        })?
+        });
+        flatten(result, source)
+    }
+
+    fn check_page_number(&self, pool: &BufferPool, page: PageId, source: Source) -> Result<()> {
+        if page.0 != 0 && page.0 < pool.page_count() {
+            return Ok(());
+        }
+        let what = format!(
+            "page {page} is not a data page of this file ({} pages)",
+            pool.page_count()
+        );
+        Err(match source {
+            Source::Chain => Error::Corrupt(format!("broken page chain: {what}")),
+            Source::Caller => Error::InvalidInput(format!("bad row id: {what}")),
+        })
     }
 
     fn check_page(&self, page: &Page, source: Source) -> Result<()> {
@@ -207,6 +319,18 @@ impl Chain {
     }
 }
 
+/// Unwraps the buffer pool's result. When following a chain, a page the pool refuses
+/// (for example a free page) means the chain is damaged.
+fn flatten<R>(result: Result<Result<R>>, source: Source) -> Result<R> {
+    match (result, source) {
+        (Ok(inner), _) => inner,
+        (Err(Error::InvalidInput(msg)), Source::Chain) => {
+            Err(Error::Corrupt(format!("broken page chain: {msg}")))
+        }
+        (Err(e), _) => Err(e),
+    }
+}
+
 fn check_record_size(rec: &[u8]) -> Result<()> {
     if rec.len() > MAX_RECORD_SIZE {
         return Err(Error::InvalidInput(format!(
@@ -219,7 +343,18 @@ fn check_record_size(rec: &[u8]) -> Result<()> {
 }
 
 /// Walks a chain record by record. Holds no page between calls, so it works with the
-/// buffer pool's closure API.
+/// buffer pool's closure API, and the chain can be changed between calls.
+///
+/// What a cursor sees when the chain changes during a scan (there is no snapshot
+/// isolation before Phase 7):
+/// - a row inserted on a page the cursor has not finished yet is returned; rows go to
+///   the last page, so most rows inserted during a scan are returned;
+/// - a row deleted before the cursor reaches it is not returned;
+/// - a row updated in place is returned with its new value if not yet reached;
+/// - a row that moves (decision D2) can be returned twice: once before the update at
+///   its old place, then again at its new place on the last page.
+///
+/// It stops with `Corrupt` after visiting more pages than the file has (a loop).
 #[derive(Debug, Clone)]
 pub struct Cursor {
     chain: Chain,
@@ -229,7 +364,7 @@ pub struct Cursor {
 }
 
 enum Step {
-    Found(u16, Vec<u8>),
+    Found(u16, u32, Vec<u8>),
     PageDone(Option<PageId>),
 }
 
@@ -247,19 +382,23 @@ impl Cursor {
     pub fn next(&mut self, pool: &mut BufferPool) -> Result<Option<(RowId, Vec<u8>)>> {
         while let Some(page) = self.page {
             let start = self.slot;
+            // One structural check per call, then a direct look at the slots.
             let step = self.chain.read(pool, page, Source::Chain, |c, id| {
                 let h = slotted::check(c, id)?;
-                for slot in start..h.slot_count {
-                    if let Some(rec) = slotted::record(c, id, slot)? {
-                        return Ok(Step::Found(slot, rec.to_vec()));
-                    }
-                }
-                Ok(Step::PageDone(h.next))
+                Ok(match slotted::live_records(c, &h, start).next() {
+                    Some((slot, generation, rec)) => Step::Found(slot, generation, rec.to_vec()),
+                    None => Step::PageDone(h.next),
+                })
             })?;
             match step {
-                Step::Found(slot, rec) => {
+                Step::Found(slot, generation, rec) => {
                     self.slot = slot + 1;
-                    return Ok(Some((RowId { page, slot }, rec)));
+                    let rid = RowId {
+                        page,
+                        slot,
+                        generation,
+                    };
+                    return Ok(Some((rid, rec)));
                 }
                 Step::PageDone(next) => {
                     self.pages_visited += 1;
@@ -328,6 +467,23 @@ mod tests {
                 Some(rec(n as u32, 100))
             );
         }
+        // for_each_record sees the same rows, and can stop early.
+        let mut seen = Vec::new();
+        chain
+            .for_each_record(&mut pool, first, |rid, bytes| {
+                seen.push((rid, bytes.to_vec()));
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(seen, scanned);
+        let mut count = 0;
+        chain
+            .for_each_record(&mut pool, first, |_, _| {
+                count += 1;
+                Ok(count < 10)
+            })
+            .unwrap();
+        assert_eq!(count, 10);
     }
 
     #[test]
@@ -359,7 +515,8 @@ mod tests {
             .update(&mut pool, last, rids[0], &rec(9, 2000))
             .unwrap()
             .unwrap();
-        assert_ne!(moved, rids[0]);
+        assert_ne!(moved.page, rids[0].page);
+        assert_eq!(moved.page, new_last, "moved to the new last page");
         assert_ne!(new_last, first);
         assert_eq!(
             chain.get(&mut pool, rids[0]).unwrap(),
@@ -368,6 +525,51 @@ mod tests {
         );
         assert_eq!(chain.get(&mut pool, moved).unwrap(), Some(rec(9, 2000)));
         assert_eq!(collect(&mut pool, chain, first).len(), 3);
+        // A new row in the freed slot does not answer to the old row id.
+        let (reused, _) = chain.insert(&mut pool, first, &rec(7, 10)).unwrap();
+        assert_eq!((reused.page, reused.slot), (rids[0].page, rids[0].slot));
+        assert_ne!(reused.generation, rids[0].generation);
+        assert_eq!(chain.get(&mut pool, rids[0]).unwrap(), None);
+    }
+
+    #[test]
+    fn stale_row_ids_find_nothing_after_slot_reuse() {
+        let dir = TempDir::new();
+        let (mut pool, chain, first) = setup(&dir);
+        let (old, last) = chain.insert(&mut pool, first, &rec(1, 10)).unwrap();
+        assert!(chain.delete(&mut pool, old).unwrap());
+        let (new, _) = chain.insert(&mut pool, last, &rec(2, 10)).unwrap();
+        assert_eq!((new.page, new.slot), (old.page, old.slot), "slot reused");
+        assert_eq!(chain.get(&mut pool, old).unwrap(), None);
+        assert!(!chain.delete(&mut pool, old).unwrap());
+        assert_eq!(
+            chain.update(&mut pool, last, old, &rec(3, 10)).unwrap(),
+            None
+        );
+        assert_eq!(chain.get(&mut pool, new).unwrap(), Some(rec(2, 10)));
+    }
+
+    #[test]
+    fn generations_survive_a_restart() {
+        let dir = TempDir::new();
+        let path = dir.file("g.rdb");
+        let chain = Chain::table(5);
+        let (old, new, first) = {
+            let mut pool = BufferPool::create(&path, 8).unwrap();
+            let first = chain.create_page(&mut pool).unwrap();
+            let (old, last) = chain.insert(&mut pool, first, &rec(1, 10)).unwrap();
+            chain.delete(&mut pool, old).unwrap();
+            let (new, _) = chain.insert(&mut pool, last, &rec(2, 10)).unwrap();
+            pool.close().unwrap();
+            (old, new, first)
+        };
+        let mut pool = BufferPool::open(&path, 8).unwrap();
+        assert_eq!(chain.get(&mut pool, old).unwrap(), None);
+        assert_eq!(chain.get(&mut pool, new).unwrap(), Some(rec(2, 10)));
+        // The counter was saved too: the next row gets a generation never used before.
+        chain.delete(&mut pool, new).unwrap();
+        let (third, _) = chain.insert(&mut pool, first, &rec(3, 10)).unwrap();
+        assert!(third.generation > new.generation);
     }
 
     #[test]
@@ -385,9 +587,19 @@ mod tests {
         let far = RowId {
             page: first,
             slot: 500,
+            generation: 1,
         };
         assert_eq!(chain.get(&mut pool, far).unwrap(), None);
         assert!(collect(&mut pool, chain, first).is_empty());
+        let outside = RowId {
+            page: PageId(9_999),
+            slot: 0,
+            generation: 1,
+        };
+        assert!(matches!(
+            chain.get(&mut pool, outside).unwrap_err(),
+            Error::InvalidInput(_)
+        ));
     }
 
     #[test]
@@ -402,15 +614,12 @@ mod tests {
         assert!(chain.delete(&mut pool, rid).is_err());
         assert_eq!(other.get(&mut pool, rid).unwrap(), Some(rec(1, 10)));
         // Catalog chains reject table pages too.
-        assert!(Chain::CATALOG
-            .get(
-                &mut pool,
-                RowId {
-                    page: first,
-                    slot: 0
-                }
-            )
-            .is_err());
+        let table_rid = RowId {
+            page: first,
+            slot: 0,
+            generation: 1,
+        };
+        assert!(Chain::CATALOG.get(&mut pool, table_rid).is_err());
     }
 
     #[test]
@@ -441,18 +650,30 @@ mod tests {
         assert_eq!(report.pages_by_type.get(&PageType::Table), None);
     }
 
+    fn long_chain(pool: &mut BufferPool, chain: Chain, first: PageId) -> PageId {
+        let mut last = first;
+        for n in 0..60 {
+            last = chain.insert(pool, last, &rec(n, 200)).unwrap().1;
+        }
+        last
+    }
+
+    fn walk_error(pool: &mut BufferPool, chain: Chain, first: PageId) -> Error {
+        let err = chain.pages(pool, first).unwrap_err();
+        assert!(matches!(err, Error::Corrupt(_)), "{err}");
+        err
+    }
+
     #[test]
     fn chain_loop_is_detected() {
         let dir = TempDir::new();
         let (mut pool, chain, first) = setup(&dir);
-        let mut last = first;
-        for n in 0..60 {
-            last = chain.insert(&mut pool, last, &rec(n, 200)).unwrap().1;
-        }
+        let last = long_chain(&mut pool, chain, first);
         pool.write(last, |p| slotted::set_next(p.content_mut(), Some(first)))
             .unwrap();
-        let err = chain.pages(&mut pool, first).unwrap_err();
-        assert!(err.to_string().contains("twice"), "{err}");
+        assert!(walk_error(&mut pool, chain, first)
+            .to_string()
+            .contains("twice"));
         let mut cursor = Cursor::new(chain, first);
         let err = loop {
             match cursor.next(&mut pool) {
@@ -462,6 +683,11 @@ mod tests {
             }
         };
         assert!(err.to_string().contains("loop"), "{err}");
+        // Adding a page after a "last" page that links on is refused, before allocating.
+        let pages_before = pool.page_count();
+        let err = chain.insert(&mut pool, last, &rec(1, 4000)).unwrap_err();
+        assert!(err.to_string().contains("links to page"), "{err}");
+        assert_eq!(pool.page_count(), pages_before);
     }
 
     #[test]
@@ -473,7 +699,45 @@ mod tests {
             slotted::set_next(p.content_mut(), Some(other_first))
         })
         .unwrap();
-        let err = chain.pages(&mut pool, first).unwrap_err();
-        assert!(matches!(err, Error::Corrupt(_)), "{err}");
+        assert!(walk_error(&mut pool, chain, first)
+            .to_string()
+            .contains("owner 6"));
+    }
+
+    #[test]
+    fn chain_outside_the_file_or_into_a_free_page_is_corruption() {
+        let dir = TempDir::new();
+        let (mut pool, chain, first) = setup(&dir);
+        pool.write(first, |p| {
+            slotted::set_next(p.content_mut(), Some(PageId(500)))
+        })
+        .unwrap();
+        assert!(walk_error(&mut pool, chain, first)
+            .to_string()
+            .contains("not a data page"));
+
+        let spare = Chain::table(6).create_page(&mut pool).unwrap();
+        pool.free(spare).unwrap();
+        pool.write(first, |p| slotted::set_next(p.content_mut(), Some(spare)))
+            .unwrap();
+        walk_error(&mut pool, chain, first);
+    }
+
+    #[test]
+    fn damaged_page_in_the_chain_is_reported_by_every_reader() {
+        let dir = TempDir::new();
+        let (mut pool, chain, first) = setup(&dir);
+        let (rid, _) = chain.insert(&mut pool, first, &rec(1, 10)).unwrap();
+        // Break the slot array: record start before the end of the slot array.
+        pool.write(first, |p| {
+            p.content_mut()[6..8].copy_from_slice(&8u16.to_le_bytes())
+        })
+        .unwrap();
+        assert!(matches!(
+            chain.get(&mut pool, rid).unwrap_err(),
+            Error::Corrupt(_)
+        ));
+        walk_error(&mut pool, chain, first);
+        assert!(Cursor::new(chain, first).next(&mut pool).is_err());
     }
 }

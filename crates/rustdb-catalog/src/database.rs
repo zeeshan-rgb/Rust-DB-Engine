@@ -1,14 +1,19 @@
 //! `Database`: one open database file with its catalog. This is the API the SQL engine
 //! (Phase 4) builds on.
+//!
+//! Nothing here is crash-atomic or transactional before Phases 6 and 7: an operation
+//! that changes several pages (an insert that adds a page, an update that moves a row,
+//! creating, dropping or altering a table) can be cut in half by a crash.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use rustdb_common::{Error, Result};
-use rustdb_storage::{BufferPool, StorageReport};
+use rustdb_storage::{BufferPool, PageType, StorageReport};
 
 use crate::catalog::{Catalog, TableInfo};
 use crate::heap::{Chain, Cursor, RowId};
-use crate::row::{decode_row, encode_row};
+use crate::row::{decode_column, decode_row, encode_row};
 use crate::types::{Column, DataType, Row, TableId, TableSchema, Value};
 
 /// Pages kept in memory when no size is given (256 × 4 KB = 1 MB).
@@ -17,6 +22,30 @@ pub const DEFAULT_CACHE_PAGES: usize = 256;
 pub struct Database {
     pool: BufferPool,
     catalog: Catalog,
+}
+
+/// Space used by one table, counted by walking its pages (not stored anywhere).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TableStats {
+    pub pages: u32,
+    pub rows: u64,
+    /// Bytes of row data.
+    pub row_bytes: u64,
+    /// Free bytes inside the table's pages (reusable by later rows of those pages).
+    pub free_bytes: u64,
+}
+
+/// Result of [`Database::check_tables`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TablesReport {
+    pub tables: u32,
+    pub rows: u64,
+    /// Table and catalog pages reachable from the catalog.
+    pub pages_in_use: u32,
+    /// Table or catalog pages that no chain reaches. An interrupted operation (or a
+    /// crash before Phase 6) can leave these behind; they do not damage the data that
+    /// is reachable, but their space is not reused.
+    pub unreachable_pages: u32,
 }
 
 impl Database {
@@ -50,6 +79,13 @@ impl Database {
         self.catalog.drop_table(&mut self.pool, name)
     }
 
+    /// Adds a nullable column at the end of a table. Existing rows read it as NULL;
+    /// new rows must give a value (or NULL) for it. NOT NULL and PRIMARY KEY columns
+    /// cannot be added yet (they need DEFAULT values, a later phase).
+    pub fn add_column(&mut self, table: &str, column: Column) -> Result<()> {
+        self.catalog.add_column(&mut self.pool, table, column)
+    }
+
     pub fn table(&self, name: &str) -> Result<&TableSchema> {
         Ok(&self.catalog.get(name)?.schema)
     }
@@ -61,19 +97,21 @@ impl Database {
 
     /// Adds a row and returns its row id.
     pub fn insert(&mut self, table: &str, values: Vec<Value>) -> Result<RowId> {
-        let info = self.catalog.get(table)?;
+        let info = self.catalog.get(table)?.clone();
         info.schema.check_row(&values)?;
         let rec = encode_row(&values)?;
-        let (name, id, last) = (info.schema.name.clone(), info.schema.id, info.last_page);
-        let (rid, new_last) = Chain::table(id).insert(&mut self.pool, last, &rec)?;
-        if new_last != last {
+        self.check_primary_key(&info, &values, None)?;
+        let chain = Chain::table(info.schema.id);
+        let (rid, new_last) = chain.insert(&mut self.pool, info.last_page, &rec)?;
+        if new_last != info.last_page {
             self.catalog
-                .set_last_page(&mut self.pool, &name, new_last)?;
+                .set_last_page(&mut self.pool, &info.schema.name, new_last)?;
         }
         Ok(rid)
     }
 
-    /// The row at `rid`, or `None` if it was deleted or never existed.
+    /// The row at `rid`, or `None` if there is no such row: it was deleted, or its slot
+    /// now holds a newer row (the generation in `rid` no longer matches).
     pub fn get(&mut self, table: &str, rid: RowId) -> Result<Option<Row>> {
         let info = self.catalog.get(table)?;
         let (id, types) = (info.schema.id, info.schema.column_types());
@@ -84,19 +122,29 @@ impl Database {
     }
 
     /// Replaces the row at `rid`. Returns the row's id afterwards, which differs from
-    /// `rid` if the row had to move to another page; `None` if there is no such row.
+    /// `rid` if the row had to move to another page (decision D2: use the returned id
+    /// from now on; `rid` then finds nothing). Returns `None` if there is no such row.
     pub fn update(&mut self, table: &str, rid: RowId, values: Vec<Value>) -> Result<Option<RowId>> {
-        let info = self.catalog.get(table)?;
+        let info = self.catalog.get(table)?.clone();
         info.schema.check_row(&values)?;
         let rec = encode_row(&values)?;
-        let (name, id, last) = (info.schema.name.clone(), info.schema.id, info.last_page);
-        let Some((new_rid, new_last)) = Chain::table(id).update(&mut self.pool, last, rid, &rec)?
+        let chain = Chain::table(info.schema.id);
+        let Some(old) = chain.get(&mut self.pool, rid)? else {
+            return Ok(None);
+        };
+        if let Some(pk) = info.schema.primary_key() {
+            let types = info.schema.column_types();
+            if decode_column(&old, &types, pk)? != values[pk] {
+                self.check_primary_key(&info, &values, Some(rid))?;
+            }
+        }
+        let Some((new_rid, new_last)) = chain.update(&mut self.pool, info.last_page, rid, &rec)?
         else {
             return Ok(None);
         };
-        if new_last != last {
+        if new_last != info.last_page {
             self.catalog
-                .set_last_page(&mut self.pool, &name, new_last)?;
+                .set_last_page(&mut self.pool, &info.schema.name, new_last)?;
         }
         Ok(Some(new_rid))
     }
@@ -107,15 +155,150 @@ impl Database {
         Chain::table(id).delete(&mut self.pool, rid)
     }
 
+    /// The row id of the row whose primary key is `key`, if any.
+    ///
+    /// Phase 3 scans the table (one read per page, decoding only the key column).
+    /// Phase 5 replaces the body with an index lookup; callers do not change.
+    pub fn find_by_primary_key(&mut self, table: &str, key: &Value) -> Result<Option<RowId>> {
+        let info = self.catalog.get(table)?.clone();
+        let pk = info.schema.primary_key().ok_or_else(|| {
+            Error::InvalidInput(format!("table {} has no PRIMARY KEY", info.schema.name))
+        })?;
+        self.find_key(&info, pk, key, None)
+    }
+
+    /// Refuses `values` if another row (not `except`) has the same primary key.
+    fn check_primary_key(
+        &mut self,
+        info: &TableInfo,
+        values: &[Value],
+        except: Option<RowId>,
+    ) -> Result<()> {
+        let Some(pk) = info.schema.primary_key() else {
+            return Ok(());
+        };
+        if let Some(other) = self.find_key(info, pk, &values[pk], except)? {
+            return Err(Error::InvalidInput(format!(
+                "duplicate PRIMARY KEY {}.{} = {}: row {other} already has it",
+                info.schema.name, info.schema.columns[pk].name, values[pk]
+            )));
+        }
+        Ok(())
+    }
+
+    /// The first row (other than `except`) whose column `column` equals `key`.
+    fn find_key(
+        &mut self,
+        info: &TableInfo,
+        column: usize,
+        key: &Value,
+        except: Option<RowId>,
+    ) -> Result<Option<RowId>> {
+        let types = info.schema.column_types();
+        let mut found = None;
+        let chain = Chain::table(info.schema.id);
+        chain.for_each_record(&mut self.pool, info.first_page, |rid, rec| {
+            if Some(rid) != except && decode_column(rec, &types, column)? == *key {
+                found = Some(rid);
+                return Ok(false);
+            }
+            Ok(true)
+        })?;
+        Ok(found)
+    }
+
     /// Starts a scan over all rows of a table. Call [`TableScan::next`] repeatedly.
     pub fn scan(&self, table: &str) -> Result<TableScan> {
         let info: &TableInfo = self.catalog.get(table)?;
         Ok(TableScan {
             table: info.schema.name.clone(),
             id: info.schema.id,
-            types: info.schema.column_types(),
             cursor: Cursor::new(Chain::table(info.schema.id), info.first_page),
         })
+    }
+
+    /// Pages, rows and space of one table, counted by walking its pages.
+    pub fn table_stats(&mut self, table: &str) -> Result<TableStats> {
+        let info = self.catalog.get(table)?.clone();
+        let mut stats = TableStats::default();
+        Chain::table(info.schema.id).walk(&mut self.pool, info.first_page, |_, h, _| {
+            stats.pages += 1;
+            stats.rows += h.live_records as u64;
+            stats.row_bytes += h.live_bytes as u64;
+            stats.free_bytes += h.total_free() as u64;
+            Ok(true)
+        })?;
+        Ok(stats)
+    }
+
+    /// Checks every table thoroughly: each chain (page types, owners, slotted-page
+    /// structure, no loops, no page in two chains, the catalog's last page is the real
+    /// end), every row (decodes against the schema, NOT NULL, unique primary keys),
+    /// and counts table and catalog pages no chain reaches. Returns `Corrupt` at the
+    /// first problem.
+    pub fn check_tables(&mut self) -> Result<TablesReport> {
+        let mut report = TablesReport::default();
+        let mut used: HashSet<u32> = HashSet::new();
+        let mut claim = |page: u32, what: &str| -> Result<()> {
+            if used.insert(page) {
+                Ok(())
+            } else {
+                Err(Error::Corrupt(format!(
+                    "page {page} of {what} also belongs to another chain"
+                )))
+            }
+        };
+        if let Some(root) = self.pool.header().catalog_root {
+            for page in Chain::CATALOG.pages(&mut self.pool, root)? {
+                claim(page.0, "the catalog")?;
+            }
+        }
+        let tables: Vec<TableInfo> = self.catalog.tables().cloned().collect();
+        for info in &tables {
+            let name = &info.schema.name;
+            let corrupt = |msg: String| Error::Corrupt(format!("table {name}: {msg}"));
+            let chain = Chain::table(info.schema.id);
+            let pages = chain.pages(&mut self.pool, info.first_page)?;
+            if pages.last() != Some(&info.last_page) {
+                return Err(corrupt(format!(
+                    "the catalog says the last page is {}, but the chain ends at {}",
+                    info.last_page,
+                    pages.last().map_or(0, |p| p.0)
+                )));
+            }
+            for page in &pages {
+                claim(page.0, name)?;
+            }
+            let types = info.schema.column_types();
+            let pk = info.schema.primary_key();
+            let mut keys = HashSet::new();
+            let mut rows = 0u64;
+            chain.for_each_record(&mut self.pool, info.first_page, |rid, rec| {
+                rows += 1;
+                let row =
+                    decode_row(rec, &types).map_err(|e| corrupt(format!("row {rid}: {e}")))?;
+                info.schema
+                    .check_row(&row)
+                    .map_err(|e| corrupt(format!("row {rid}: {e}")))?;
+                if let Some(pk) = pk {
+                    if !keys.insert(key_bytes(&row[pk])) {
+                        return Err(corrupt(format!(
+                            "row {rid}: duplicate PRIMARY KEY {}",
+                            row[pk]
+                        )));
+                    }
+                }
+                Ok(true)
+            })?;
+            report.tables += 1;
+            report.rows += rows;
+        }
+        report.pages_in_use = used.len() as u32;
+        let storage = self.pool.verify()?;
+        let count = |t| storage.pages_by_type.get(&t).copied().unwrap_or(0);
+        let chain_pages = count(PageType::Table) + count(PageType::Metadata);
+        report.unreachable_pages = chain_pages.saturating_sub(report.pages_in_use);
+        Ok(report)
     }
 
     /// Checks every page of the file (Phase 2 `verify`).
@@ -129,29 +312,42 @@ impl Database {
     }
 }
 
+/// A key value as bytes, for duplicate detection in a `HashSet` (`Value` is not
+/// `Hash`). Distinct values of one type give distinct bytes.
+fn key_bytes(value: &Value) -> Vec<u8> {
+    encode_row(std::slice::from_ref(value)).unwrap_or_default()
+}
+
 /// A scan over one table. It holds no page between calls, so the database can be used
-/// for other work in between (rows inserted during a scan may or may not be returned).
+/// for other work in between. There is no snapshot isolation before Phase 7; what a
+/// scan sees of changes made while it runs is documented on [`Cursor`] (in short:
+/// rows inserted meanwhile are usually seen, deleted rows not yet reached are not, and
+/// a row moved by an update can be returned twice). Code that updates rows while
+/// scanning should first collect the row ids, then update.
+///
+/// After the table is dropped, `next` returns an error, also if a new table with the
+/// same name was created in between.
 pub struct TableScan {
     table: String,
     id: TableId,
-    types: Vec<DataType>,
     cursor: Cursor,
 }
 
 impl TableScan {
     /// The next row, or `None` when the scan is finished.
     pub fn next(&mut self, db: &mut Database) -> Result<Option<(RowId, Row)>> {
-        match db.catalog.get(&self.table) {
-            Ok(info) if info.schema.id == self.id => {}
+        // Types are read on every call, so a column added during the scan is included.
+        let types: Vec<DataType> = match db.catalog.get(&self.table) {
+            Ok(info) if info.schema.id == self.id => info.schema.column_types(),
             _ => {
                 return Err(Error::InvalidInput(format!(
                     "table {} was dropped during the scan",
                     self.table
                 )))
             }
-        }
+        };
         match self.cursor.next(&mut db.pool)? {
-            Some((rid, bytes)) => Ok(Some((rid, decode_row(&bytes, &self.types)?))),
+            Some((rid, bytes)) => Ok(Some((rid, decode_row(&bytes, &types)?))),
             None => Ok(None),
         }
     }
@@ -177,6 +373,10 @@ mod tests {
             out.push(item);
         }
         out
+    }
+
+    fn user(id: i64, name: &str) -> Row {
+        vec![id.into(), name.into(), Value::Null]
     }
 
     #[test]
@@ -207,9 +407,7 @@ mod tests {
         let dir = TempDir::new();
         let mut db = Database::create(dir.file("a.rdb")).unwrap();
         db.create_table("users", users_columns()).unwrap();
-        let rid = db
-            .insert("users", vec![1.into(), "Ada".into(), Value::Null])
-            .unwrap();
+        let rid = db.insert("users", user(1, "Ada")).unwrap();
         assert!(db.insert("users", vec![1.into()]).is_err());
         assert!(db
             .insert("users", vec![Value::Null, "x".into(), Value::Null])
@@ -226,16 +424,77 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_primary_keys_are_allowed_until_phase_5() {
-        // Decision D1: uniqueness is enforced once the index exists.
+    fn duplicate_primary_keys_are_refused() {
+        // Decision D1, revised 2026-12-06: enforced in Phase 3 by a table scan.
         let dir = TempDir::new();
         let mut db = Database::create(dir.file("a.rdb")).unwrap();
         db.create_table("users", users_columns()).unwrap();
-        db.insert("users", vec![1.into(), "a".into(), Value::Null])
-            .unwrap();
-        db.insert("users", vec![1.into(), "b".into(), Value::Null])
-            .unwrap();
+        let a = db.insert("users", user(1, "a")).unwrap();
+        let b = db.insert("users", user(2, "b")).unwrap();
+
+        let err = db.insert("users", user(1, "again")).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err}");
+        assert!(
+            err.to_string()
+                .contains("duplicate PRIMARY KEY users.id = 1"),
+            "{err}"
+        );
+        // Changing b's key to a's is refused; keeping or changing to a free key works.
+        assert!(db.update("users", b, user(1, "b")).is_err());
+        let b = db.update("users", b, user(2, "b2")).unwrap().unwrap();
+        let b = db.update("users", b, user(3, "b3")).unwrap().unwrap();
+        assert_eq!(db.find_by_primary_key("users", &3.into()).unwrap(), Some(b));
+        assert_eq!(db.find_by_primary_key("users", &2.into()).unwrap(), None);
+        // A deleted row's key can be used again.
+        assert!(db.delete("users", a).unwrap());
+        let a2 = db.insert("users", user(1, "a2")).unwrap();
+        assert_eq!(
+            db.find_by_primary_key("users", &1.into()).unwrap(),
+            Some(a2)
+        );
         assert_eq!(all_rows(&mut db, "users").len(), 2);
+        // NULL keys are still refused (NOT NULL); tables without a key say so.
+        assert!(db
+            .insert("users", vec![Value::Null, "x".into(), Value::Null])
+            .is_err());
+        db.create_table("log", vec![Column::new("x", DataType::Integer)])
+            .unwrap();
+        db.insert("log", vec![1.into()]).unwrap();
+        db.insert("log", vec![1.into()]).unwrap();
+        assert!(db.find_by_primary_key("log", &1.into()).is_err());
+    }
+
+    #[test]
+    fn text_primary_keys_are_compared_exactly() {
+        let dir = TempDir::new();
+        let mut db = Database::create(dir.file("a.rdb")).unwrap();
+        db.create_table(
+            "tags",
+            vec![
+                Column::new("name", DataType::Text).primary_key(),
+                Column::new("n", DataType::Integer),
+            ],
+        )
+        .unwrap();
+        db.insert("tags", vec!["rust".into(), 1.into()]).unwrap();
+        db.insert("tags", vec!["Rust".into(), 2.into()]).unwrap();
+        db.insert("tags", vec!["rust ".into(), 3.into()]).unwrap();
+        assert!(db.insert("tags", vec!["rust".into(), 4.into()]).is_err());
+    }
+
+    #[test]
+    fn stale_row_ids_find_nothing() {
+        let dir = TempDir::new();
+        let mut db = Database::create(dir.file("a.rdb")).unwrap();
+        db.create_table("users", users_columns()).unwrap();
+        let old = db.insert("users", user(1, "a")).unwrap();
+        db.delete("users", old).unwrap();
+        let new = db.insert("users", user(2, "b")).unwrap();
+        assert_eq!((new.page, new.slot), (old.page, old.slot), "slot reused");
+        assert_eq!(db.get("users", old).unwrap(), None);
+        assert_eq!(db.update("users", old, user(9, "x")).unwrap(), None);
+        assert!(!db.delete("users", old).unwrap());
+        assert_eq!(db.get("users", new).unwrap(), Some(user(2, "b")));
     }
 
     #[test]
@@ -257,15 +516,67 @@ mod tests {
     fn scan_notices_a_dropped_table() {
         let dir = TempDir::new();
         let mut db = Database::create(dir.file("a.rdb")).unwrap();
-        db.create_table("t", vec![Column::new("x", DataType::Integer)])
-            .unwrap();
+        let cols = || vec![Column::new("x", DataType::Integer)];
+        db.create_table("t", cols()).unwrap();
         db.insert("t", vec![1.into()]).unwrap();
+        // Dropped, and recreated under the same name.
         let mut scan = db.scan("t").unwrap();
         db.drop_table("t").unwrap();
-        db.create_table("t", vec![Column::new("x", DataType::Integer)])
-            .unwrap();
+        db.create_table("t", cols()).unwrap();
         let err = scan.next(&mut db).unwrap_err();
         assert!(err.to_string().contains("dropped during the scan"), "{err}");
+        // Dropped and not recreated.
+        let mut scan = db.scan("t").unwrap();
+        db.drop_table("t").unwrap();
+        assert!(scan.next(&mut db).is_err());
+    }
+
+    #[test]
+    fn scan_during_changes_behaves_as_documented() {
+        let dir = TempDir::new();
+        let mut db = Database::create_with_cache(dir.file("a.rdb"), 8).unwrap();
+        db.create_table(
+            "t",
+            vec![
+                Column::new("n", DataType::Integer),
+                Column::new("s", DataType::Text),
+            ],
+        )
+        .unwrap();
+        // Two pages of rows.
+        let rids: Vec<RowId> = (0..60)
+            .map(|n| {
+                db.insert("t", vec![n.into(), "x".repeat(100).into()])
+                    .unwrap()
+            })
+            .collect();
+        assert_ne!(rids[0].page, rids[59].page);
+        let mut scan = db.scan("t").unwrap();
+        let (first, _) = scan.next(&mut db).unwrap().unwrap();
+        assert_eq!(first, rids[0]);
+        // Delete a row not reached yet; insert a new one; grow row 0 (already seen)
+        // so much that it moves to the end of the table.
+        db.delete("t", rids[1]).unwrap();
+        let added = db.insert("t", vec![100.into(), "new".into()]).unwrap();
+        let moved = db
+            .update("t", rids[0], vec![0.into(), "y".repeat(3000).into()])
+            .unwrap()
+            .unwrap();
+        assert_ne!(moved, rids[0]);
+        let mut rest = Vec::new();
+        while let Some((rid, _)) = scan.next(&mut db).unwrap() {
+            rest.push(rid);
+        }
+        assert!(
+            !rest.contains(&rids[1]),
+            "deleted before reached: not returned"
+        );
+        assert!(rest.contains(&added), "inserted during the scan: returned");
+        assert!(
+            rest.contains(&moved),
+            "moved row: returned again at its new place"
+        );
+        assert_eq!(rest.len(), 58 + 1 + 1);
     }
 
     #[test]
@@ -285,5 +596,147 @@ mod tests {
             .insert("t", vec!["x".repeat(max_text + 1).into()])
             .unwrap_err();
         assert!(err.to_string().contains("larger than one page"), "{err}");
+    }
+
+    #[test]
+    fn added_column_reads_as_null_in_old_rows_and_survives_a_restart() {
+        let dir = TempDir::new();
+        let path = dir.file("a.rdb");
+        let (old, new) = {
+            let mut db = Database::create(&path).unwrap();
+            db.create_table("users", users_columns()).unwrap();
+            let old = db.insert("users", user(1, "Ada")).unwrap();
+            // A scan started before the change sees the new column too.
+            let mut scan = db.scan("users").unwrap();
+            db.add_column("users", Column::new("email", DataType::Text))
+                .unwrap();
+            assert_eq!(scan.next(&mut db).unwrap().unwrap().1.len(), 4);
+            assert!(
+                db.insert("users", user(2, "Bob")).is_err(),
+                "new rows need 4 values"
+            );
+            let new = db
+                .insert(
+                    "users",
+                    vec![2.into(), "Bob".into(), Value::Null, "b@x".into()],
+                )
+                .unwrap();
+            for (column, expected) in [
+                (
+                    Column::new("age", DataType::Integer).not_null(),
+                    "only nullable",
+                ),
+                (
+                    Column::new("k", DataType::Integer).primary_key(),
+                    "only nullable",
+                ),
+                (Column::new("EMAIL", DataType::Text), "already has a column"),
+            ] {
+                let err = db.add_column("users", column).unwrap_err();
+                assert!(err.to_string().contains(expected), "{err}");
+            }
+            assert!(db
+                .add_column("nope", Column::new("x", DataType::Text))
+                .is_err());
+            db.close().unwrap();
+            (old, new)
+        };
+        let mut db = Database::open(&path).unwrap();
+        assert_eq!(db.table("users").unwrap().columns.len(), 4);
+        assert_eq!(
+            db.get("users", old).unwrap(),
+            Some(vec![1.into(), "Ada".into(), Value::Null, Value::Null])
+        );
+        assert_eq!(
+            db.get("users", new).unwrap().unwrap()[3],
+            Value::from("b@x")
+        );
+        // Updating an old row writes it at full width.
+        let old = db
+            .update(
+                "users",
+                old,
+                vec![1.into(), "Ada".into(), Value::Null, "a@x".into()],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            db.get("users", old).unwrap().unwrap()[3],
+            Value::from("a@x")
+        );
+        assert_eq!(db.check_tables().unwrap().rows, 2);
+    }
+
+    #[test]
+    fn table_stats_count_pages_rows_and_space() {
+        let dir = TempDir::new();
+        let mut db = Database::create(dir.file("a.rdb")).unwrap();
+        db.create_table("t", vec![Column::new("s", DataType::Text)])
+            .unwrap();
+        let empty = db.table_stats("t").unwrap();
+        assert_eq!((empty.pages, empty.rows, empty.row_bytes), (1, 0, 0));
+        let mut rids = Vec::new();
+        for _ in 0..30 {
+            rids.push(db.insert("t", vec!["x".repeat(293).into()]).unwrap());
+        }
+        // Each row: 2 + 1 + 4 + 293 = 300 bytes; 13 rows (with 8-byte slots) a page.
+        let stats = db.table_stats("t").unwrap();
+        assert_eq!(stats.rows, 30);
+        assert_eq!(stats.row_bytes, 30 * 300);
+        assert_eq!(stats.pages, 3);
+        db.delete("t", rids[0]).unwrap();
+        let after = db.table_stats("t").unwrap();
+        assert_eq!(after.rows, 29);
+        assert!(after.free_bytes >= stats.free_bytes + 300);
+    }
+
+    #[test]
+    fn check_tables_passes_on_good_data_and_finds_damage() {
+        let dir = TempDir::new();
+        let mut db = Database::create(dir.file("a.rdb")).unwrap();
+        db.create_table("users", users_columns()).unwrap();
+        db.create_table("log", vec![Column::new("s", DataType::Text)])
+            .unwrap();
+        for i in 0..200 {
+            db.insert("users", user(i, "someone")).unwrap();
+            db.insert("log", vec!["x".repeat(50).into()]).unwrap();
+        }
+        let report = db.check_tables().unwrap();
+        assert_eq!(report.tables, 2);
+        assert_eq!(report.rows, 400);
+        assert_eq!(report.unreachable_pages, 0);
+
+        // A page allocated but never linked (what an interrupted insert leaves) is
+        // counted as unreachable, not as damage.
+        Chain::table(99).create_page(&mut db.pool).unwrap();
+        assert_eq!(db.check_tables().unwrap().unreachable_pages, 1);
+
+        // Two rows with the same key, written behind the Database API's back.
+        let info = db.catalog.get("users").unwrap().clone();
+        let rec = encode_row(&user(5, "dup")).unwrap();
+        Chain::table(info.schema.id)
+            .insert(&mut db.pool, info.last_page, &rec)
+            .unwrap();
+        let err = db.check_tables().unwrap_err();
+        assert!(matches!(err, Error::Corrupt(_)), "{err}");
+        assert!(err.to_string().contains("duplicate PRIMARY KEY 5"), "{err}");
+    }
+
+    #[test]
+    fn check_tables_finds_a_broken_catalog_chain() {
+        let dir = TempDir::new();
+        let mut db = Database::create(dir.file("a.rdb")).unwrap();
+        db.create_table("a", vec![Column::new("x", DataType::Integer)])
+            .unwrap();
+        let first = db.catalog.get("a").unwrap().first_page;
+        // Make the catalog chain run into table a's page.
+        let root = db.pool.header().catalog_root.unwrap();
+        db.pool
+            .write(root, |p| {
+                crate::slotted::set_next(p.content_mut(), Some(first))
+            })
+            .unwrap();
+        let err = db.check_tables().unwrap_err();
+        assert!(matches!(err, Error::Corrupt(_)), "{err}");
     }
 }

@@ -90,6 +90,65 @@ pub fn decode_row(bytes: &[u8], types: &[DataType]) -> Result<Row> {
     Ok(row)
 }
 
+/// Decodes only column `index` of a row stored for columns of `types`, skipping the
+/// values before it. Used by scans that compare one column (the primary key check).
+/// Checks only what it reads; [`decode_row`] checks the whole row.
+pub fn decode_column(bytes: &[u8], types: &[DataType], index: usize) -> Result<Value> {
+    if index >= types.len() {
+        return Err(Error::InvalidInput(format!(
+            "column {index} does not exist; the table has {} columns",
+            types.len()
+        )));
+    }
+    let mut r = Reader { buf: bytes, pos: 0 };
+    let count = u16::from_le_bytes(r.array()?) as usize;
+    if count > types.len() {
+        return Err(corrupt(format!(
+            "row has {count} columns but the table has {}",
+            types.len()
+        )));
+    }
+    if index >= count {
+        return Ok(Value::Null); // stored before the column was added
+    }
+    let bitmap = r.take(count.div_ceil(8))?;
+    let is_null = |i: usize| bitmap[i / 8] & (1 << (i % 8)) != 0;
+    for (i, data_type) in types.iter().enumerate().take(index) {
+        if is_null(i) {
+            continue;
+        }
+        match data_type {
+            DataType::Integer => {
+                r.take(8)?;
+            }
+            DataType::Boolean => {
+                r.take(1)?;
+            }
+            DataType::Text => {
+                let len = u32::from_le_bytes(r.array()?) as usize;
+                r.take(len)?;
+            }
+        }
+    }
+    if is_null(index) {
+        return Ok(Value::Null);
+    }
+    Ok(match types[index] {
+        DataType::Integer => Value::Integer(i64::from_le_bytes(r.array()?)),
+        DataType::Boolean => match r.array::<1>()?[0] {
+            0 => Value::Boolean(false),
+            1 => Value::Boolean(true),
+            other => return Err(corrupt(format!("BOOLEAN byte is {other}"))),
+        },
+        DataType::Text => {
+            let len = u32::from_le_bytes(r.array()?) as usize;
+            let text = std::str::from_utf8(r.take(len)?)
+                .map_err(|_| corrupt("TEXT value is not valid UTF-8".into()))?;
+            Value::Text(text.to_string())
+        }
+    })
+}
+
 fn corrupt(msg: String) -> Error {
     Error::Corrupt(format!("row: {msg}"))
 }
@@ -136,7 +195,7 @@ mod tests {
                 Value::Integer(i64::MAX),
                 Value::Integer(0),
                 "".into(),
-                "héllo ✓".into(),
+                "hÃ©llo âœ“".into(),
                 true.into(),
                 false.into(),
             ],
@@ -183,6 +242,34 @@ mod tests {
             decode_row(&bytes, &[Integer, Text]).unwrap(),
             vec![Value::Integer(1), Value::Null]
         );
+    }
+
+    #[test]
+    fn decode_column_matches_decode_row() {
+        let types = [Text, Integer, Boolean, Text, Integer];
+        let rows = [
+            vec![
+                "hÃ©llo".into(),
+                5.into(),
+                true.into(),
+                "x".into(),
+                (-9).into(),
+            ],
+            vec![Value::Null, 5.into(), Value::Null, "".into(), Value::Null],
+            vec![Value::Null; 5],
+        ];
+        for values in rows {
+            let bytes = encode_row(&values).unwrap();
+            for (i, expected) in values.iter().enumerate() {
+                assert_eq!(&decode_column(&bytes, &types, i).unwrap(), expected);
+            }
+        }
+        // Old, shorter rows: added columns read as NULL.
+        let short = encode_row(&[1.into()]).unwrap();
+        assert_eq!(decode_column(&short, &types, 3).unwrap(), Value::Null);
+        assert!(decode_column(&short, &types, 5).is_err());
+        let bad = encode_row(&["abc".into(), 5.into()]).unwrap();
+        assert!(decode_column(&bad[..bad.len() - 3], &types, 1).is_err());
     }
 
     #[test]

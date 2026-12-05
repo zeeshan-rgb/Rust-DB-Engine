@@ -15,6 +15,14 @@
 //!
 //! Column flags: bit 0 NOT NULL, bit 1 PRIMARY KEY; other bits must be zero.
 //! The fixed fields come first, so updating "last page" never changes the size.
+//!
+//! **Size limit.** A catalog record is one slotted-page record, so it can be at most
+//! [`MAX_CATALOG_RECORD_SIZE`] (4048) bytes. Its exact size is
+//! [`catalog_record_size`]: 20 + table name + 4 + name per column. The largest
+//! definition the other limits allow (63-byte names, 255 columns) would be 17,168
+//! bytes, so this limit is the one that binds for wide tables: for example 255
+//! columns fit when every name is at most 11 bytes, and 59 columns always fit. It is
+//! checked before anything is allocated or written.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -23,10 +31,31 @@ use rustdb_storage::{BufferPool, PageId};
 
 use crate::heap::{Chain, Cursor, RowId};
 use crate::slotted::MAX_RECORD_SIZE;
-use crate::types::{check_new_table, Column, DataType, TableId, TableSchema};
+use crate::types::{check_new_column, check_new_table, Column, DataType, TableId, TableSchema};
 
 const FLAG_NOT_NULL: u8 = 1;
 const FLAG_PRIMARY_KEY: u8 = 2;
+
+/// Largest catalog record: one record on an empty slotted page.
+pub const MAX_CATALOG_RECORD_SIZE: usize = MAX_RECORD_SIZE;
+
+/// Exact size in bytes of the catalog record for a table definition.
+pub fn catalog_record_size(table_name: &str, columns: &[Column]) -> usize {
+    let columns: usize = columns.iter().map(|c| 2 + c.name.len() + 2).sum();
+    16 + 2 + table_name.len() + 2 + columns
+}
+
+fn check_catalog_size(table_name: &str, columns: &[Column]) -> Result<()> {
+    let size = catalog_record_size(table_name, columns);
+    if size > MAX_CATALOG_RECORD_SIZE {
+        return Err(Error::InvalidInput(format!(
+            "the definition of table {table_name} is {size} bytes, which is too large: \
+             a table definition can be at most {MAX_CATALOG_RECORD_SIZE} bytes \
+             (use fewer columns or shorter names)"
+        )));
+    }
+    Ok(())
+}
 
 /// A table's definition and where its rows are stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +106,11 @@ impl Catalog {
                     )));
                 }
             }
+            // Cheap check (two page reads) so inserts never go after a page that is
+            // not really the end of the chain; Database::check_tables walks it all.
+            Chain::table(id)
+                .check_ends(pool, info.first_page, info.last_page)
+                .map_err(|e| Error::Corrupt(format!("table {}: {e}", info.schema.name)))?;
             catalog.next_id = catalog.next_id.max(id.checked_add(1).ok_or_else(|| {
                 Error::Corrupt("catalog contains the largest possible table id".into())
             })?);
@@ -116,18 +150,19 @@ impl Catalog {
             catalog_rid: RowId {
                 page: PageId(0),
                 slot: 0,
+                generation: 0,
             },
         };
         // Check the size before allocating anything (page numbers do not change it).
-        if encode_table(&info).len() > MAX_RECORD_SIZE {
-            return Err(Error::InvalidInput(format!(
-                "the definition of table {} is too large for one catalog page",
-                info.schema.name
-            )));
-        }
+        check_catalog_size(&info.schema.name, &info.schema.columns)?;
+        debug_assert_eq!(
+            encode_table(&info).len(),
+            catalog_record_size(&info.schema.name, &info.schema.columns)
+        );
 
-        // Write order (see the design note §11): catalog page if needed, the table's
-        // first page, then the catalog record. A crash leaves at worst unused pages.
+        // Order: catalog page if needed, the table's first page, then the catalog
+        // record. This is only the order of changes in the buffer pool, not a crash
+        // guarantee: pages reach the disk in eviction order until Phase 6.
         let catalog_last = match self.last_page {
             Some(page) => page,
             None => {
@@ -152,8 +187,8 @@ impl Catalog {
     /// Removes a table and frees all its pages.
     pub fn drop_table(&mut self, pool: &mut BufferPool, name: &str) -> Result<()> {
         let info = self.get(name)?.clone();
-        // Remove the catalog record first: a crash afterwards leaves unused pages,
-        // never a catalog entry pointing at freed pages.
+        // Remove the catalog record first, then free the pages (not crash-safe before
+        // Phase 6; see create_table).
         if !Chain::CATALOG.delete(pool, info.catalog_rid)? {
             return Err(Error::Corrupt(format!(
                 "catalog record of table {} is missing",
@@ -162,6 +197,37 @@ impl Catalog {
         }
         self.tables.remove(&info.schema.name);
         Chain::table(info.schema.id).free_all(pool, info.first_page)
+    }
+
+    /// Adds a nullable column at the end of a table (rules: `types::check_new_column`).
+    /// Existing rows are not rewritten; they read the new column as NULL.
+    pub fn add_column(&mut self, pool: &mut BufferPool, table: &str, column: Column) -> Result<()> {
+        let info = self.get(table)?;
+        let column = check_new_column(&info.schema, column)?;
+        let mut changed = info.clone();
+        changed.schema.columns.push(column);
+        check_catalog_size(&changed.schema.name, &changed.schema.columns)?;
+        let catalog_last = self
+            .last_page
+            .ok_or_else(|| Error::Corrupt("catalog has no pages".into()))?;
+        // The record grows, so it may move to another catalog page (new row id).
+        let (rid, new_catalog_last) = Chain::CATALOG
+            .update(
+                pool,
+                catalog_last,
+                info.catalog_rid,
+                &encode_table(&changed),
+            )?
+            .ok_or_else(|| {
+                Error::Corrupt(format!(
+                    "catalog record of table {} is missing",
+                    changed.schema.name
+                ))
+            })?;
+        changed.catalog_rid = rid;
+        self.last_page = Some(new_catalog_last);
+        self.tables.insert(changed.schema.name.clone(), changed);
+        Ok(())
     }
 
     /// Records a table's new last page (after an insert added a page).
@@ -329,6 +395,7 @@ mod tests {
             catalog_rid: RowId {
                 page: PageId(1),
                 slot: 0,
+                generation: 1,
             },
         }
     }
@@ -345,6 +412,7 @@ mod tests {
         let rid = RowId {
             page: PageId(1),
             slot: 0,
+            generation: 1,
         };
         let good = encode_table(&sample_info());
         let name_at = 16 + 2; // after fixed fields and the name length
@@ -481,8 +549,144 @@ mod tests {
             })
             .collect();
         let err = catalog.create_table(&mut pool, "wide", huge).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err}");
         assert!(err.to_string().contains("too large"), "{err}");
         assert_eq!(pool.page_count(), 1, "nothing allocated");
+    }
+
+    fn named(prefix: char, width: usize, n: usize) -> Column {
+        // A valid, unique name exactly `width` bytes long.
+        Column::new(format!("{prefix}{n:0w$}", w = width - 1), DataType::Integer)
+    }
+
+    #[test]
+    fn documented_size_limits_hold() {
+        let limit = MAX_CATALOG_RECORD_SIZE;
+        assert_eq!(limit, 4048);
+        let long_table = "t".repeat(63);
+        let full = |w: usize, n: usize| (0..n).map(|i| named('c', w, i)).collect::<Vec<_>>();
+        // Largest definition the name and column limits allow.
+        assert_eq!(catalog_record_size(&long_table, &full(63, 255)), 17_168);
+        // 59 columns always fit; 60 columns with 63-byte names do not.
+        assert!(catalog_record_size(&long_table, &full(63, 59)) <= limit);
+        assert!(catalog_record_size(&long_table, &full(63, 60)) > limit);
+        // 255 columns fit with names up to 11 bytes, not 12.
+        assert!(catalog_record_size(&long_table, &full(11, 255)) <= limit);
+        assert!(catalog_record_size(&long_table, &full(12, 255)) > limit);
+    }
+
+    #[test]
+    fn definition_of_exactly_the_limit_is_accepted_one_byte_more_is_not() {
+        let dir = TempDir::new();
+        let path = dir.file("c.rdb");
+        // "t": 21 bytes fixed; 59 × 67 + 2 × 37 = 4027 more.
+        let mut exact: Vec<Column> = (0..59).map(|i| named('c', 63, i)).collect();
+        exact.push(named('d', 33, 0));
+        exact.push(named('d', 33, 1));
+        assert_eq!(catalog_record_size("t", &exact), MAX_CATALOG_RECORD_SIZE);
+        let mut over = exact.clone();
+        over[60] = named('e', 34, 0);
+        assert_eq!(catalog_record_size("u", &over), MAX_CATALOG_RECORD_SIZE + 1);
+        {
+            let mut pool = BufferPool::create(&path, 4).unwrap();
+            let mut catalog = Catalog::load(&mut pool).unwrap();
+            catalog.create_table(&mut pool, "t", exact.clone()).unwrap();
+            let pages = pool.page_count();
+            let err = catalog.create_table(&mut pool, "u", over).unwrap_err();
+            assert!(err.to_string().contains("4049 bytes"), "{err}");
+            assert_eq!(pool.page_count(), pages, "nothing allocated");
+            pool.close().unwrap();
+        }
+        let mut pool = BufferPool::open(&path, 4).unwrap();
+        let catalog = Catalog::load(&mut pool).unwrap();
+        assert_eq!(catalog.get("t").unwrap().schema.columns, exact);
+        assert!(catalog.get("u").is_err());
+    }
+
+    #[test]
+    fn add_column_persists_and_respects_the_limit() {
+        let dir = TempDir::new();
+        let path = dir.file("c.rdb");
+        {
+            let mut pool = BufferPool::create(&path, 4).unwrap();
+            let mut catalog = Catalog::load(&mut pool).unwrap();
+            catalog.create_table(&mut pool, "users", columns()).unwrap();
+            assert_eq!(catalog_record_size("users", &columns()), 49);
+            // A 3990-byte definition fills catalog page 1 to 1 free byte:
+            // 4072 - 16 (header) - 2 × 8 (slots) - 49 - 3990 = 1.
+            let mut wide: Vec<Column> = (0..59).map(|i| named('c', 63, i)).collect();
+            wide.push(named('d', 7, 0)); // 26 + 59 × 67 + 11 = 3990
+            assert_eq!(catalog_record_size("filler", &wide), 3990);
+            catalog
+                .create_table(&mut pool, "filler", wide.clone())
+                .unwrap();
+            let root = pool.header().catalog_root.unwrap();
+            assert_eq!(Chain::CATALOG.pages(&mut pool, root).unwrap().len(), 1);
+
+            // users grows by 9 bytes, which no longer fit: its record moves.
+            let before = catalog.get("users").unwrap().catalog_rid;
+            catalog
+                .add_column(&mut pool, "USERS", Column::new("Email", DataType::Text))
+                .unwrap();
+            let after = catalog.get("users").unwrap();
+            assert_eq!(after.schema.columns.len(), 4);
+            assert_eq!(after.schema.columns[3].name, "email");
+            assert_ne!(
+                after.catalog_rid.page, before.page,
+                "the grown record moved"
+            );
+            assert_eq!(Chain::CATALOG.get(&mut pool, before).unwrap(), None);
+
+            // filler can grow to exactly the limit (58 more bytes), then no further.
+            catalog
+                .add_column(&mut pool, "filler", named('y', 54, 0))
+                .unwrap();
+            wide.push(named('y', 54, 0));
+            assert_eq!(
+                catalog_record_size("filler", &wide),
+                MAX_CATALOG_RECORD_SIZE
+            );
+            let err = catalog
+                .add_column(&mut pool, "filler", named('z', 1, 0))
+                .unwrap_err();
+            assert!(err.to_string().contains("too large"), "{err}");
+            assert_eq!(catalog.get("filler").unwrap().schema.columns, wide);
+            pool.close().unwrap();
+        }
+        let mut pool = BufferPool::open(&path, 4).unwrap();
+        let catalog = Catalog::load(&mut pool).unwrap();
+        assert_eq!(
+            catalog.get("users").unwrap().schema.columns[3].name,
+            "email"
+        );
+        assert_eq!(catalog.get("filler").unwrap().schema.columns.len(), 61);
+        assert_eq!(catalog.tables().count(), 2);
+    }
+
+    #[test]
+    fn load_rejects_a_last_page_that_is_not_the_end_of_the_chain() {
+        let dir = TempDir::new();
+        let path = dir.file("c.rdb");
+        {
+            let mut pool = BufferPool::create(&path, 4).unwrap();
+            let mut catalog = Catalog::load(&mut pool).unwrap();
+            let id = catalog.create_table(&mut pool, "t", columns()).unwrap();
+            let first = catalog.get("t").unwrap().first_page;
+            // Grow the chain without telling the catalog: its "last page" is now wrong.
+            let mut last = first;
+            for _ in 0..3 {
+                last = Chain::table(id)
+                    .insert(&mut pool, last, &[7; 3000])
+                    .unwrap()
+                    .1;
+            }
+            assert_ne!(last, first);
+            pool.close().unwrap();
+        }
+        let mut pool = BufferPool::open(&path, 4).unwrap();
+        let err = Catalog::load(&mut pool).unwrap_err();
+        assert!(matches!(err, Error::Corrupt(_)), "{err}");
+        assert!(err.to_string().contains("links to page"), "{err}");
     }
 
     #[test]

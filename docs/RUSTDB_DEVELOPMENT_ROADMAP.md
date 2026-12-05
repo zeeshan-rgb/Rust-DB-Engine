@@ -64,7 +64,7 @@ Design: [phase3/RECORDS_AND_CATALOG_DESIGN.md](phase3/RECORDS_AND_CATALOG_DESIGN
 Crate: `rustdb-catalog`.
 
 - [x] Design note drafted
-- [x] Design decisions D1–D4 approved (owner), 2026-12-05
+- [x] Design decisions D1–D4 approved (owner), 2026-12-05; D1 changed to "enforce now" on 2026-12-06
 - [x] Data types and values (INTEGER, TEXT, BOOLEAN, NULL)
 - [x] Row serialization and deserialization
 - [x] Slotted pages
@@ -74,10 +74,15 @@ Crate: `rustdb-catalog`.
 - [x] Acceptance: 3 tables × 5,000 rows survive a restart; updates, deletes and
       dropped tables persist; random operations match a model across restarts
 - [x] File format documented: [RUSTDB_STORAGE_FORMAT.md §9](RUSTDB_STORAGE_FORMAT.md)
+- [x] Architecture review and hardening, 2026-12-06:
+      [phase3/PHASE3_HARDENING_REPORT.md](phase3/PHASE3_HARDENING_REPORT.md)
+      (row-id generations, PRIMARY KEY uniqueness, catalog size limit, adding nullable
+      columns, full slotted-page validation, chain checks, `check_tables`, `table_stats`)
 - [ ] Phase approval (owner)
 
-Not in Phase 3 (by decision): PRIMARY KEY uniqueness (Phase 5), rows larger than one
-page, reusing free space across pages, detecting overlapping records in a damaged page.
+Not in Phase 3 (by decision): rows larger than one page, reusing free space across
+pages, crash atomicity (Phase 6), snapshot isolation for scans (Phase 7), indexed
+PRIMARY KEY lookups (Phase 5), DEFAULT values and adding NOT NULL columns.
 
 ## First real milestone
 

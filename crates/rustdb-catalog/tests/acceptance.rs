@@ -66,7 +66,7 @@ fn users() -> Vec<Column> {
 fn user_row(i: i64) -> Row {
     vec![
         Value::Integer(i),
-        Value::Text(format!("user-{i}-{}", "Ã©".repeat((i % 7) as usize))),
+        Value::Text(format!("user-{i}-{}", "ÃƒÂ©".repeat((i % 7) as usize))),
         if i % 5 == 0 {
             Value::Null
         } else {
@@ -157,10 +157,10 @@ fn updates_and_deletes_survive_a_restart() {
                     assert!(db.delete("users", rid).unwrap());
                     expected.remove(&rid);
                 }
-                // Shrink in place.
+                // Shrink in place (new keys stay unique: 10,000 and up).
                 1 => {
                     let row = vec![
-                        Value::Integer(n as i64),
+                        Value::Integer(10_000 + n as i64),
                         "x".into(),
                         Value::Null,
                         Value::Null,
@@ -172,7 +172,7 @@ fn updates_and_deletes_survive_a_restart() {
                 // Grow, often too much for the page, so the row moves (decision D2).
                 2 => {
                     let row = vec![
-                        Value::Integer(n as i64),
+                        Value::Integer(10_000 + n as i64),
                         Value::Text("y".repeat(600)),
                         Value::Boolean(true),
                         Value::Integer(1),
@@ -198,6 +198,7 @@ fn updates_and_deletes_survive_a_restart() {
     let gone = RowId {
         page: first.page,
         slot: 4_000,
+        generation: 1,
     };
     assert_eq!(db.get("users", gone).unwrap(), None);
     assert!(!db.delete("users", gone).unwrap());
@@ -251,6 +252,8 @@ fn random_operations_match_a_model() {
         let path = dir.file("model.rdb");
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let mut model: HashMap<String, HashMap<RowId, Row>> = HashMap::new();
+        // Row ids of rows that were deleted or moved: they must find nothing, ever.
+        let mut dead: HashMap<String, Vec<RowId>> = HashMap::new();
         let mut db = Database::create_with_cache(&path, 4).unwrap();
 
         for step in 0..4_000u32 {
@@ -297,6 +300,7 @@ fn random_operations_match_a_model() {
                 2..=3 => {
                     db.drop_table(table).unwrap();
                     model.remove(table);
+                    dead.remove(table);
                 }
                 4..=49 => {
                     let rid = db.insert(table, row.clone()).unwrap();
@@ -309,13 +313,32 @@ fn random_operations_match_a_model() {
                     let rows = model.get_mut(table).unwrap();
                     rows.remove(&rid);
                     assert!(rows.insert(new, row).is_none(), "seed {seed}: {new} reused");
+                    if new != rid {
+                        dead.entry(table.clone()).or_default().push(rid);
+                    }
                 }
                 70..=84 if !live.is_empty() => {
                     let rid = pick(&mut rng);
                     assert!(db.delete(table, rid).unwrap());
                     model.get_mut(table).unwrap().remove(&rid);
+                    dead.entry(table.clone()).or_default().push(rid);
                 }
-                85..=97 if !live.is_empty() => {
+                85..=88 if !live.is_empty() => {
+                    // A second row with an existing primary key is refused.
+                    let existing = model[table][&pick(&mut rng)][0].clone();
+                    let mut dup = row.clone();
+                    dup[0] = existing;
+                    let err = db.insert(table, dup).unwrap_err();
+                    assert!(err.to_string().contains("duplicate PRIMARY KEY"), "{err}");
+                }
+                89..=97 if !live.is_empty() => {
+                    if let Some(old) = dead.get(table).and_then(|d| d.last()) {
+                        assert_eq!(
+                            db.get(table, *old).unwrap(),
+                            None,
+                            "seed {seed}: stale {old}"
+                        );
+                    }
                     let rid = pick(&mut rng);
                     assert_eq!(
                         db.get(table, rid).unwrap().as_ref(),
@@ -338,7 +361,20 @@ fn random_operations_match_a_model() {
         for (table, rows) in &model {
             assert_eq!(&all_rows(&mut db, table), rows, "seed {seed} table {table}");
         }
+        for (table, rids) in &dead {
+            for rid in rids {
+                assert_eq!(
+                    db.get(table, *rid).unwrap(),
+                    None,
+                    "seed {seed}: stale {rid}"
+                );
+            }
+        }
         let report = db.verify().unwrap();
         assert!(report.orphaned_free_pages.is_empty(), "seed {seed}");
+        let tables = db.check_tables().unwrap();
+        let total: usize = model.values().map(HashMap::len).sum();
+        assert_eq!(tables.rows, total as u64, "seed {seed}");
+        assert_eq!(tables.unreachable_pages, 0, "seed {seed}");
     }
 }

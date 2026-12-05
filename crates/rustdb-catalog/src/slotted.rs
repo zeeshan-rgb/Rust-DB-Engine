@@ -2,32 +2,39 @@
 //!
 //! Content layout (offsets inside the 4072-byte page content):
 //!
-//! | offset | size | field                                               |
-//! |--------|------|-----------------------------------------------------|
-//! | 0      | 4    | next page in the chain (0 = last)                   |
-//! | 4      | 2    | slot count                                          |
-//! | 6      | 2    | start of the record area                            |
-//! | 8      | 4    | owner: table id, or 0 for catalog pages             |
-//! | 12     | 4    | reserved, zero                                      |
-//! | 16     | 4×n  | slots: record offset u16, record length u16         |
+//! | offset | size | field                                                       |
+//! |--------|------|-------------------------------------------------------------|
+//! | 0      | 4    | next page in the chain (0 = last)                           |
+//! | 4      | 2    | slot count                                                  |
+//! | 6      | 2    | start of the record area                                    |
+//! | 8      | 4    | owner: table id, or 0 for catalog pages                     |
+//! | 12     | 4    | next generation: the generation the next new record gets    |
+//! | 16     | 8×n  | slots: offset u16, length u16, generation u32               |
 //!
-//! Records are packed from the end of the content towards the slot array. A slot with
-//! offset 0 and length 0 is empty (its row was deleted) and can be reused.
+//! Records are packed from the end of the content towards the slot array. An all-zero
+//! slot is empty (its row was deleted) and can be reused.
+//!
+//! **Generations.** Every record placed in a slot by `insert` gets the page's next
+//! generation, and the counter only ever goes up. A row id carries the generation, so a
+//! row id kept after its row was deleted never matches a new row placed in the same
+//! slot. Updates keep the generation (it is the same row).
 
 use rustdb_common::{Error, Result};
 use rustdb_storage::bytes::{get_u32, put_u32};
 use rustdb_storage::{PageId, PAGE_CONTENT_SIZE};
 
 pub const HEADER_SIZE: usize = 16;
-pub const SLOT_SIZE: usize = 4;
+pub const SLOT_SIZE: usize = 8;
 /// Largest record that fits in an empty page (decision D3: no overflow pages yet).
 pub const MAX_RECORD_SIZE: usize = PAGE_CONTENT_SIZE - HEADER_SIZE - SLOT_SIZE;
+/// Generation of the first record of a new page. 0 is never a valid generation.
+pub const FIRST_GENERATION: u32 = 1;
 
 const NEXT_AT: usize = 0;
 const SLOT_COUNT_AT: usize = 4;
 const RECORD_START_AT: usize = 6;
 const OWNER_AT: usize = 8;
-const RESERVED_AT: usize = 12;
+const GENERATION_AT: usize = 12;
 
 /// The checked header of a slotted page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,8 +43,11 @@ pub struct Header {
     pub slot_count: u16,
     pub record_start: usize,
     pub owner: u32,
+    pub next_generation: u32,
     /// Bytes used by live records.
     pub live_bytes: usize,
+    /// Number of live records.
+    pub live_records: usize,
 }
 
 impl Header {
@@ -56,10 +66,31 @@ impl Header {
     }
 }
 
+/// One slot-array entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Slot {
+    offset: usize,
+    len: usize,
+    generation: u32,
+}
+
+impl Slot {
+    const EMPTY: Slot = Slot {
+        offset: 0,
+        len: 0,
+        generation: 0,
+    };
+
+    fn is_empty(&self) -> bool {
+        self.offset == 0 && self.len == 0
+    }
+}
+
 /// Result of [`update`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateOutcome {
     Updated,
+    /// No record with this slot and generation.
     NotFound,
     /// The new record does not fit in this page; nothing was changed.
     NoRoom,
@@ -70,16 +101,26 @@ pub fn init(c: &mut [u8], owner: u32) {
     c.fill(0);
     put_u16(c, RECORD_START_AT, c.len() as u16);
     put_u32(c, OWNER_AT, owner);
+    put_u32(c, GENERATION_AT, FIRST_GENERATION);
 }
 
-/// Reads and checks the header and slot array. `page` is only used in messages.
+/// Reads and checks the header and the whole slot array. `page` is only used in
+/// messages. Every function below calls this first, so a damaged page gives a
+/// `Corrupt` error instead of wrong data.
+///
+/// Checks: content size; generation counter not 0; the slot array ends at or before
+/// the record area, which ends at or before the page end; every empty slot is all
+/// zero and is not the last slot; every live slot has length > 0, lies inside the
+/// record area and has a generation that was already handed out; no two live records
+/// overlap.
 pub fn check(c: &[u8], page: PageId) -> Result<Header> {
     let bad = |msg: String| Error::Corrupt(format!("page {page}: {msg}"));
     if c.len() != PAGE_CONTENT_SIZE {
         return Err(bad(format!("content is {} bytes", c.len())));
     }
-    if get_u32(c, RESERVED_AT) != 0 {
-        return Err(bad("reserved slotted-page bytes are not zero".into()));
+    let next_generation = get_u32(c, GENERATION_AT);
+    if next_generation < FIRST_GENERATION {
+        return Err(bad("generation counter is 0".into()));
     }
     let slot_count = get_u16(c, SLOT_COUNT_AT);
     let record_start = get_u16(c, RECORD_START_AT) as usize;
@@ -89,18 +130,38 @@ pub fn check(c: &[u8], page: PageId) -> Result<Header> {
             "slot array ends at {slots_end} but records start at {record_start}"
         )));
     }
-    let mut live_bytes = 0;
+    let mut live: Vec<(usize, usize, u16)> = Vec::with_capacity(slot_count as usize);
     for slot in 0..slot_count {
-        let (offset, len) = slot_entry(c, slot);
-        if (offset, len) == (0, 0) {
+        let s = slot_entry(c, slot);
+        if s.is_empty() {
+            if s.generation != 0 {
+                return Err(bad(format!("empty slot {slot} has a generation")));
+            }
+            if slot + 1 == slot_count {
+                return Err(bad(format!("last slot {slot} is empty")));
+            }
             continue;
         }
-        if len == 0 || offset < record_start || offset + len > c.len() {
+        if s.len == 0 || s.offset < record_start || s.offset + s.len > c.len() {
             return Err(bad(format!(
-                "slot {slot} points outside the record area ({offset}, {len})"
+                "slot {slot} points outside the record area ({}, {})",
+                s.offset, s.len
             )));
         }
-        live_bytes += len;
+        if s.generation < FIRST_GENERATION || s.generation >= next_generation {
+            return Err(bad(format!(
+                "slot {slot} has generation {}, which was never handed out",
+                s.generation
+            )));
+        }
+        live.push((s.offset, s.len, slot));
+    }
+    live.sort_unstable();
+    for pair in live.windows(2) {
+        let ((a_off, a_len, a), (b_off, _, b)) = (pair[0], pair[1]);
+        if a_off + a_len > b_off {
+            return Err(bad(format!("records of slots {a} and {b} overlap")));
+        }
     }
     Ok(Header {
         next: match get_u32(c, NEXT_AT) {
@@ -110,7 +171,9 @@ pub fn check(c: &[u8], page: PageId) -> Result<Header> {
         slot_count,
         record_start,
         owner: get_u32(c, OWNER_AT),
-        live_bytes,
+        next_generation,
+        live_bytes: live.iter().map(|&(_, len, _)| len).sum(),
+        live_records: live.len(),
     })
 }
 
@@ -123,93 +186,134 @@ pub fn set_next(c: &mut [u8], next: Option<PageId>) {
     put_u32(c, NEXT_AT, next.map_or(0, |p| p.0));
 }
 
-/// The record in `slot`, or `None` if the slot is empty or does not exist.
-pub fn record(c: &[u8], page: PageId, slot: u16) -> Result<Option<&[u8]>> {
+/// The record in `slot` if it holds generation `generation`; `None` if the slot is
+/// empty, does not exist, or now holds a different (newer) record.
+pub fn record(c: &[u8], page: PageId, slot: u16, generation: u32) -> Result<Option<&[u8]>> {
     let h = check(c, page)?;
-    Ok(record_in(c, &h, slot))
+    Ok(record_in(c, &h, slot, generation))
 }
 
-fn record_in<'a>(c: &'a [u8], h: &Header, slot: u16) -> Option<&'a [u8]> {
+/// Live records of a page already checked with [`check`], from `first_slot` on:
+/// `(slot, generation, bytes)`, in slot order.
+pub fn live_records<'a>(
+    c: &'a [u8],
+    h: &Header,
+    first_slot: u16,
+) -> impl Iterator<Item = (u16, u32, &'a [u8])> + 'a {
+    (first_slot..h.slot_count).filter_map(move |slot| {
+        let s = slot_entry(c, slot);
+        (!s.is_empty()).then(|| (slot, s.generation, &c[s.offset..s.offset + s.len]))
+    })
+}
+
+fn record_in<'a>(c: &'a [u8], h: &Header, slot: u16, generation: u32) -> Option<&'a [u8]> {
     if slot >= h.slot_count {
         return None;
     }
-    match slot_entry(c, slot) {
-        (0, 0) => None,
-        (offset, len) => Some(&c[offset..offset + len]),
+    let s = slot_entry(c, slot);
+    if s.is_empty() || s.generation != generation {
+        return None;
     }
+    Some(&c[s.offset..s.offset + s.len])
 }
 
-/// Adds a record. Returns its slot, or `None` if the page has no room.
-pub fn insert(c: &mut [u8], page: PageId, rec: &[u8]) -> Result<Option<u16>> {
+/// Adds a record. Returns its slot and generation, or `None` if the page has no room
+/// (or has handed out every generation, which retires the page for inserts).
+pub fn insert(c: &mut [u8], page: PageId, rec: &[u8]) -> Result<Option<(u16, u32)>> {
     check_size(rec)?;
     let mut h = check(c, page)?;
-    let reuse = (0..h.slot_count).find(|&s| slot_entry(c, s) == (0, 0));
+    let generation = h.next_generation;
+    if generation == u32::MAX {
+        return Ok(None);
+    }
+    let reuse = (0..h.slot_count).find(|&s| slot_entry(c, s).is_empty());
     let needed = rec.len() + if reuse.is_some() { 0 } else { SLOT_SIZE };
     if h.total_free() < needed {
         return Ok(None);
     }
     if h.contiguous_free() < needed {
-        compact(c, &h);
-        h = check(c, page)?;
+        h.record_start = compact(c, &h, None);
     }
     let slot = match reuse {
         Some(slot) => slot,
         None => {
-            h.slot_count += 1;
-            put_u16(c, SLOT_COUNT_AT, h.slot_count);
-            h.slot_count - 1
+            put_u16(c, SLOT_COUNT_AT, h.slot_count + 1);
+            h.slot_count
         }
     };
     let start = h.record_start - rec.len();
     c[start..start + rec.len()].copy_from_slice(rec);
-    set_slot(c, slot, start, rec.len());
+    set_slot(
+        c,
+        slot,
+        Slot {
+            offset: start,
+            len: rec.len(),
+            generation,
+        },
+    );
     put_u16(c, RECORD_START_AT, start as u16);
-    Ok(Some(slot))
+    put_u32(c, GENERATION_AT, generation + 1);
+    Ok(Some((slot, generation)))
 }
 
-/// Replaces the record in `slot`, keeping the slot number.
-pub fn update(c: &mut [u8], page: PageId, slot: u16, rec: &[u8]) -> Result<UpdateOutcome> {
+/// Replaces the record in `slot` (generation `generation`), keeping slot and
+/// generation.
+pub fn update(
+    c: &mut [u8],
+    page: PageId,
+    slot: u16,
+    generation: u32,
+    rec: &[u8],
+) -> Result<UpdateOutcome> {
     check_size(rec)?;
     let h = check(c, page)?;
-    let Some(old) = record_in(c, &h, slot) else {
+    let Some(old) = record_in(c, &h, slot, generation) else {
         return Ok(UpdateOutcome::NotFound);
     };
     let old_len = old.len();
-    let (offset, _) = slot_entry(c, slot);
+    let offset = slot_entry(c, slot).offset;
+    let new_slot = |offset| Slot {
+        offset,
+        len: rec.len(),
+        generation,
+    };
     if rec.len() <= old_len {
         // Shrinking or same size: overwrite in place. Left-over bytes become free
         // space that compaction reclaims.
         c[offset..offset + rec.len()].copy_from_slice(rec);
-        set_slot(c, slot, offset, rec.len());
+        set_slot(c, slot, new_slot(offset));
         return Ok(UpdateOutcome::Updated);
     }
     if h.total_free() + old_len < rec.len() {
         return Ok(UpdateOutcome::NoRoom);
     }
-    // Growing: drop the old record, then place the new one like an insert.
-    set_slot(c, slot, 0, 0);
-    let mut h = check(c, page)?;
-    if h.contiguous_free() < rec.len() {
-        compact(c, &h);
-        h = check(c, page)?;
-    }
-    let start = h.record_start - rec.len();
+    // Growing: place the new copy below the record area; if there is not enough room
+    // in one piece, first compact every other record (the old copy is dropped).
+    let record_start = if h.contiguous_free() >= rec.len() {
+        h.record_start
+    } else {
+        compact(c, &h, Some(slot))
+    };
+    let start = record_start - rec.len();
     c[start..start + rec.len()].copy_from_slice(rec);
-    set_slot(c, slot, start, rec.len());
+    set_slot(c, slot, new_slot(start));
     put_u16(c, RECORD_START_AT, start as u16);
     Ok(UpdateOutcome::Updated)
 }
 
-/// Empties a slot. Returns `false` if there was no record in it.
-pub fn delete(c: &mut [u8], page: PageId, slot: u16) -> Result<bool> {
+/// Empties a slot. Returns `false` if it did not hold generation `generation`.
+pub fn delete(c: &mut [u8], page: PageId, slot: u16, generation: u32) -> Result<bool> {
     let h = check(c, page)?;
-    if record_in(c, &h, slot).is_none() {
+    if record_in(c, &h, slot, generation).is_none() {
         return Ok(false);
     }
-    set_slot(c, slot, 0, 0);
+    set_slot(c, slot, Slot::EMPTY);
     // Drop empty slots at the end of the array; other slot numbers do not change.
+    // The page's generation counter is kept, so a trimmed slot that is used again
+    // gets a new generation.
     let mut count = h.slot_count;
-    while count > 0 && slot_entry(c, count - 1) == (0, 0) {
+    while count > 0 && slot_entry(c, count - 1).is_empty() {
         count -= 1;
     }
     put_u16(c, SLOT_COUNT_AT, count);
@@ -219,20 +323,32 @@ pub fn delete(c: &mut [u8], page: PageId, slot: u16) -> Result<bool> {
     Ok(true)
 }
 
-/// Moves all records together at the end of the page. Slot numbers do not change.
-fn compact(c: &mut [u8], h: &Header) {
-    let live: Vec<(u16, Vec<u8>)> = (0..h.slot_count)
-        .filter_map(|s| record_in(c, h, s).map(|r| (s, r.to_vec())))
+/// Moves all records (except `skip`'s) together at the end of the page and returns
+/// the new start of the record area. Slot numbers and generations do not change.
+/// `skip`'s slot entry is left stale; the caller overwrites it.
+fn compact(c: &mut [u8], h: &Header, skip: Option<u16>) -> usize {
+    let live: Vec<(u16, u32, Vec<u8>)> = live_records(c, h, 0)
+        .filter(|&(slot, _, _)| Some(slot) != skip)
+        .map(|(slot, generation, rec)| (slot, generation, rec.to_vec()))
         .collect();
     let mut pos = c.len();
-    for (slot, rec) in &live {
+    for (slot, generation, rec) in &live {
         pos -= rec.len();
         c[pos..pos + rec.len()].copy_from_slice(rec);
-        set_slot(c, *slot, pos, rec.len());
+        set_slot(
+            c,
+            *slot,
+            Slot {
+                offset: pos,
+                len: rec.len(),
+                generation: *generation,
+            },
+        );
     }
     let slots_end = h.slots_end();
     c[slots_end..pos].fill(0);
     put_u16(c, RECORD_START_AT, pos as u16);
+    pos
 }
 
 fn check_size(rec: &[u8]) -> Result<()> {
@@ -246,15 +362,20 @@ fn check_size(rec: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn slot_entry(c: &[u8], slot: u16) -> (usize, usize) {
+fn slot_entry(c: &[u8], slot: u16) -> Slot {
     let at = HEADER_SIZE + SLOT_SIZE * slot as usize;
-    (get_u16(c, at) as usize, get_u16(c, at + 2) as usize)
+    Slot {
+        offset: get_u16(c, at) as usize,
+        len: get_u16(c, at + 2) as usize,
+        generation: get_u32(c, at + 4),
+    }
 }
 
-fn set_slot(c: &mut [u8], slot: u16, offset: usize, len: usize) {
+fn set_slot(c: &mut [u8], slot: u16, s: Slot) {
     let at = HEADER_SIZE + SLOT_SIZE * slot as usize;
-    put_u16(c, at, offset as u16);
-    put_u16(c, at + 2, len as u16);
+    put_u16(c, at, s.offset as u16);
+    put_u16(c, at + 2, s.len as u16);
+    put_u32(c, at + 4, s.generation);
 }
 
 fn get_u16(c: &[u8], at: usize) -> u16 {
@@ -281,6 +402,21 @@ mod tests {
         vec![tag; len]
     }
 
+    /// Inserts and returns (slot, generation).
+    fn ins(c: &mut [u8], r: &[u8]) -> (u16, u32) {
+        insert(c, P, r).unwrap().unwrap()
+    }
+
+    fn get(c: &[u8], (slot, generation): (u16, u32)) -> Option<&[u8]> {
+        record(c, P, slot, generation).unwrap()
+    }
+
+    fn corrupt_message(c: &[u8]) -> String {
+        let err = check(c, P).unwrap_err();
+        assert!(matches!(err, Error::Corrupt(_)), "{err}");
+        err.to_string()
+    }
+
     #[test]
     fn new_page_is_empty_and_valid() {
         let c = empty();
@@ -288,19 +424,23 @@ mod tests {
         assert_eq!(h.slot_count, 0);
         assert_eq!(h.next, None);
         assert_eq!(h.owner, 3);
+        assert_eq!(h.next_generation, FIRST_GENERATION);
         assert_eq!(h.total_free(), PAGE_CONTENT_SIZE - HEADER_SIZE);
-        assert_eq!(record(&c, P, 0).unwrap(), None);
+        assert_eq!(get(&c, (0, 1)), None);
     }
 
     #[test]
     fn insert_and_read_back() {
         let mut c = empty();
-        let a = insert(&mut c, P, b"alpha").unwrap().unwrap();
-        let b = insert(&mut c, P, b"beta").unwrap().unwrap();
-        assert_eq!((a, b), (0, 1));
-        assert_eq!(record(&c, P, a).unwrap(), Some(&b"alpha"[..]));
-        assert_eq!(record(&c, P, b).unwrap(), Some(&b"beta"[..]));
-        assert_eq!(record(&c, P, 2).unwrap(), None);
+        let a = ins(&mut c, b"alpha");
+        let b = ins(&mut c, b"beta");
+        assert_eq!((a, b), ((0, 1), (1, 2)));
+        assert_eq!(get(&c, a), Some(&b"alpha"[..]));
+        assert_eq!(get(&c, b), Some(&b"beta"[..]));
+        assert_eq!(get(&c, (2, 3)), None);
+        assert_eq!(get(&c, (0, 2)), None, "wrong generation");
+        let h = check(&c, P).unwrap();
+        assert_eq!((h.live_records, h.live_bytes), (2, 9));
     }
 
     #[test]
@@ -310,102 +450,134 @@ mod tests {
         while insert(&mut c, P, &rec(1, 100)).unwrap().is_some() {
             n += 1;
         }
-        // Each record costs 100 bytes plus a 4-byte slot.
-        assert_eq!(n, (PAGE_CONTENT_SIZE - HEADER_SIZE) / 104);
+        // Each record costs 100 bytes plus an 8-byte slot.
+        assert_eq!(n, (PAGE_CONTENT_SIZE - HEADER_SIZE) / 108);
         check(&c, P).unwrap();
     }
 
     #[test]
     fn largest_record_fits_in_an_empty_page() {
         let mut c = empty();
-        assert_eq!(
-            insert(&mut c, P, &rec(9, MAX_RECORD_SIZE)).unwrap(),
-            Some(0)
-        );
+        assert_eq!(ins(&mut c, &rec(9, MAX_RECORD_SIZE)), (0, 1));
         assert_eq!(check(&c, P).unwrap().total_free(), 0);
         assert!(insert(&mut empty(), P, &rec(9, MAX_RECORD_SIZE + 1)).is_err());
         assert!(insert(&mut empty(), P, &[]).is_err());
     }
 
     #[test]
-    fn deleted_slot_is_reused_and_others_keep_their_numbers() {
+    fn reused_slot_gets_a_new_generation_and_old_ids_stop_working() {
         let mut c = empty();
-        for tag in 0..3 {
-            insert(&mut c, P, &rec(tag, 10)).unwrap();
-        }
-        assert!(delete(&mut c, P, 1).unwrap());
-        assert!(!delete(&mut c, P, 1).unwrap(), "already deleted");
-        assert_eq!(record(&c, P, 1).unwrap(), None);
-        assert_eq!(record(&c, P, 2).unwrap(), Some(&rec(2, 10)[..]));
-        assert_eq!(insert(&mut c, P, &rec(7, 10)).unwrap(), Some(1));
-        assert_eq!(record(&c, P, 1).unwrap(), Some(&rec(7, 10)[..]));
+        let ids: Vec<_> = (0..3).map(|tag| ins(&mut c, &rec(tag, 10))).collect();
+        assert!(delete(&mut c, P, ids[1].0, ids[1].1).unwrap());
+        assert!(
+            !delete(&mut c, P, ids[1].0, ids[1].1).unwrap(),
+            "already deleted"
+        );
+        assert_eq!(get(&c, ids[1]), None);
+        assert_eq!(get(&c, ids[2]), Some(&rec(2, 10)[..]));
+        let new = ins(&mut c, &rec(7, 10));
+        assert_eq!(new, (1, 4), "same slot, new generation");
+        assert_eq!(get(&c, new), Some(&rec(7, 10)[..]));
+        // The old row id names a row that no longer exists.
+        assert_eq!(get(&c, ids[1]), None);
+        assert!(!delete(&mut c, P, ids[1].0, ids[1].1).unwrap());
+        assert_eq!(
+            update(&mut c, P, ids[1].0, ids[1].1, b"x").unwrap(),
+            UpdateOutcome::NotFound
+        );
+        assert_eq!(get(&c, new), Some(&rec(7, 10)[..]), "new row untouched");
+    }
+
+    #[test]
+    fn trimmed_slot_reused_later_still_gets_a_new_generation() {
+        let mut c = empty();
+        let a = ins(&mut c, b"a");
+        let b = ins(&mut c, b"b");
+        delete(&mut c, P, b.0, b.1).unwrap();
+        delete(&mut c, P, a.0, a.1).unwrap();
+        assert_eq!(check(&c, P).unwrap().slot_count, 0);
+        let again = ins(&mut c, b"c");
+        assert_eq!(again, (0, 3));
+        assert_eq!(get(&c, a), None);
+    }
+
+    #[test]
+    fn exhausted_generations_retire_the_page_for_inserts() {
+        let mut c = empty();
+        let a = ins(&mut c, b"a");
+        put_u32(&mut c, GENERATION_AT, u32::MAX);
+        assert_eq!(insert(&mut c, P, b"b").unwrap(), None);
+        // Existing rows can still be read, updated and deleted.
+        assert_eq!(
+            update(&mut c, P, a.0, a.1, b"aa").unwrap(),
+            UpdateOutcome::Updated
+        );
+        assert!(delete(&mut c, P, a.0, a.1).unwrap());
     }
 
     #[test]
     fn trailing_empty_slots_are_dropped() {
         let mut c = empty();
-        for tag in 0..3 {
-            insert(&mut c, P, &rec(tag, 10)).unwrap();
-        }
-        delete(&mut c, P, 1).unwrap();
-        delete(&mut c, P, 2).unwrap();
+        let ids: Vec<_> = (0..3).map(|tag| ins(&mut c, &rec(tag, 10))).collect();
+        delete(&mut c, P, ids[1].0, ids[1].1).unwrap();
+        delete(&mut c, P, ids[2].0, ids[2].1).unwrap();
         assert_eq!(check(&c, P).unwrap().slot_count, 1);
-        delete(&mut c, P, 0).unwrap();
+        delete(&mut c, P, ids[0].0, ids[0].1).unwrap();
         let h = check(&c, P).unwrap();
         assert_eq!(h.slot_count, 0);
         assert_eq!(h.record_start, PAGE_CONTENT_SIZE);
     }
 
     #[test]
-    fn compaction_reclaims_holes_and_keeps_slot_numbers() {
+    fn compaction_reclaims_holes_and_keeps_slots_and_generations() {
         let mut c = empty();
-        let mut slots = Vec::new();
-        while let Some(s) = insert(&mut c, P, &rec(slots.len() as u8, 200)).unwrap() {
-            slots.push(s);
+        let mut ids = Vec::new();
+        while let Some(id) = insert(&mut c, P, &rec(ids.len() as u8, 200)).unwrap() {
+            ids.push(id);
         }
         // Free every other record: lots of free space, but not in one piece.
-        for s in slots.iter().step_by(2) {
-            delete(&mut c, P, *s).unwrap();
+        for &(s, g) in ids.iter().step_by(2) {
+            delete(&mut c, P, s, g).unwrap();
         }
         let big = rec(0xEE, 380);
         let h = check(&c, P).unwrap();
         assert!(h.contiguous_free() < big.len() && h.total_free() >= big.len());
-        let slot = insert(&mut c, P, &big)
+        let id = insert(&mut c, P, &big)
             .unwrap()
             .expect("fits after compaction");
-        assert_eq!(record(&c, P, slot).unwrap(), Some(&big[..]));
-        for s in slots.iter().skip(1).step_by(2) {
-            assert_eq!(
-                record(&c, P, *s).unwrap(),
-                Some(&rec(*s as u8, 200)[..]),
-                "slot {s} kept its record"
-            );
+        assert_eq!(get(&c, id), Some(&big[..]));
+        for (n, &id) in ids.iter().enumerate().skip(1).step_by(2) {
+            assert_eq!(get(&c, id), Some(&rec(n as u8, 200)[..]), "{id:?} kept");
         }
     }
 
     #[test]
     fn update_in_place_grow_and_no_room() {
         let mut c = empty();
-        let a = insert(&mut c, P, &rec(1, 50)).unwrap().unwrap();
-        let b = insert(&mut c, P, &rec(2, 50)).unwrap().unwrap();
+        let a = ins(&mut c, &rec(1, 50));
+        let b = ins(&mut c, &rec(2, 50));
         assert_eq!(
-            update(&mut c, P, a, &rec(3, 20)).unwrap(),
+            update(&mut c, P, a.0, a.1, &rec(3, 20)).unwrap(),
             UpdateOutcome::Updated
         );
-        assert_eq!(record(&c, P, a).unwrap(), Some(&rec(3, 20)[..]));
+        assert_eq!(get(&c, a), Some(&rec(3, 20)[..]));
         assert_eq!(
-            update(&mut c, P, a, &rec(4, 900)).unwrap(),
+            update(&mut c, P, a.0, a.1, &rec(4, 900)).unwrap(),
             UpdateOutcome::Updated
         );
-        assert_eq!(record(&c, P, a).unwrap(), Some(&rec(4, 900)[..]));
-        assert_eq!(record(&c, P, b).unwrap(), Some(&rec(2, 50)[..]));
         assert_eq!(
-            update(&mut c, P, 9, &rec(1, 5)).unwrap(),
+            get(&c, a),
+            Some(&rec(4, 900)[..]),
+            "same slot and generation"
+        );
+        assert_eq!(get(&c, b), Some(&rec(2, 50)[..]));
+        assert_eq!(
+            update(&mut c, P, 9, 1, &rec(1, 5)).unwrap(),
             UpdateOutcome::NotFound
         );
         let before = c.clone();
         assert_eq!(
-            update(&mut c, P, b, &rec(5, MAX_RECORD_SIZE)).unwrap(),
+            update(&mut c, P, b.0, b.1, &rec(5, MAX_RECORD_SIZE)).unwrap(),
             UpdateOutcome::NoRoom
         );
         assert_eq!(c, before, "nothing changed");
@@ -414,52 +586,147 @@ mod tests {
     #[test]
     fn growing_update_uses_compaction() {
         let mut c = empty();
-        let mut slots = Vec::new();
-        while let Some(s) = insert(&mut c, P, &rec(slots.len() as u8, 300)).unwrap() {
-            slots.push(s);
+        let mut ids = Vec::new();
+        while let Some(id) = insert(&mut c, P, &rec(ids.len() as u8, 300)).unwrap() {
+            ids.push(id);
         }
-        delete(&mut c, P, slots[0]).unwrap();
-        delete(&mut c, P, slots[2]).unwrap();
-        // slot 1 grows by more than any single hole.
+        delete(&mut c, P, ids[0].0, ids[0].1).unwrap();
+        delete(&mut c, P, ids[2].0, ids[2].1).unwrap();
+        // ids[1] grows by more than any single hole.
         assert_eq!(
-            update(&mut c, P, slots[1], &rec(0xAB, 800)).unwrap(),
+            update(&mut c, P, ids[1].0, ids[1].1, &rec(0xAB, 800)).unwrap(),
             UpdateOutcome::Updated
         );
-        assert_eq!(record(&c, P, slots[1]).unwrap(), Some(&rec(0xAB, 800)[..]));
-        assert_eq!(record(&c, P, slots[3]).unwrap(), Some(&rec(3, 300)[..]));
+        assert_eq!(get(&c, ids[1]), Some(&rec(0xAB, 800)[..]));
+        assert_eq!(get(&c, ids[3]), Some(&rec(3, 300)[..]));
+        check(&c, P).unwrap();
     }
 
     #[test]
-    fn damaged_headers_are_rejected() {
+    fn growing_update_of_the_last_slot_works() {
+        // Regression guard: the grown record's old copy must not trip the checks.
         let mut c = empty();
-        insert(&mut c, P, b"abc").unwrap();
+        let a = ins(&mut c, &rec(1, 100));
+        let b = ins(&mut c, &rec(2, 100));
+        assert_eq!(
+            update(&mut c, P, b.0, b.1, &rec(3, 3000)).unwrap(),
+            UpdateOutcome::Updated
+        );
+        assert_eq!(get(&c, b), Some(&rec(3, 3000)[..]));
+        assert_eq!(get(&c, a), Some(&rec(1, 100)[..]));
+    }
 
-        let mut zeroed = vec![0u8; PAGE_CONTENT_SIZE];
-        zeroed[0] = 0;
-        assert!(check(&zeroed, P).is_err(), "never initialised");
+    #[test]
+    fn damaged_headers_and_slots_are_rejected() {
+        let mut c = empty();
+        ins(&mut c, b"abc");
+        ins(&mut c, b"defg");
+
+        let zeroed = vec![0u8; PAGE_CONTENT_SIZE];
+        assert!(corrupt_message(&zeroed).contains("generation counter"));
 
         let mut bad = c.clone();
         put_u16(&mut bad, SLOT_COUNT_AT, 2000);
-        assert!(check(&bad, P)
-            .unwrap_err()
-            .to_string()
-            .contains("slot array"));
+        assert!(corrupt_message(&bad).contains("slot array"));
 
         let mut bad = c.clone();
-        set_slot(&mut bad, 0, 10, 3); // inside the header
-        assert!(check(&bad, P).unwrap_err().to_string().contains("slot 0"));
+        put_u16(&mut bad, RECORD_START_AT, PAGE_CONTENT_SIZE as u16 + 1);
+        assert!(corrupt_message(&bad).contains("slot array"));
 
         let mut bad = c.clone();
-        set_slot(&mut bad, 0, PAGE_CONTENT_SIZE - 2, 3); // past the end
-        assert!(check(&bad, P).is_err());
+        set_slot(
+            &mut bad,
+            0,
+            Slot {
+                offset: 10,
+                len: 3,
+                generation: 1,
+            },
+        ); // in the header
+        assert!(corrupt_message(&bad).contains("slot 0 points outside"));
 
         let mut bad = c.clone();
-        set_slot(&mut bad, 0, PAGE_CONTENT_SIZE - 3, 0); // length 0, offset not 0
-        assert!(check(&bad, P).is_err());
+        set_slot(
+            &mut bad,
+            0,
+            Slot {
+                offset: PAGE_CONTENT_SIZE - 2,
+                len: 3,
+                generation: 1,
+            },
+        ); // past the end
+        assert!(corrupt_message(&bad).contains("slot 0 points outside"));
 
-        let mut bad = c;
-        bad[RESERVED_AT] = 1;
-        assert!(check(&bad, P).unwrap_err().to_string().contains("reserved"));
+        let mut bad = c.clone();
+        set_slot(
+            &mut bad,
+            0,
+            Slot {
+                offset: PAGE_CONTENT_SIZE - 3,
+                len: 0,
+                generation: 1,
+            },
+        );
+        assert!(corrupt_message(&bad).contains("slot 0 points outside"));
+
+        let mut bad = c.clone();
+        let s1 = slot_entry(&c, 1);
+        // Slot 0's record now starts inside slot 1's record.
+        set_slot(
+            &mut bad,
+            0,
+            Slot {
+                offset: s1.offset + 1,
+                len: 3,
+                generation: 1,
+            },
+        );
+        assert!(corrupt_message(&bad).contains("overlap"));
+
+        let mut bad = c.clone();
+        set_slot(
+            &mut bad,
+            0,
+            Slot {
+                generation: 9,
+                ..slot_entry(&c, 0)
+            },
+        );
+        assert!(corrupt_message(&bad).contains("never handed out"));
+
+        let mut bad = c.clone();
+        set_slot(
+            &mut bad,
+            0,
+            Slot {
+                generation: 0,
+                ..slot_entry(&c, 0)
+            },
+        );
+        assert!(corrupt_message(&bad).contains("never handed out"));
+
+        let mut bad = c.clone();
+        set_slot(
+            &mut bad,
+            0,
+            Slot {
+                generation: 1,
+                ..Slot::EMPTY
+            },
+        );
+        assert!(corrupt_message(&bad).contains("empty slot 0 has a generation"));
+
+        let mut bad = c.clone();
+        set_slot(&mut bad, 1, Slot::EMPTY);
+        assert!(corrupt_message(&bad).contains("last slot 1 is empty"));
+
+        // Damage is reported by every operation, not only by check().
+        let mut bad = c.clone();
+        set_slot(&mut bad, 1, Slot::EMPTY);
+        assert!(record(&bad, P, 0, 1).is_err());
+        assert!(insert(&mut bad.clone(), P, b"x").is_err());
+        assert!(update(&mut bad.clone(), P, 0, 1, b"x").is_err());
+        assert!(delete(&mut bad, P, 0, 1).is_err());
     }
 
     #[test]
@@ -469,5 +736,17 @@ mod tests {
         assert_eq!(check(&c, P).unwrap().next, Some(PageId(42)));
         set_next(&mut c, None);
         assert_eq!(check(&c, P).unwrap().next, None);
+    }
+
+    #[test]
+    fn live_records_lists_slots_in_order() {
+        let mut c = empty();
+        let ids: Vec<_> = (0..4).map(|t| ins(&mut c, &rec(t, 5))).collect();
+        delete(&mut c, P, ids[1].0, ids[1].1).unwrap();
+        let h = check(&c, P).unwrap();
+        let listed: Vec<_> = live_records(&c, &h, 0).map(|(s, g, _)| (s, g)).collect();
+        assert_eq!(listed, vec![ids[0], ids[2], ids[3]]);
+        let from_2: Vec<_> = live_records(&c, &h, 2).map(|(s, _, _)| s).collect();
+        assert_eq!(from_2, vec![2, 3]);
     }
 }

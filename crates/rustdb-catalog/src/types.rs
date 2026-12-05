@@ -126,8 +126,9 @@ pub struct Column {
     pub name: String,
     pub data_type: DataType,
     pub not_null: bool,
-    /// Phase 3 stores this flag and treats the column as NOT NULL. Uniqueness is
-    /// enforced from Phase 5, when the index exists (decision D1).
+    /// A primary key column is NOT NULL and its values are unique in the table.
+    /// Phase 3 checks uniqueness by scanning the table (decision D1, revised
+    /// 2026-12-06); Phase 5 replaces the scan with an index lookup.
     pub primary_key: bool,
 }
 
@@ -288,9 +289,76 @@ pub(crate) fn check_new_table(name: &str, columns: Vec<Column>) -> Result<(Strin
     Ok((name, out))
 }
 
+/// Checks a column to be added to an existing table and returns it with its name
+/// normalized.
+///
+/// Schema evolution rules (Phase 3):
+/// - columns are only ever added at the end; existing columns keep their position,
+///   name and type (no rename, retype or drop yet);
+/// - rows stored before the column existed read it as NULL (the row format stores
+///   its own column count), so no existing row is rewritten;
+/// - therefore a new column must be nullable: NOT NULL and PRIMARY KEY are refused,
+///   because existing rows would break them. Adding them needs a DEFAULT value stored
+///   in the catalog (a later phase; see the Phase 3 hardening report).
+pub(crate) fn check_new_column(schema: &TableSchema, column: Column) -> Result<Column> {
+    let mut column = column;
+    column.name = normalize_name(&column.name, "column")?;
+    if schema.columns.len() >= MAX_COLUMNS {
+        return Err(Error::InvalidInput(format!(
+            "table {} already has {MAX_COLUMNS} columns",
+            schema.name
+        )));
+    }
+    if schema.column_index(&column.name).is_some() {
+        return Err(Error::InvalidInput(format!(
+            "table {} already has a column named {}",
+            schema.name, column.name
+        )));
+    }
+    if column.primary_key || column.not_null {
+        return Err(Error::InvalidInput(format!(
+            "cannot add {column} to table {}: existing rows would read it as NULL; \
+             only nullable columns can be added (DEFAULT values come in a later phase)",
+            schema.name
+        )));
+    }
+    Ok(column)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_columns_must_be_nullable_and_new() {
+        let schema = users();
+        let ok = check_new_column(&schema, Column::new("Email", DataType::Text)).unwrap();
+        assert_eq!(ok.name, "email");
+        for (column, expected) in [
+            (Column::new("NAME", DataType::Text), "already has a column"),
+            (
+                Column::new("age", DataType::Integer).not_null(),
+                "only nullable",
+            ),
+            (
+                Column::new("k", DataType::Integer).primary_key(),
+                "only nullable",
+            ),
+            (
+                Column::new("1bad", DataType::Integer),
+                "invalid column name",
+            ),
+        ] {
+            let err = check_new_column(&schema, column).unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+        let mut full = schema;
+        full.columns = (0..MAX_COLUMNS)
+            .map(|i| Column::new(format!("c{i}"), DataType::Integer))
+            .collect();
+        let err = check_new_column(&full, Column::new("x", DataType::Integer)).unwrap_err();
+        assert!(err.to_string().contains("already has 255"), "{err}");
+    }
 
     fn users() -> TableSchema {
         TableSchema {

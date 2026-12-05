@@ -85,9 +85,13 @@ fn run(action: Action) -> rustdb_common::Result<()> {
             println!("catalog root:   {}", page_or_none(h.catalog_root));
         }
         Action::Check(file) => {
+            // Pages first (Phase 2), then tables and rows (Phase 3).
             let report = DiskManager::open(&file)?.verify()?;
+            let tables = rustdb_catalog::Database::open(&file)?.check_tables()?;
             let count = |t| report.pages_by_type.get(&t).copied().unwrap_or(0);
             println!("{file}: OK");
+            println!("tables:    {}", tables.tables);
+            println!("rows:      {}", tables.rows);
             println!("pages:     {}", report.page_count);
             println!("metadata:  {}", count(PageType::Metadata));
             println!("table:     {}", count(PageType::Table));
@@ -100,15 +104,27 @@ fn run(action: Action) -> rustdb_common::Result<()> {
                     report.orphaned_free_pages
                 );
             }
+            if tables.unreachable_pages > 0 {
+                println!(
+                    "warning:   {} table or catalog pages are not reachable from the \
+                     catalog (left by an interrupted operation; space not reused)",
+                    tables.unreachable_pages
+                );
+            }
         }
         Action::Tables(file) => {
-            let db = rustdb_catalog::Database::open(&file)?;
-            let tables = db.tables();
-            if tables.is_empty() {
+            let mut db = rustdb_catalog::Database::open(&file)?;
+            let names: Vec<String> = db.tables().iter().map(|t| t.name.clone()).collect();
+            if names.is_empty() {
                 println!("{file}: no tables");
             }
-            for table in tables {
-                println!("{table}");
+            for name in names {
+                let stats = db.table_stats(&name)?;
+                println!("{}", db.table(&name)?);
+                println!(
+                    "    {} rows, {} pages, {} bytes of rows, {} bytes free",
+                    stats.rows, stats.pages, stats.row_bytes, stats.free_bytes
+                );
             }
         }
         Action::Unknown(_) => unreachable!("handled in main"),

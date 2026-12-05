@@ -147,6 +147,9 @@ removes it (truncates the file) and logs a warning. Any other length mismatch is
 
 Defined in Phase 3 (design: [phase3/RECORDS_AND_CATALOG_DESIGN.md](phase3/RECORDS_AND_CATALOG_DESIGN.md)).
 No file written by Phase 2 contains these pages, so the format version stays 1.
+The slot layout changed on 2026-12-06 (generations, 8-byte slots) before Phase 3 was
+approved; files with tables made by the earlier Phase 3 build (commit 457e6ae) are
+rejected as `Corrupt` and must be created again.
 
 ### 9.1 Slotted page
 
@@ -159,20 +162,28 @@ from the start of the page content (byte 24 of the page).
 | 4      | 2    | slot count                                                   |
 | 6      | 2    | record start: lowest content offset used by record data      |
 | 8      | 4    | owner: table id, 0 for the catalog                           |
-| 12     | 4    | reserved, zero                                               |
-| 16     | 4×n  | slots: record offset u16, record length u16; (0, 0) = empty  |
+| 12     | 4    | next generation: given to the next inserted record; starts at 1, only increases |
+| 16     | 8×n  | slots: record offset u16, record length u16, generation u32; all zero = empty |
 
 Record data grows backward from the end of the content (4072 bytes); the slot array grows
-forward. A record is 1 to 4052 bytes (`MAX_RECORD_SIZE`: one record and its slot on an
-empty page). Reading a page checks: page type and owner match the chain, the reserved
-field is zero, the slot array ends before record start, and every non-empty slot lies
-inside the record area. (Overlapping records are not detected yet.) Deleting a record empties its slot (slot numbers of other rows never change);
-trailing empty slots are removed. Free space inside a page is compacted when an insert or
-growing update needs it, and is reused only by that page.
+forward. A record is 1 to 4048 bytes (`MAX_RECORD_SIZE`: one record and its 8-byte slot
+on an empty page). Deleting a record zeroes its slot (slot numbers of other rows never
+change); trailing empty slots are removed, but the generation counter is kept. Free space
+inside a page is compacted when an insert or growing update needs it, and is reused only
+by that page. A page whose counter reaches 2³²−1 takes no more inserts (existing rows can
+still be read, updated and deleted).
 
-A **row identifier** is (page number, slot number). It stays valid until the row is
-deleted, or until an update makes the row too large for its page: then the row moves to
-the table's last page and gets a new row identifier, which the update returns.
+Every access checks the whole page structure and answers `Corrupt` on any failure: page
+type and owner match the chain; generation counter ≥ 1; slot array ends at or before
+record start, which is at or before the page end; empty slots are all zero and never the
+last slot; live slots have length ≥ 1, lie inside the record area, carry a generation
+below the counter; no two records overlap.
+
+A **row identifier** is (page number, slot number, generation). It stays valid until the
+row is deleted, or until an update makes the row too large for its page: then the row
+moves to the table's last page and gets a new row identifier, which the update returns.
+An outdated row identifier never reaches another row: its generation does not match, so
+it finds nothing.
 
 A table's pages form a chain from its first page through "next". New rows go to the last
 page; a full last page gets a new page linked after it.
@@ -207,11 +218,29 @@ The catalog is a chain of Metadata pages with owner 0, starting at the header's
 
 Names are stored lowercase: ASCII letters, digits and `_`, not starting with a digit,
 1 to 63 bytes, unique within a table. At most one PRIMARY KEY column, which is always
-NOT NULL (uniqueness of its values is enforced from Phase 5). Loading
-rejects any record that breaks these rules, duplicate table ids or names, and page
-numbers outside the file.
+NOT NULL and whose values are unique (checked by a table scan in Phase 3, by an index
+from Phase 5). Loading rejects any record that breaks these rules, duplicate table ids or
+names, page numbers outside the file, and a table whose first or last page is not a page
+of that table or whose last page links on.
 
-Write order: creating a table writes the catalog page (if new), the table's first page,
+**Schema limits**
+
+| limit | value |
+|-------|-------|
+| columns per table | 1 to 255 |
+| table or column name | 1 to 63 bytes |
+| catalog record (one table definition) | at most 4048 bytes; size = 20 + table name + Σ (4 + column name) |
+| consequence | 59 columns always fit; 255 columns fit with names of at most 11 bytes; the largest definition the other limits allow (17,168 bytes) does not |
+| row | at most 4048 bytes encoded. The worst schema for this, 255 NOT NULL INTEGER columns, needs 2,074 bytes per row, so every valid schema can store rows |
+
+A definition over the limit is refused before anything is allocated or written.
+
+**Adding columns.** Columns are only added at the end, and must be nullable: rows stored
+before the change have fewer columns and read the new one as NULL (§9.2). The catalog
+record grows and may move to another catalog page.
+
+Change order: creating a table changes the catalog page (if new), the table's first page,
 then the catalog record; dropping a table deletes the catalog record, then frees the
-table's pages. A process crash between steps leaves at worst unused pages, never a
-catalog entry pointing at freed pages. (Full crash safety comes with the WAL in Phase 6.)
+table's pages. These are changes in the buffer pool. Dirty pages reach the disk in
+eviction order, so **Phase 3 gives no crash guarantee**; the write-ahead log (Phase 6)
+makes these operations atomic.
