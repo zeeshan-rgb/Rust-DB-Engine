@@ -113,7 +113,17 @@ Design: [phase4/SQL_ENGINE_DESIGN.md](phase4/SQL_ENGINE_DESIGN.md). Crates: `rus
 - [x] Phase approval (owner), 2026-12-06, after trying the shell; SQL key errors were
   reworded first (a7389c6) so they name the key, not a storage address
 
-Phase 4b (separate approvals): GROUP BY and aggregates, JOIN, subqueries.
+## Phase 4b checklist
+
+Three parts, each designed and approved separately: GROUP BY and aggregates, JOIN,
+subqueries.
+
+- [x] Part 1 design note: [phase4b/GROUP_BY_DESIGN.md](phase4b/GROUP_BY_DESIGN.md)
+- [ ] Part 1 decisions D1–D8 approved (owner)
+- [ ] Part 1 build steps 1–4
+- [ ] Part 1 approval (owner)
+- [ ] Part 2: JOIN
+- [ ] Part 3: subqueries
 
 ## First real milestone
 
