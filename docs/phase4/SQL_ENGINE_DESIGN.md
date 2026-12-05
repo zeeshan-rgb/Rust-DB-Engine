@@ -165,6 +165,17 @@ A fixed, rule-based plan; cost-based choices are Phase 8.
 - **No index use yet** (Phase 5). `WHERE id = 5` scans the table.
 - **EXPLAIN** comes in Phase 8. A `Display` for plans is written now for tests and
   debugging.
+- **As built (step 4):** `Plan` is `Scan | Filter | Sort | Limit | Project`; steps a
+  statement doesn't need are left out. `Display` prints one step per line, indented
+  under the step it feeds, with columns as `#position`:
+
+  ```text
+  Project #1, (#0 * 2)
+    Limit 3
+      Sort #2 DESC, #0
+        Filter (#2 > 18)
+          Scan users
+  ```
 
 ## 9. Executor (`rustdb-execution::executor`)
 
@@ -176,6 +187,29 @@ Model: decision **D3**.
   smallest value. This is the SQLite and MySQL behaviour; PostgreSQL does the opposite.
 - **Constraints:** the executor checks NOT NULL and PRIMARY KEY through the Phase 3
   `Database` API, which already enforces both.
+- **As built (step 4):**
+  - Operators implement `Operator::next(&mut self, db) -> Result<Option<(RowId, Row)>>`.
+    Every row carries its row id, so UPDATE and DELETE reuse the same `Filter ← Scan`
+    plan to collect the rows they change.
+  - Filter keeps only TRUE. Limit stops asking its input once it has given `limit`
+    rows, and asks nothing at `LIMIT 0` (a test counts the pulls).
+  - **INSERT:** evaluates every row, checks types and NOT NULL (`check_row`), then the
+    PRIMARY KEY against the stored rows (one full scan) and against the other rows of
+    the same INSERT. Only then does it write.
+  - **UPDATE:** collects the matching rows first (Halloween), computes each new row
+    from the old one (so `SET a = b, b = a` swaps), checks every new row, then writes.
+    When the key column is assigned:
+    - two changed rows getting the same key → Constraint, "the UPDATE gives it to two
+      rows";
+    - a key held by a row the UPDATE does not change → Constraint, "row X already has
+      it";
+    - a key held now by *another row this UPDATE changes* (`SET id = id + 1`, a swap)
+      → refused before any write. Writing one row at a time would clash half way, so
+      this is stricter than D1's wording: such a statement changes nothing instead of
+      half. Moving keys between rows needs transactions (Phase 7).
+  - **DELETE:** collects the matching row ids, then deletes them.
+  - Runtime errors (overflow, division by zero) in any row stop the statement before
+    any write.
 
 ## 10. Statement results and errors
 
@@ -195,6 +229,21 @@ stay done. What a failing statement leaves behind: decision **D1**.
 `rustdb_execution::Session` holds the open database (or none) and runs SQL text:
 `session.execute(sql) -> Result<Vec<StatementResult>>`. What CREATE DATABASE does to the
 session: decision **D2**.
+
+**As built (step 4):**
+
+- `execute(sql) -> Vec<Result<StatementResult>>` (changed from the signature above),
+  so a caller sees the results of the statements that ran before a failing one.
+  - It parses all the text first: a syntax error anywhere gives `[Err]` and runs
+    nothing.
+  - Then it runs in order and stops at the first error, which is the last element.
+- `open(path)` closes the open database first, then opens the file, or **creates it if
+  it doesn't exist** (as `sqlite3 file` does). `close()` writes everything to the
+  file. Dropping a session flushes too, on a best-effort basis. There are no crash
+  guarantees before Phase 6.
+- Running SQL with no database open → InvalidInput, "no database is open".
+- CREATE DATABASE creates `name.rdb` beside the open database (or in the current
+  folder), closes it at once, and stays on the open one. It fails if the file exists.
 
 ## 12. CLI: `rustdb sql [FILE]`
 

@@ -103,7 +103,9 @@ Design: [phase4/SQL_ENGINE_DESIGN.md](phase4/SQL_ENGINE_DESIGN.md). Crates: `rus
   still `Corrupt` in `check_tables`.
 - [x] Step 3: binder and expression evaluation (new crate `rustdb-execution`:
   `binder`, `expr`). `AND`/`OR` stop early, left to right.
-- [ ] Step 4: planner, executor, session, check-first INSERT/UPDATE/DELETE
+- [x] Step 4: planner, executor (pull-based operators), session, check-first
+  INSERT/UPDATE/DELETE. An UPDATE that moves a key onto another changed row is refused
+  before writing (needs Phase 7).
 - [ ] Step 5: `rustdb sql` shell, script tests, model and acceptance tests, docs
 - [ ] Phase approval (owner)
 

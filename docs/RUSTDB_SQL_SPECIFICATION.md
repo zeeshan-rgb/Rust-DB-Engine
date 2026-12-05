@@ -79,9 +79,14 @@ Types are checked before a statement runs:
 
 INSERT, UPDATE and DELETE compute and check every changed row before writing. A
 statement that fails those checks changes nothing. Before Phase 7 (transactions), a
-failure while writing (for example a disk error, or a key clash that only shows mid-way
-such as `SET id = id + 1`) can leave a statement partly applied. A failing statement
-stops the rest of the input; earlier statements stay done.
+failure while writing (for example a disk error) can leave a statement partly applied.
+A failing statement stops the rest of the input; earlier statements stay done.
+
+An UPDATE that gives a row a PRIMARY KEY value that another row *changed by the same
+UPDATE* has now (as in `SET id = id + 1`, or swapping two keys) is refused before
+anything is written: written one row at a time it would clash half way, and doing it
+safely needs transactions (Phase 7). `SET id = id + 100`, where no new key is in use,
+works.
 
 ## CREATE DATABASE
 

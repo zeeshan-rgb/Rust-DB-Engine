@@ -5,14 +5,23 @@
 //!   is touched.
 //! - [`expr`]: bound expressions and their evaluation against one row: SQL's
 //!   three-valued NULL logic, checked 64-bit arithmetic, byte-wise text order.
+//! - [`planner`]: bound statement → plan (`Project ← Limit ← Sort ← Filter ← Scan`).
+//! - [`executor`]: runs plans with pull-based operators, and runs INSERT, UPDATE and
+//!   DELETE by checking every row before writing any.
+//! - [`session`]: the open database; runs SQL text statement by statement.
 //!
-//! The planner, executor and session come in step 4. Design:
-//! docs/phase4/SQL_ENGINE_DESIGN.md §6–§7.
+//! Design: docs/phase4/SQL_ENGINE_DESIGN.md §6–§11.
 
 pub mod binder;
+pub mod executor;
 pub mod expr;
+pub mod planner;
+pub mod session;
 
 pub use binder::{
     bind, bind_expression, BoundSelect, BoundStatement, OutputColumn, Schemas, SortKey,
 };
+pub use executor::{execute, Operator, StatementResult};
 pub use expr::{compare, BoundExpr};
+pub use planner::{plan_select, Plan};
+pub use session::Session;

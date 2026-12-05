@@ -77,6 +77,26 @@ impl BoundExpr {
     }
 }
 
+impl std::fmt::Display for BoundExpr {
+    /// For plans and debugging: column `i` prints as `#i`, and every operator is
+    /// bracketed, so the grouping is always visible: `(#3 > 18)`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BoundExpr::Literal(v) => write!(f, "{v}"),
+            BoundExpr::Column(i) => write!(f, "#{i}"),
+            BoundExpr::Not(e) => write!(f, "(NOT {e})"),
+            BoundExpr::Neg(e) => write!(f, "(- {e})"),
+            BoundExpr::Binary { op, left, right } => {
+                write!(f, "({left} {} {right})", op.as_str())
+            }
+            BoundExpr::IsNull { expr, negated } => {
+                let not = if *negated { " NOT" } else { "" };
+                write!(f, "({expr} IS{not} NULL)")
+            }
+        }
+    }
+}
+
 /// A BOOLEAN or NULL value as `Some(bool)` / `None`.
 fn truth(value: Value, op: &str) -> Result<Option<bool>> {
     match value {
