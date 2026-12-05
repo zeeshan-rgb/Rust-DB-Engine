@@ -132,6 +132,25 @@ select-list alias.
   `SELECT -a AS a FROM t ORDER BY a`, the sort now uses `-a`, not the column `a`. No
   existing test or script uses an alias that shadows a column.
 
+**As built (step 2):**
+
+- `BoundSelect` has `grouping: Option<Grouping { keys, aggregates, having }>`.
+- `SortKey` holds an expression instead of a column position. The Sort operator
+  computes each row's keys once, and the plan printout is unchanged for plain
+  columns (`Sort #2 DESC, #0`).
+- A sort key is computed for every row, so an error in one (say, a division by zero
+  in an aliased expression) is reported even when LIMIT would not have shown that
+  row.
+- The binder checks every rule in §4 with its own message:
+  - "aggregates are not allowed in WHERE (use HAVING to filter groups): COUNT(*)";
+  - "column name must be in GROUP BY or inside an aggregate";
+  - "AVG is not supported yet: ...";
+  - "unknown function LOWER";
+  - "ORDER BY x is ambiguous: ...".
+- The script test `04_errors.sql` line 21 now tests an ambiguous alias, since
+  `ORDER BY` an alias is no longer an error.
+- Grouped SELECTs bind but answer "not implemented yet" until step 3 runs them.
+
 ## 8. Tests (planned)
 
 - **Parser:** calls, `COUNT(*)`, GROUP BY, HAVING; errors with positions; round

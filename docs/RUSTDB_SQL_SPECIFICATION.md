@@ -30,9 +30,9 @@ No implicit conversions: `'5' = 5` is a type error.
 - INSERT: unlisted columns get NULL. VALUES expressions cannot refer to columns.
 - SELECT list: `*`, or expressions with an optional `AS alias`. Without an alias, a column
   is named after itself and any other expression after its SQL text.
-- ORDER BY may name any column of the table, including one not selected (but not an
-  `AS` alias). NULL sorts
-  first in ASC and last in DESC. The sort is stable.
+- ORDER BY may name any column of the table, including one not selected, or an `AS`
+  alias from the select list (Phase 4b). If a name is both, the alias wins, as in
+  standard SQL. NULL sorts first in ASC and last in DESC. The sort is stable.
 - LIMIT takes an integer literal ≥ 0.
 - UPDATE expressions see the row's values before the update.
 

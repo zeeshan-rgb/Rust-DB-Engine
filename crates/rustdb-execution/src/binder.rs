@@ -77,13 +77,68 @@ pub enum BoundStatement {
     },
 }
 
+/// A SELECT ready to plan.
+///
+/// Without `grouping`, `columns` and `order_by` read table rows. With it, they read
+/// *group rows*: the GROUP BY values, then one value per aggregate (Phase 4b design
+/// note §6). `filter` (WHERE) always reads table rows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoundSelect {
     pub table: String,
     pub columns: Vec<OutputColumn>,
     pub filter: Option<BoundExpr>,
+    pub grouping: Option<Grouping>,
     pub order_by: Vec<SortKey>,
     pub limit: Option<u64>,
+}
+
+/// What a grouped SELECT (GROUP BY, or any aggregate) adds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Grouping {
+    /// GROUP BY columns, as table column positions; empty without GROUP BY (then the
+    /// whole table is one group). The group row starts with their values.
+    pub keys: Vec<usize>,
+    /// Each distinct aggregate call once, in order of first use. The group row goes
+    /// on with their values.
+    pub aggregates: Vec<Aggregate>,
+    /// HAVING, reading group rows.
+    pub having: Option<BoundExpr>,
+}
+
+/// One aggregate call, such as `SUM(#3)`. Its argument reads table rows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Aggregate {
+    pub function: AggregateFunction,
+    /// `None` for `COUNT(*)`.
+    pub arg: Option<BoundExpr>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggregateFunction {
+    Count,
+    Sum,
+    Min,
+    Max,
+}
+
+impl AggregateFunction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AggregateFunction::Count => "COUNT",
+            AggregateFunction::Sum => "SUM",
+            AggregateFunction::Min => "MIN",
+            AggregateFunction::Max => "MAX",
+        }
+    }
+}
+
+impl std::fmt::Display for Aggregate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.arg {
+            None => write!(f, "{}(*)", self.function.as_str()),
+            Some(arg) => write!(f, "{}({arg})", self.function.as_str()),
+        }
+    }
 }
 
 /// One column of a SELECT result.
@@ -97,10 +152,12 @@ pub struct OutputColumn {
     pub data_type: Option<DataType>,
 }
 
-/// ORDER BY one table column (which need not be selected).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// One ORDER BY key: a table column (which need not be selected), a GROUP BY column,
+/// or the expression behind a select-list alias (Phase 4b decision D4). It reads the
+/// same rows as the select list.
+#[derive(Debug, Clone, PartialEq)]
 pub struct SortKey {
-    pub column: usize,
+    pub expr: BoundExpr,
     pub descending: bool,
 }
 
@@ -138,7 +195,11 @@ pub fn bind(statement: &Statement, schemas: &dyn Schemas) -> Result<BoundStateme
                 if !seen.insert(i) {
                     return Err(Error::InvalidInput(format!("column {name} is set twice")));
                 }
-                let expr = bind_value(&schema.columns[i], schema, value, Some(schema))?;
+                let mut ctx = Ctx::Row {
+                    schema,
+                    clause: "UPDATE SET",
+                };
+                let expr = bind_value(&schema.columns[i], schema, value, &mut ctx)?;
                 bound.push((i, expr));
             }
             Ok(BoundStatement::Update {
@@ -230,7 +291,7 @@ fn bind_insert(
         let mut full = vec![BoundExpr::Literal(Value::Null); schema.columns.len()];
         for (value, &i) in row.iter().zip(&targets) {
             // VALUES cannot refer to columns: there is no row yet.
-            full[i] = bind_value(&schema.columns[i], schema, value, None)?;
+            full[i] = bind_value(&schema.columns[i], schema, value, &mut Ctx::Values)?;
         }
         bound.push(full);
     }
@@ -245,9 +306,9 @@ fn bind_value(
     column: &Column,
     schema: &TableSchema,
     value: &ast::Expr,
-    scope: Option<&TableSchema>,
+    ctx: &mut Ctx,
 ) -> Result<BoundExpr> {
-    let (expr, ty) = bind_expression(value, scope)?;
+    let (expr, ty) = bind_in(value, ctx)?;
     if let Some(t) = ty {
         if t != column.data_type {
             return Err(Error::InvalidInput(format!(
@@ -263,7 +324,11 @@ fn bind_filter(schema: &TableSchema, filter: Option<&ast::Expr>) -> Result<Optio
     let Some(filter) = filter else {
         return Ok(None);
     };
-    let (expr, ty) = bind_expression(filter, Some(schema))?;
+    let mut ctx = Ctx::Row {
+        schema,
+        clause: "WHERE (use HAVING to filter groups)",
+    };
+    let (expr, ty) = bind_in(filter, &mut ctx)?;
     match ty {
         None | Some(DataType::Boolean) => Ok(Some(expr)),
         Some(t) => Err(Error::InvalidInput(format!(
@@ -272,16 +337,67 @@ fn bind_filter(schema: &TableSchema, filter: Option<&ast::Expr>) -> Result<Optio
     }
 }
 
+/// Whether `expr` contains a function call. Every function is an aggregate for now,
+/// so this decides whether a SELECT is grouped.
+fn has_call(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::Call { .. } => true,
+        ast::Expr::Literal(_) | ast::Expr::Column(_) => false,
+        ast::Expr::Unary { expr, .. } | ast::Expr::IsNull { expr, .. } => has_call(expr),
+        ast::Expr::Binary { left, right, .. } => has_call(left) || has_call(right),
+    }
+}
+
 fn bind_select(schema: &TableSchema, select: &ast::Select) -> Result<BoundSelect> {
-    if !select.group_by.is_empty() || select.having.is_some() {
-        return Err(Error::NotImplemented(
-            "GROUP BY and HAVING (Phase 4b part 1, step 2)",
+    // Grouped: GROUP BY, or an aggregate in the select list or HAVING (rule §4.2).
+    let grouped = !select.group_by.is_empty()
+        || select.items.iter().any(|item| match item {
+            SelectItem::Wildcard => false,
+            SelectItem::Expr { expr, .. } => has_call(expr),
+        })
+        || select.having.as_ref().is_some_and(has_call);
+    if select.having.is_some() && !grouped {
+        return Err(Error::InvalidInput(
+            "HAVING needs GROUP BY or an aggregate (use WHERE to filter rows)".into(),
         ));
     }
+    let filter = bind_filter(schema, select.filter.as_ref())?;
+
+    let mut keys = Vec::new();
+    for name in &select.group_by {
+        let i = column_index(schema, name)?;
+        if keys.contains(&i) {
+            return Err(Error::InvalidInput(format!(
+                "column {name} is listed twice in GROUP BY"
+            )));
+        }
+        keys.push(i);
+    }
+    let mut aggregates = Vec::new();
+    let mut ctx = if grouped {
+        Ctx::Group {
+            schema,
+            keys: &keys,
+            aggregates: &mut aggregates,
+        }
+    } else {
+        Ctx::Row {
+            schema,
+            clause: "the select list",
+        }
+    };
+
     let mut columns = Vec::new();
     for item in &select.items {
         match item {
             SelectItem::Wildcard => {
+                if grouped {
+                    return Err(Error::InvalidInput(
+                        "SELECT * cannot be used with GROUP BY or aggregates: name the \
+                         columns"
+                            .into(),
+                    ));
+                }
                 for (i, c) in schema.columns.iter().enumerate() {
                     columns.push(OutputColumn {
                         name: c.name.clone(),
@@ -291,7 +407,7 @@ fn bind_select(schema: &TableSchema, select: &ast::Select) -> Result<BoundSelect
                 }
             }
             SelectItem::Expr { expr, alias } => {
-                let (bound, data_type) = bind_expression(expr, Some(schema))?;
+                let (bound, data_type) = bind_in(expr, &mut ctx)?;
                 let name = match (alias, expr) {
                     (Some(alias), _) => alias.clone(),
                     (None, ast::Expr::Column(name)) => name.clone(),
@@ -305,32 +421,220 @@ fn bind_select(schema: &TableSchema, select: &ast::Select) -> Result<BoundSelect
             }
         }
     }
-    let order_by = select
-        .order_by
-        .iter()
-        .map(|o| {
-            Ok(SortKey {
-                column: column_index(schema, &o.column)?,
-                descending: o.descending,
-            })
-        })
-        .collect::<Result<_>>()?;
+
+    let having = match &select.having {
+        None => None,
+        Some(having) => {
+            let (expr, ty) = bind_in(having, &mut ctx)?;
+            if let Some(t) = ty.filter(|t| *t != DataType::Boolean) {
+                return Err(Error::InvalidInput(format!(
+                    "type error: HAVING needs a BOOLEAN, but {having} is {t}"
+                )));
+            }
+            Some(expr)
+        }
+    };
+
+    let mut order_by = Vec::with_capacity(select.order_by.len());
+    for o in &select.order_by {
+        order_by.push(SortKey {
+            expr: sort_key(
+                schema,
+                select,
+                &columns,
+                grouped.then_some(&keys),
+                &o.column,
+            )?,
+            descending: o.descending,
+        });
+    }
+
     Ok(BoundSelect {
         table: schema.name.clone(),
         columns,
-        filter: bind_filter(schema, select.filter.as_ref())?,
+        filter,
+        grouping: grouped.then_some(Grouping {
+            keys,
+            aggregates,
+            having,
+        }),
         order_by,
         limit: select.limit,
     })
 }
 
+/// What `ORDER BY name` sorts on (decision D4): a select-list alias first, as in
+/// standard SQL; else a table column, which in a grouped SELECT (`keys` given) must be
+/// a GROUP BY column.
+fn sort_key(
+    schema: &TableSchema,
+    select: &ast::Select,
+    columns: &[OutputColumn],
+    keys: Option<&Vec<usize>>,
+    name: &str,
+) -> Result<BoundExpr> {
+    // Only `AS` aliases count. With `*` there are none; then `columns` and
+    // `select.items` differ in length, but no alias is found either way.
+    let aliased: Vec<usize> = select
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| matches!(item, SelectItem::Expr { alias: Some(a), .. } if a == name))
+        .map(|(i, _)| i)
+        .collect();
+    match aliased.as_slice() {
+        [i] => return Ok(columns[*i].expr.clone()),
+        [_, _, ..] => {
+            return Err(Error::InvalidInput(format!(
+                "ORDER BY {name} is ambiguous: more than one select-list column is named \
+                 {name}"
+            )))
+        }
+        [] => {}
+    }
+    let i = column_index(schema, name)?;
+    match keys {
+        None => Ok(BoundExpr::Column(i)),
+        Some(keys) => match keys.iter().position(|&k| k == i) {
+            Some(p) => Ok(BoundExpr::Column(p)),
+            None => Err(Error::InvalidInput(format!(
+                "ORDER BY {name}: in a grouped SELECT, ORDER BY names a GROUP BY column or \
+                 a select-list alias"
+            ))),
+        },
+    }
+}
+
+/// Where an expression is being bound: what it may name, and whether aggregates are
+/// allowed (Phase 4b design note §4).
+enum Ctx<'a> {
+    /// No row to read: INSERT VALUES.
+    Values,
+    /// One table row. `clause` names the place, for the error about aggregates.
+    Row {
+        schema: &'a TableSchema,
+        clause: &'static str,
+    },
+    /// A group row of a grouped SELECT: the select list and HAVING. A column must be a
+    /// GROUP BY column; each new aggregate call is added to `aggregates`.
+    Group {
+        schema: &'a TableSchema,
+        keys: &'a [usize],
+        aggregates: &'a mut Vec<Aggregate>,
+    },
+}
+
 /// Binds an expression. `scope` is the table whose columns it may name; `None` where
 /// no row exists (INSERT values). Returns the bound expression and its type: `None`
 /// for an expression that is always NULL (`NULL`, `-NULL`, `NULL + NULL`).
+/// Aggregates are not allowed here; grouped SELECTs are bound by [`bind`].
 pub fn bind_expression(
     expr: &ast::Expr,
     scope: Option<&TableSchema>,
 ) -> Result<(BoundExpr, Option<DataType>)> {
+    let mut ctx = match scope {
+        None => Ctx::Values,
+        Some(schema) => Ctx::Row {
+            schema,
+            clause: "this expression",
+        },
+    };
+    bind_in(expr, &mut ctx)
+}
+
+/// The aggregate a call names. Every function is an aggregate for now.
+fn aggregate_function(name: &str) -> Result<AggregateFunction> {
+    match name {
+        "count" => Ok(AggregateFunction::Count),
+        "sum" => Ok(AggregateFunction::Sum),
+        "min" => Ok(AggregateFunction::Min),
+        "max" => Ok(AggregateFunction::Max),
+        // Decision D1: an average of INTEGERs is often not a whole number.
+        "avg" => Err(Error::InvalidInput(
+            "AVG is not supported yet: RustDB has no decimal type for a fractional \
+             average (use SUM(x) and COUNT(x))"
+                .into(),
+        )),
+        _ => Err(Error::InvalidInput(format!(
+            "unknown function {}",
+            name.to_ascii_uppercase()
+        ))),
+    }
+}
+
+fn bind_call(
+    expr: &ast::Expr,
+    name: &str,
+    args: &ast::CallArgs,
+    ctx: &mut Ctx,
+) -> Result<(BoundExpr, Option<DataType>)> {
+    let function = aggregate_function(name)?;
+    let (schema, keys, aggregates) = match ctx {
+        Ctx::Group {
+            schema,
+            keys,
+            aggregates,
+        } => (*schema, *keys, &mut **aggregates),
+        Ctx::Values => {
+            return Err(Error::InvalidInput(format!(
+                "aggregates are not allowed in VALUES: {expr}"
+            )))
+        }
+        Ctx::Row { clause, .. } => {
+            return Err(Error::InvalidInput(format!(
+                "aggregates are not allowed in {clause}: {expr}"
+            )))
+        }
+    };
+    let f = function.as_str();
+    let (arg, arg_type) = match args {
+        ast::CallArgs::Star if function == AggregateFunction::Count => (None, None),
+        ast::CallArgs::Star => {
+            return Err(Error::InvalidInput(format!(
+                "{f}(*) is not allowed: only COUNT takes *"
+            )))
+        }
+        ast::CallArgs::List(list) if list.len() != 1 => {
+            return Err(Error::InvalidInput(format!(
+                "{f} takes one argument, but {expr} gives {}",
+                list.len()
+            )))
+        }
+        ast::CallArgs::List(list) => {
+            // The argument reads table rows, and holds no aggregate of its own.
+            let mut inner = Ctx::Row {
+                schema,
+                clause: "an aggregate's argument",
+            };
+            let (arg, ty) = bind_in(&list[0], &mut inner)?;
+            (Some(arg), ty)
+        }
+    };
+    let result_type = match function {
+        AggregateFunction::Count => Some(DataType::Integer),
+        AggregateFunction::Sum => {
+            if let Some(t) = arg_type.filter(|t| *t != DataType::Integer) {
+                return Err(Error::InvalidInput(format!(
+                    "type error: SUM needs INTEGER, but its argument is {t}, in {expr}"
+                )));
+            }
+            Some(DataType::Integer)
+        }
+        AggregateFunction::Min | AggregateFunction::Max => arg_type,
+    };
+    let call = Aggregate { function, arg };
+    // The same call written twice is computed once.
+    let index = match aggregates.iter().position(|a| *a == call) {
+        Some(i) => i,
+        None => {
+            aggregates.push(call);
+            aggregates.len() - 1
+        }
+    };
+    Ok((BoundExpr::Column(keys.len() + index), result_type))
+}
+
+fn bind_in(expr: &ast::Expr, ctx: &mut Ctx) -> Result<(BoundExpr, Option<DataType>)> {
     let type_error = |what: String| {
         Err(Error::InvalidInput(format!(
             "type error: {what}, in {expr}"
@@ -352,17 +656,26 @@ pub fn bind_expression(
             ),
             Literal::Null => (BoundExpr::Literal(Value::Null), None),
         }),
-        ast::Expr::Column(name) => {
-            let Some(schema) = scope else {
-                return Err(Error::InvalidInput(format!(
-                    "column {name} cannot be used here: VALUES has no row to read it from"
-                )));
-            };
-            let i = column_index(schema, name)?;
-            Ok((BoundExpr::Column(i), Some(schema.columns[i].data_type)))
-        }
+        ast::Expr::Column(name) => match ctx {
+            Ctx::Values => Err(Error::InvalidInput(format!(
+                "column {name} cannot be used here: VALUES has no row to read it from"
+            ))),
+            Ctx::Row { schema, .. } => {
+                let i = column_index(schema, name)?;
+                Ok((BoundExpr::Column(i), Some(schema.columns[i].data_type)))
+            }
+            Ctx::Group { schema, keys, .. } => {
+                let i = column_index(schema, name)?;
+                match keys.iter().position(|&k| k == i) {
+                    Some(p) => Ok((BoundExpr::Column(p), Some(schema.columns[i].data_type))),
+                    None => Err(Error::InvalidInput(format!(
+                        "column {name} must be in GROUP BY or inside an aggregate"
+                    ))),
+                }
+            }
+        },
         ast::Expr::Unary { op, expr: operand } => {
-            let (inner, ty) = bind_expression(operand, scope)?;
+            let (inner, ty) = bind_in(operand, ctx)?;
             let (want, bound) = match op {
                 UnaryOp::Not => (DataType::Boolean, BoundExpr::Not(Box::new(inner))),
                 UnaryOp::Neg => (DataType::Integer, BoundExpr::Neg(Box::new(inner))),
@@ -374,15 +687,12 @@ pub fn bind_expression(
             // `NOT NULL` and `-NULL` are still typed: they are a BOOLEAN / INTEGER NULL.
             Ok((bound, Some(want)))
         }
-        // Aggregates are bound in Phase 4b part 1, step 2.
-        ast::Expr::Call { .. } => Err(Error::NotImplemented(
-            "function calls and aggregates (Phase 4b part 1, step 2)",
-        )),
+        ast::Expr::Call { name, args } => bind_call(expr, name, args, ctx),
         ast::Expr::IsNull {
             expr: operand,
             negated,
         } => {
-            let (inner, _) = bind_expression(operand, scope)?;
+            let (inner, _) = bind_in(operand, ctx)?;
             Ok((
                 BoundExpr::IsNull {
                     expr: Box::new(inner),
@@ -392,8 +702,8 @@ pub fn bind_expression(
             ))
         }
         ast::Expr::Binary { op, left, right } => {
-            let (l, lt) = bind_expression(left, scope)?;
-            let (r, rt) = bind_expression(right, scope)?;
+            let (l, lt) = bind_in(left, ctx)?;
+            let (r, rt) = bind_in(right, ctx)?;
             let result = match op {
                 BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
                     for (side, t) in [(left, lt), (right, rt)] {
@@ -494,6 +804,145 @@ mod tests {
         }
     }
 
+    fn grouping(s: &BoundSelect) -> &Grouping {
+        s.grouping.as_ref().expect("a grouped SELECT")
+    }
+
+    fn texts<T: std::fmt::Display>(items: impl IntoIterator<Item = T>) -> Vec<String> {
+        items.into_iter().map(|i| i.to_string()).collect()
+    }
+
+    #[test]
+    fn grouped_select_binds_against_the_group_row() {
+        // users: id #0, name #1, active #2, age #3.
+        let s = select(
+            "SELECT active, COUNT(*), SUM(age) * 2, MAX(name) AS top FROM users \
+             WHERE age > 1 GROUP BY active HAVING COUNT(*) > 1 ORDER BY top DESC, active",
+        );
+        let g = grouping(&s);
+        assert_eq!(g.keys, [2]);
+        // COUNT(*) is used twice (select list and HAVING) but computed once.
+        assert_eq!(texts(&g.aggregates), ["COUNT(*)", "SUM(#3)", "MAX(#1)"]);
+        // Group row: [active, COUNT(*), SUM(age), MAX(name)].
+        assert_eq!(
+            texts(s.columns.iter().map(|c| &c.expr)),
+            ["#0", "#1", "(#2 * 2)", "#3"]
+        );
+        assert_eq!(
+            texts(s.columns.iter().map(|c| &c.name)),
+            ["active", "COUNT(*)", "SUM(age) * 2", "top"]
+        );
+        assert_eq!(
+            s.columns.iter().map(|c| c.data_type).collect::<Vec<_>>(),
+            [
+                Some(DataType::Boolean),
+                Some(DataType::Integer),
+                Some(DataType::Integer),
+                Some(DataType::Text)
+            ]
+        );
+        assert_eq!(g.having.as_ref().unwrap().to_string(), "(#1 > 1)");
+        // WHERE still reads table rows.
+        assert_eq!(s.filter.as_ref().unwrap().to_string(), "(#3 > 1)");
+        // ORDER BY an alias of an aggregate, then a GROUP BY column, both in the group row.
+        assert_eq!(
+            s.order_by,
+            [
+                SortKey {
+                    expr: BoundExpr::Column(3),
+                    descending: true
+                },
+                SortKey {
+                    expr: BoundExpr::Column(0),
+                    descending: false
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn aggregates_without_group_by_make_one_group() {
+        let s = select("SELECT COUNT(*), MIN(age), MAX(name), MAX(NULL), COUNT(active) FROM users");
+        let g = grouping(&s);
+        assert!(g.keys.is_empty() && g.having.is_none());
+        assert_eq!(
+            texts(&g.aggregates),
+            ["COUNT(*)", "MIN(#3)", "MAX(#1)", "MAX(NULL)", "COUNT(#2)"]
+        );
+        assert_eq!(
+            s.columns.iter().map(|c| c.data_type).collect::<Vec<_>>(),
+            [
+                Some(DataType::Integer),
+                Some(DataType::Integer),
+                Some(DataType::Text),
+                None,
+                Some(DataType::Integer)
+            ]
+        );
+        // GROUP BY without aggregates groups too (one row per distinct value).
+        let s = select("SELECT age FROM users GROUP BY age");
+        assert_eq!(grouping(&s).keys, [3]);
+        assert!(grouping(&s).aggregates.is_empty());
+        // HAVING with an aggregate makes a SELECT grouped even without one in the list.
+        assert!(select("SELECT 1 FROM users HAVING COUNT(*) > 1")
+            .grouping
+            .is_some());
+        // A plain SELECT is not grouped.
+        assert!(select("SELECT age FROM users").grouping.is_none());
+    }
+
+    #[test]
+    fn grouping_rules_are_checked_before_running() {
+        for (sql, want) in [
+            // Rule 2: columns outside GROUP BY (decision D7).
+            ("SELECT name, COUNT(*) FROM users GROUP BY age", "column name must be in GROUP BY or inside an aggregate"),
+            ("SELECT name, COUNT(*) FROM users", "column name must be in GROUP BY"),
+            ("SELECT COUNT(*) + age FROM users", "column age must be in GROUP BY"),
+            ("SELECT age FROM users GROUP BY age HAVING name = 'x'", "column name must be in GROUP BY"),
+            // Rule 1: where aggregates may appear.
+            ("SELECT age FROM users WHERE COUNT(*) > 1", "aggregates are not allowed in WHERE (use HAVING to filter groups): COUNT(*)"),
+            ("DELETE FROM users WHERE MIN(age) > 1", "aggregates are not allowed in WHERE"),
+            ("UPDATE users SET age = MAX(age)", "aggregates are not allowed in UPDATE SET: MAX(age)"),
+            ("INSERT INTO users VALUES (COUNT(*), 'a', NULL, NULL)", "aggregates are not allowed in VALUES: COUNT(*)"),
+            ("SELECT SUM(COUNT(*)) FROM users", "aggregates are not allowed in an aggregate's argument: COUNT(*)"),
+            // Rules 3 to 5.
+            ("SELECT * FROM users GROUP BY age", "SELECT * cannot be used with GROUP BY or aggregates"),
+            ("SELECT age FROM users HAVING age > 1", "HAVING needs GROUP BY or an aggregate (use WHERE"),
+            ("SELECT age FROM users GROUP BY age HAVING COUNT(*)", "type error: HAVING needs a BOOLEAN, but COUNT(*) is INTEGER"),
+            ("SELECT age FROM users GROUP BY age, age", "column age is listed twice in GROUP BY"),
+            ("SELECT age FROM users GROUP BY nope", "table users has no column named nope"),
+            // Rule 6: functions, arguments and types.
+            ("SELECT SUM(name) FROM users", "type error: SUM needs INTEGER, but its argument is TEXT, in SUM(name)"),
+            ("SELECT SUM(*) FROM users", "SUM(*) is not allowed: only COUNT takes *"),
+            ("SELECT COUNT(age, id) FROM users", "COUNT takes one argument, but COUNT(age, id) gives 2"),
+            ("SELECT MIN() FROM users", "MIN takes one argument, but MIN() gives 0"),
+            ("SELECT AVG(age) FROM users", "AVG is not supported yet"),
+            ("SELECT LOWER(name) FROM users", "unknown function LOWER"),
+            ("SELECT age FROM users WHERE f(age)", "unknown function F"),
+            ("SELECT MAX(age) > 'a' FROM users", "cannot compare INTEGER with TEXT"),
+            ("SELECT COUNT(nope) FROM users", "table users has no column named nope"),
+            // ORDER BY in a grouped SELECT (decision D4).
+            ("SELECT age FROM users GROUP BY age ORDER BY name", "ORDER BY name: in a grouped SELECT, ORDER BY names a GROUP BY column or a select-list alias"),
+            ("SELECT age AS x, id AS x FROM users ORDER BY x", "ORDER BY x is ambiguous"),
+        ] {
+            let e = invalid(sql);
+            assert!(e.contains(want), "{sql}\n  got:  {e}\n  want: {want}");
+        }
+    }
+
+    #[test]
+    fn order_by_aliases() {
+        // An alias wins over a table column of the same name (standard SQL).
+        let s = select("SELECT -age AS age FROM users ORDER BY age");
+        assert_eq!(s.order_by[0].expr.to_string(), "(- #3)");
+        // Without the alias, the column.
+        let s = select("SELECT -age FROM users ORDER BY age");
+        assert_eq!(s.order_by[0].expr, BoundExpr::Column(3));
+        // An alias of a GROUP BY column.
+        let s = select("SELECT age AS a, COUNT(*) AS n FROM users GROUP BY age ORDER BY a, n DESC");
+        assert_eq!(texts(s.order_by.iter().map(|k| &k.expr)), ["#0", "#1"]);
+    }
+
     #[test]
     fn unknown_tables_and_columns() {
         for sql in [
@@ -551,20 +1000,26 @@ mod tests {
             s.order_by,
             [
                 SortKey {
-                    column: 3,
+                    expr: BoundExpr::Column(3),
                     descending: true
                 },
                 SortKey {
-                    column: 0,
+                    expr: BoundExpr::Column(0),
                     descending: false
                 }
             ]
         );
         assert_eq!(s.limit, Some(3));
         assert_eq!(s.table, "users");
-        // ORDER BY names table columns, not aliases.
-        assert!(invalid("SELECT age AS years FROM users ORDER BY years")
-            .contains("no column named years"));
+        // ORDER BY may name an alias (Phase 4b decision D4; Phase 4 refused it).
+        let s = select("SELECT age + 1 AS years FROM users ORDER BY years DESC");
+        assert_eq!(
+            s.order_by,
+            [SortKey {
+                expr: s.columns[0].expr.clone(),
+                descending: true
+            }]
+        );
     }
 
     #[test]

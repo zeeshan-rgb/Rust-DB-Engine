@@ -89,7 +89,7 @@ impl Plan {
                 for (i, key) in keys.iter().enumerate() {
                     let sep = if i == 0 { " " } else { ", " };
                     let dir = if key.descending { " DESC" } else { "" };
-                    write!(f, "{sep}#{}{dir}", key.column)?;
+                    write!(f, "{sep}{}{dir}", key.expr)?;
                 }
                 writeln!(f)?;
                 input

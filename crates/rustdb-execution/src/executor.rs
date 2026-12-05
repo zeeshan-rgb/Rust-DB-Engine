@@ -104,23 +104,31 @@ struct Sort {
 impl Operator for Sort {
     fn next(&mut self, db: &mut Database) -> Result<Option<Tuple>> {
         if self.sorted.is_none() {
+            // Each row's key values are computed once (a key can be an expression,
+            // through an alias), then the rows are sorted on them.
             let mut all = Vec::new();
             while let Some(tuple) = self.input.next(db)? {
-                all.push(tuple);
+                let key = self
+                    .keys
+                    .iter()
+                    .map(|k| k.expr.eval(&tuple.1))
+                    .collect::<Result<Vec<Value>>>()?;
+                all.push((key, tuple));
             }
             // `sort_by` is stable: rows with equal keys keep their scan order.
-            all.sort_by(|(_, a), (_, b)| sort_order(&self.keys, a, b));
-            self.sorted = Some(all.into_iter());
+            all.sort_by(|(a, _), (b, _)| sort_order(&self.keys, a, b));
+            let sorted: Vec<Tuple> = all.into_iter().map(|(_, tuple)| tuple).collect();
+            self.sorted = Some(sorted.into_iter());
         }
         Ok(self.sorted.as_mut().and_then(Iterator::next))
     }
 }
 
-/// Orders two rows by `keys`. NULL is the smallest value, so NULLs come first in ASC
-/// and last in DESC.
-fn sort_order(keys: &[SortKey], a: &Row, b: &Row) -> Ordering {
-    for key in keys {
-        let (x, y) = (&a[key.column], &b[key.column]);
+/// Orders two rows by their key values (`a[i]` is the value of `keys[i]`). NULL is
+/// the smallest value, so NULLs come first in ASC and last in DESC.
+fn sort_order(keys: &[SortKey], a: &[Value], b: &[Value]) -> Ordering {
+    for (i, key) in keys.iter().enumerate() {
+        let (x, y) = (&a[i], &b[i]);
         let ord = match (x.is_null(), y.is_null()) {
             (true, true) => Ordering::Equal,
             (true, false) => Ordering::Less,
@@ -204,6 +212,11 @@ pub fn execute(statement: &BoundStatement, db: &mut Database) -> Result<Statemen
             })
         }
         BoundStatement::Select(select) => {
+            if select.grouping.is_some() {
+                return Err(Error::NotImplemented(
+                    "running GROUP BY and aggregates (Phase 4b part 1, step 3)",
+                ));
+            }
             let plan = plan_select(select);
             let rows = collect(&plan, db)?
                 .into_iter()
@@ -404,7 +417,7 @@ mod tests {
         let sorted = |descending| {
             let mut r = rows.clone();
             let keys = [SortKey {
-                column: 0,
+                expr: BoundExpr::Column(0),
                 descending,
             }];
             r.sort_by(|a, b| sort_order(&keys, a, b));
@@ -425,7 +438,7 @@ mod tests {
         r.sort_by(|a, b| {
             sort_order(
                 &[SortKey {
-                    column: 0,
+                    expr: BoundExpr::Column(0),
                     descending: false,
                 }],
                 a,
@@ -440,11 +453,11 @@ mod tests {
         let mut r = rows;
         let keys = [
             SortKey {
-                column: 0,
+                expr: BoundExpr::Column(0),
                 descending: true,
             },
             SortKey {
-                column: 1,
+                expr: BoundExpr::Column(1),
                 descending: true,
             },
         ];

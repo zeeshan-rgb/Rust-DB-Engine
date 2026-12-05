@@ -18,7 +18,7 @@ SELECT id + name FROM p;
 INSERT INTO p VALUES (4, 'd');
 INSERT INTO p (id, id) VALUES (4, 4);
 SELECT id FROM p ORDER BY id + 1;
-SELECT id AS x FROM p ORDER BY x;
+SELECT id AS x, n AS x FROM p ORDER BY x;
 
 -- Constraints: nothing is written.
 INSERT INTO p VALUES (4, 'd', 40), (5, NULL, 50);

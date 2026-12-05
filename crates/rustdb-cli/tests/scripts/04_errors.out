@@ -15,7 +15,7 @@ error: invalid input: type error: + needs INTEGER, but name is TEXT, in id + nam
 error: invalid input: row 1 of VALUES has 2 values, but 3 columns are being filled (line 18)
 error: invalid input: column id is listed twice (line 19)
 error: syntax error at 20:30: expected ';' or end of input, found '+'
-error: invalid input: table p has no column named x (line 21)
+error: invalid input: ORDER BY x is ambiguous: more than one select-list column is named x (line 21)
 error: constraint violated: column p.name cannot be NULL (line 24)
 error: constraint violated: duplicate PRIMARY KEY p.id = 1: another row already has it (line 25)
 error: constraint violated: duplicate PRIMARY KEY p.id = 4: the INSERT gives it twice (line 26)

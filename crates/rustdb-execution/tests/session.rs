@@ -518,3 +518,32 @@ fn reopening_the_same_file_and_opening_another() {
     s.open(&main).unwrap();
     assert_eq!(rows(&mut s, "SELECT id FROM people").len(), 5);
 }
+
+#[test]
+fn order_by_an_alias() {
+    // Phase 4b decision D4: ORDER BY may name a select-list alias, which wins over a
+    // table column of the same name.
+    let (_dir, mut s) = people();
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT name, age * -1 AS neg FROM people WHERE age IS NOT NULL ORDER BY neg LIMIT 2"
+        ),
+        ["'di', -52", "'ada', -36"]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT id, -id AS age FROM people ORDER BY age"),
+        ["5, -5", "4, -4", "3, -3", "2, -2", "1, -1"],
+        "the alias age, not the column age"
+    );
+    // Sort keys are computed for every row, so an error in one is reported even if
+    // LIMIT would not have shown that row.
+    let e = fails(
+        &mut s,
+        "SELECT 100 / (age - 17) AS x FROM people ORDER BY x LIMIT 1",
+    );
+    assert!(e.to_string().contains("division by zero"), "{e}");
+    // Grouped SELECTs bind, and run in step 3.
+    let e = fails(&mut s, "SELECT team, COUNT(*) FROM people GROUP BY team");
+    assert!(matches!(e, Error::NotImplemented(_)), "{e}");
+}

@@ -124,7 +124,9 @@ subqueries.
   `CallArgs` (`COUNT(*)`, `f(a, b)`), `Select.group_by` and `Select.having`; calls
   count toward the bracket limit. Until step 2 the binder answers "not implemented
   yet" for calls and grouping.
-- [ ] Part 1 steps 2–4: binder, executor, tests and docs
+- [x] Part 1 step 2: binder: grouping rules, group-row binding, deduplicated
+  aggregate calls, HAVING, ORDER BY aliases (D4; sort keys are now expressions)
+- [ ] Part 1 steps 3–4: executor, tests and docs
 - [ ] Part 1 approval (owner)
 - [ ] Part 2: JOIN
 - [ ] Part 3: subqueries
