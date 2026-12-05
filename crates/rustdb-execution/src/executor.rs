@@ -270,12 +270,12 @@ fn insert(db: &mut Database, table: &str, rows: &[Vec<BoundExpr>]) -> Result<Sta
         let mut mine = HashMap::new();
         for row in &new_rows {
             let key = key_of(&row[pk]);
-            if let Some(other) = keys.get(&key) {
+            if keys.contains_key(&key) {
                 return Err(duplicate(
                     &schema,
                     pk,
                     &row[pk],
-                    format!("row {other} already has it"),
+                    "another row already has it".into(),
                 ));
             }
             if mine.insert(key, ()).is_some() {
@@ -345,19 +345,17 @@ fn update(
                         &schema,
                         pk,
                         &new[pk],
-                        format!(
-                            "row {owner} has it now and this UPDATE changes that row too; \
-                             moving a key between rows in one statement needs \
-                             transactions (Phase 7)"
-                        ),
+                        "another row this UPDATE changes has it now; moving a key \
+                         between rows in one statement needs transactions (Phase 7)"
+                            .into(),
                     ));
                 }
-                Some(owner) => {
+                Some(_) => {
                     return Err(duplicate(
                         &schema,
                         pk,
                         &new[pk],
-                        format!("row {owner} already has it"),
+                        "another row already has it".into(),
                     ));
                 }
                 None => {}

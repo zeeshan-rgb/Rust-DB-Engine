@@ -245,7 +245,7 @@ fn insert_checks_every_row_before_writing_any() {
         // The bad row is the second one each time: the first must not be stored.
         ("INSERT INTO people VALUES (10, 'x', 1, NULL), (11, NULL, 1, NULL)", true, "column people.name cannot be NULL"),
         ("INSERT INTO people VALUES (10, 'x', 1, NULL), (NULL, 'y', 1, NULL)", true, "column people.id cannot be NULL"),
-        ("INSERT INTO people VALUES (10, 'x', 1, NULL), (1, 'y', 1, NULL)", true, "duplicate PRIMARY KEY people.id = 1: row"),
+        ("INSERT INTO people VALUES (10, 'x', 1, NULL), (1, 'y', 1, NULL)", true, "duplicate PRIMARY KEY people.id = 1: another row already has it"),
         ("INSERT INTO people VALUES (10, 'x', 1, NULL), (10, 'y', 1, NULL)", true, "people.id = 10: the INSERT gives it twice"),
         ("INSERT INTO people VALUES (10, 'x', 1, NULL), (11, 'y', 9223372036854775807 + 1, NULL)", false, "integer overflow"),
         ("INSERT INTO people VALUES (10, 'x', 1, NULL), (11, 'y', 1 / 0, NULL)", false, "division by zero"),
@@ -290,7 +290,7 @@ fn update_checks_every_row_before_writing_any() {
         (
             "UPDATE people SET id = 3 WHERE id = 1",
             true,
-            "people.id = 3: row",
+            "people.id = 3: another row already has it",
         ),
         (
             "UPDATE people SET id = 9 WHERE team = 'red'",

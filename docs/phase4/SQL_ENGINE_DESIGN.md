@@ -201,12 +201,15 @@ Model: decision **D3**.
     When the key column is assigned:
     - two changed rows getting the same key → Constraint, "the UPDATE gives it to two
       rows";
-    - a key held by a row the UPDATE does not change → Constraint, "row X already has
-      it";
+    - a key held by a row the UPDATE does not change → Constraint, "another row already
+      has it";
     - a key held now by *another row this UPDATE changes* (`SET id = id + 1`, a swap)
       → refused before any write. Writing one row at a time would clash half way, so
       this is stricter than D1's wording: such a statement changes nothing instead of
       half. Moving keys between rows needs transactions (Phase 7).
+    - SQL error messages name the key value, never a row's storage address (page,
+      slot, generation), which means nothing to a SQL user. Only `Corrupt` errors from
+      `rustdb check` show addresses, to locate damage.
   - **DELETE:** collects the matching row ids, then deletes them.
   - Runtime errors (overflow, division by zero) in any row stop the statement before
     any write.
