@@ -5,7 +5,7 @@ SQL engine, indexes and transactions.
 
 [![CI](https://github.com/zeeshan-rgb/Rust-DB-Engine/actions/workflows/ci.yml/badge.svg)](https://github.com/zeeshan-rgb/Rust-DB-Engine/actions/workflows/ci.yml)
 
-Status: **Phase 4 (SQL engine) built, awaiting the owner's approval**. RustDB stores
+Status: **Phase 4 (SQL engine) complete**. RustDB stores
 tables and rows in its own file format, keeps them across restarts and detects damage,
 and runs SQL (CREATE/DROP TABLE, INSERT, SELECT with WHERE, ORDER BY and LIMIT, UPDATE,
 DELETE) from the `rustdb sql` shell. There are no indexes (Phase 5) and no crash

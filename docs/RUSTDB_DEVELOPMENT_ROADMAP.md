@@ -110,7 +110,8 @@ Design: [phase4/SQL_ENGINE_DESIGN.md](phase4/SQL_ENGINE_DESIGN.md). Crates: `rus
   first error), dot commands `.open .tables .schema .help .quit`, script tests with
   expected output, model test, acceptance test through the program in two processes,
   docs
-- [ ] Phase approval (owner)
+- [x] Phase approval (owner), 2026-12-06, after trying the shell; SQL key errors were
+  reworded first (a7389c6) so they name the key, not a storage address
 
 Phase 4b (separate approvals): GROUP BY and aggregates, JOIN, subqueries.
 
