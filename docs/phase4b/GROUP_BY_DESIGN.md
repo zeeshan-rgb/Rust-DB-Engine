@@ -118,6 +118,23 @@ Project ← Limit ← Sort ← Filter(HAVING) ← Aggregate ← Filter(WHERE) �
   change only.
 - **`Display`** shows the new step, e.g. `Aggregate group #3; COUNT(*), SUM(#2)`.
 
+**As built (step 3):**
+
+- `Plan::Aggregate { keys, aggregates }`; HAVING is an ordinary Filter step above it.
+  Without GROUP BY the step prints as `Aggregate COUNT(*), SUM(#2)`.
+- The operator reads its whole input on the first request, keeps one running value
+  per aggregate per group, and finds a group by its key values printed as SQL (so
+  all NULL keys meet in one group, and `'1'` never meets `1`).
+- Each aggregate keeps the call's SQL text as first written, for messages:
+  "integer overflow in SUM(n)". The same call written in another case
+  (`count(*)`, `COUNT(*)`) is still computed once.
+- UPDATE and DELETE collect rows through a helper that requires a row id; a group
+  row reaching them would be an internal error, not a panic.
+- Tests: planner printouts, and session tests for NULL groups and NULL skipping,
+  empty input with and without GROUP BY (and HAVING over the one row), HAVING,
+  ORDER BY aliases of aggregates, LIMIT over groups, MIN/MAX on TEXT and BOOLEAN,
+  SUM overflow, and errors inside an aggregate's argument.
+
 ## 7. ORDER BY in grouped queries
 
 Today ORDER BY may name only a table column. With grouping, the useful sort keys are
@@ -149,7 +166,7 @@ select-list alias.
   - "ORDER BY x is ambiguous: ...".
 - The script test `04_errors.sql` line 21 now tests an ambiguous alias, since
   `ORDER BY` an alias is no longer an error.
-- Grouped SELECTs bind but answer "not implemented yet" until step 3 runs them.
+- Grouped SELECTs bound but answered "not implemented yet" until step 3 (done).
 
 ## 8. Tests (planned)
 

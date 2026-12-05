@@ -543,7 +543,182 @@ fn order_by_an_alias() {
         "SELECT 100 / (age - 17) AS x FROM people ORDER BY x LIMIT 1",
     );
     assert!(e.to_string().contains("division by zero"), "{e}");
-    // Grouped SELECTs bind, and run in step 3.
-    let e = fails(&mut s, "SELECT team, COUNT(*) FROM people GROUP BY team");
-    assert!(matches!(e, Error::NotImplemented(_)), "{e}");
+}
+
+#[test]
+fn group_by_and_aggregates() {
+    // Phase 4b part 1. The people: (1 ada 36 red) (2 bob NULL blue) (3 cy 17 red)
+    // (4 di 52 NULL) (5 ed 17 blue).
+    let (_dir, mut s) = people();
+    // NULLs are skipped by everything but COUNT(*); NULL teams are one group, and
+    // sort first.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT team, COUNT(*), COUNT(age), SUM(age), MIN(age), MAX(name) \
+             FROM people GROUP BY team ORDER BY team"
+        ),
+        [
+            "NULL, 1, 1, 52, 52, 'di'",
+            "'blue', 2, 1, 17, 17, 'ed'",
+            "'red', 2, 2, 53, 17, 'cy'",
+        ]
+    );
+    // Groups come out in the order they were first seen (not promised to users).
+    assert_eq!(
+        rows(&mut s, "SELECT team FROM people GROUP BY team"),
+        ["'red'", "'blue'", "NULL"]
+    );
+    // Two GROUP BY columns.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT age, team, COUNT(*) FROM people GROUP BY age, team ORDER BY age, team"
+        ),
+        [
+            "NULL, 'blue', 1",
+            "17, 'blue', 1",
+            "17, 'red', 1",
+            "36, 'red', 1",
+            "52, NULL, 1",
+        ]
+    );
+    // A group whose values are all NULL: SUM, MIN, MAX are NULL, COUNT is 0.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT team, SUM(age), MIN(age), MAX(age), COUNT(age), COUNT(*) \
+             FROM people WHERE id = 2 GROUP BY team"
+        ),
+        ["'blue', NULL, NULL, NULL, 0, 1"]
+    );
+    // Columns are named as written, and a call written twice is computed once.
+    match ok(
+        &mut s,
+        "SELECT team, COUNT(*), count(*) AS n FROM people GROUP BY team",
+    )
+    .pop()
+    {
+        Some(StatementResult::Rows { columns, rows }) => {
+            assert_eq!(columns, ["team", "COUNT(*)", "n"]);
+            assert!(rows.iter().all(|r| r[1] == r[2]));
+        }
+        other => panic!("{other:?}"),
+    }
+    // Expressions over aggregates, and an aggregate over an expression.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT SUM(age) * 2, COUNT(*) + 1, MAX(age - id) FROM people"
+        ),
+        ["244, 6, 48"]
+    );
+    // MIN and MAX work on TEXT and BOOLEAN too.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT MIN(name), MAX(name), MIN(age > 20), MAX(age > 20) FROM people"
+        ),
+        ["'ada', 'ed', FALSE, TRUE"]
+    );
+}
+
+#[test]
+fn grouping_empty_input() {
+    let (_dir, mut s) = people();
+    // Without GROUP BY: always exactly one row.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT COUNT(*), COUNT(age), SUM(age), MIN(name), MAX(age) FROM people \
+             WHERE id > 99"
+        ),
+        ["0, 0, NULL, NULL, NULL"]
+    );
+    ok(&mut s, "CREATE TABLE empty (n INTEGER)");
+    assert_eq!(
+        rows(&mut s, "SELECT COUNT(*), SUM(n) FROM empty"),
+        ["0, NULL"]
+    );
+    // HAVING can still drop that one row.
+    assert!(rows(&mut s, "SELECT COUNT(*) FROM empty HAVING COUNT(*) > 0").is_empty());
+    // With GROUP BY: no groups, no rows.
+    assert!(rows(&mut s, "SELECT n, COUNT(*) FROM empty GROUP BY n").is_empty());
+    assert!(rows(
+        &mut s,
+        "SELECT team, COUNT(*) FROM people WHERE id > 99 GROUP BY team"
+    )
+    .is_empty());
+}
+
+#[test]
+fn having_order_by_and_limit_over_groups() {
+    let (_dir, mut s) = people();
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT team, COUNT(*) AS n FROM people GROUP BY team HAVING COUNT(*) > 1 \
+             ORDER BY team"
+        ),
+        ["'blue', 2", "'red', 2"]
+    );
+    // HAVING keeps only TRUE: blue's 17 > 20 is FALSE; nothing here is NULL.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT team FROM people GROUP BY team HAVING SUM(age) > 20 ORDER BY team"
+        ),
+        ["NULL", "'red'"]
+    );
+    // HAVING may use an aggregate the select list does not show, and a key column.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT team FROM people GROUP BY team HAVING MIN(age) = 17 AND team <> 'red'"
+        ),
+        ["'blue'"]
+    );
+    // ORDER BY an aggregate's alias, then LIMIT the groups.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT team, SUM(age) AS total FROM people GROUP BY team \
+             ORDER BY total DESC LIMIT 2"
+        ),
+        ["'red', 53", "NULL, 52"]
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT age, COUNT(*) AS n FROM people WHERE age IS NOT NULL GROUP BY age \
+             ORDER BY n DESC, age LIMIT 1"
+        ),
+        ["17, 2"]
+    );
+}
+
+#[test]
+fn aggregate_errors() {
+    let (_dir, mut s) = people();
+    ok(
+        &mut s,
+        "CREATE TABLE big (g INTEGER, n INTEGER);
+         INSERT INTO big VALUES (1, 9223372036854775807), (2, 1), (1, NULL), (1, 1);",
+    );
+    // SUM overflow is an error (decision D2), named after the call as written.
+    let e = fails(&mut s, "SELECT g, sum(n) FROM big GROUP BY g");
+    assert_eq!(e.to_string(), "invalid input: integer overflow in SUM(n)");
+    let e = fails(&mut s, "SELECT SUM(n) FROM big");
+    assert_eq!(e.to_string(), "invalid input: integer overflow in SUM(n)");
+    // Up to the limit is fine, and the NULL is skipped.
+    assert_eq!(
+        rows(&mut s, "SELECT SUM(n) FROM big WHERE g = 1 AND n > 1"),
+        ["9223372036854775807"]
+    );
+    // An error in an aggregate's argument stops the query.
+    let e = fails(&mut s, "SELECT SUM(10 / (age - 17)) FROM people");
+    assert!(e.to_string().contains("division by zero"), "{e}");
+    // Grouping changes nothing: UPDATE and DELETE still work as before.
+    assert_eq!(affected(&mut s, "DELETE FROM big WHERE g = 1"), 3);
+    assert_eq!(rows(&mut s, "SELECT COUNT(*), SUM(n) FROM big"), ["1, 1"]);
 }

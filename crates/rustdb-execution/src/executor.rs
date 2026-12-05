@@ -4,7 +4,8 @@
 //! when asked for its next row, asks the step below as often as it needs to. Rows
 //! stream one at a time; only Sort holds them all. Limit stops asking once it has
 //! enough, so `LIMIT 10` reads only as much of the table as it takes to find ten rows.
-//! Every row travels with the row id it came from, which UPDATE and DELETE need.
+//! Every table row travels with the row id it came from, which UPDATE and DELETE
+//! need. Rows Aggregate makes (group rows) have no row id.
 //!
 //! **Check first, then write (decision D1).** INSERT, UPDATE and DELETE work out every
 //! new row and check it (types, NOT NULL, primary keys, also against each other)
@@ -18,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use rustdb_catalog::{Database, Row, RowId, TableScan, TableSchema, Value};
 use rustdb_common::{Error, Result};
 
-use crate::binder::{BoundStatement, SortKey};
+use crate::binder::{Aggregate, AggregateFunction, BoundStatement, SortKey};
 use crate::expr::{compare, BoundExpr};
 use crate::planner::{plan_select, rows, Plan};
 
@@ -36,8 +37,9 @@ pub enum StatementResult {
     Done { message: String },
 }
 
-/// A row and the id of the stored row it came from.
-pub type Tuple = (RowId, Row);
+/// A row and the id of the stored row it came from; `None` for a group row, which
+/// no stored row stands behind.
+pub type Tuple = (Option<RowId>, Row);
 
 /// One running plan step.
 pub trait Operator {
@@ -52,6 +54,16 @@ pub fn start(plan: &Plan, db: &Database) -> Result<Box<dyn Operator>> {
         Plan::Filter { input, predicate } => Box::new(Filter {
             input: start(input, db)?,
             predicate: predicate.clone(),
+        }),
+        Plan::Aggregate {
+            input,
+            keys,
+            aggregates,
+        } => Box::new(Grouper {
+            input: start(input, db)?,
+            keys: keys.clone(),
+            aggregates: aggregates.clone(),
+            groups: None,
         }),
         Plan::Sort { input, keys } => Box::new(Sort {
             input: start(input, db)?,
@@ -73,7 +85,7 @@ struct Scan(TableScan);
 
 impl Operator for Scan {
     fn next(&mut self, db: &mut Database) -> Result<Option<Tuple>> {
-        self.0.next(db)
+        Ok(self.0.next(db)?.map(|(rid, row)| (Some(rid), row)))
     }
 }
 
@@ -91,6 +103,146 @@ impl Operator for Filter {
             }
         }
         Ok(None)
+    }
+}
+
+/// The Aggregate step (decision D5: hash aggregation). Reads all its input on the
+/// first `next`, keeping one set of running values per group, then hands out one
+/// group row per group in the order the groups were first seen.
+struct Grouper {
+    input: Box<dyn Operator>,
+    keys: Vec<usize>,
+    aggregates: Vec<Aggregate>,
+    /// Filled on the first `next`.
+    groups: Option<std::vec::IntoIter<Row>>,
+}
+
+impl Grouper {
+    fn group_all(&mut self, db: &mut Database) -> Result<Vec<Row>> {
+        // Each group: its key values and one running value per aggregate. `index`
+        // finds a group by its key; NULL keys are all one group.
+        let mut groups: Vec<(Row, Vec<Running>)> = Vec::new();
+        let mut index: HashMap<Vec<String>, usize> = HashMap::new();
+        let fresh = |aggregates: &[Aggregate]| -> Vec<Running> {
+            aggregates.iter().map(Running::new).collect()
+        };
+        while let Some((_, row)) = self.input.next(db)? {
+            let key: Vec<String> = self.keys.iter().map(|&k| key_of(&row[k])).collect();
+            let g = match index.get(&key) {
+                Some(&g) => g,
+                None => {
+                    let values = self.keys.iter().map(|&k| row[k].clone()).collect();
+                    groups.push((values, fresh(&self.aggregates)));
+                    index.insert(key, groups.len() - 1);
+                    groups.len() - 1
+                }
+            };
+            for (running, aggregate) in groups[g].1.iter_mut().zip(&self.aggregates) {
+                let value = match &aggregate.arg {
+                    None => None, // COUNT(*): counts the row itself.
+                    Some(arg) => Some(arg.eval(&row)?),
+                };
+                running.add(value, aggregate)?;
+            }
+        }
+        // Without GROUP BY the whole input is one group, even when it is empty.
+        if self.keys.is_empty() && groups.is_empty() {
+            groups.push((Vec::new(), fresh(&self.aggregates)));
+        }
+        Ok(groups
+            .into_iter()
+            .map(|(mut row, running)| {
+                row.extend(running.into_iter().map(Running::finish));
+                row
+            })
+            .collect())
+    }
+}
+
+impl Operator for Grouper {
+    fn next(&mut self, db: &mut Database) -> Result<Option<Tuple>> {
+        if self.groups.is_none() {
+            self.groups = Some(self.group_all(db)?.into_iter());
+        }
+        Ok(self
+            .groups
+            .as_mut()
+            .and_then(Iterator::next)
+            .map(|row| (None, row)))
+    }
+}
+
+/// The running value of one aggregate over one group. NULL inputs are skipped by
+/// all of them; only `COUNT(*)` (no argument) counts every row.
+enum Running {
+    Count(i64),
+    /// `None` until the first non-NULL value.
+    Sum(Option<i64>),
+    Min(Option<Value>),
+    Max(Option<Value>),
+}
+
+impl Running {
+    fn new(aggregate: &Aggregate) -> Running {
+        match aggregate.function {
+            AggregateFunction::Count => Running::Count(0),
+            AggregateFunction::Sum => Running::Sum(None),
+            AggregateFunction::Min => Running::Min(None),
+            AggregateFunction::Max => Running::Max(None),
+        }
+    }
+
+    /// Takes in one row's value of the argument (`None` for `COUNT(*)`).
+    fn add(&mut self, value: Option<Value>, aggregate: &Aggregate) -> Result<()> {
+        let value = match value {
+            None => {
+                if let Running::Count(n) = self {
+                    *n += 1;
+                }
+                return Ok(());
+            }
+            Some(Value::Null) => return Ok(()),
+            Some(v) => v,
+        };
+        match self {
+            Running::Count(n) => *n += 1,
+            Running::Sum(sum) => {
+                let Value::Integer(v) = value else {
+                    return Err(Error::InvalidInput(format!(
+                        "type error: SUM needs INTEGER, got {value}, in {}",
+                        aggregate.text
+                    )));
+                };
+                let total = sum.unwrap_or(0).checked_add(v).ok_or_else(|| {
+                    Error::InvalidInput(format!("integer overflow in {}", aggregate.text))
+                })?;
+                *sum = Some(total);
+            }
+            Running::Min(best) | Running::Max(best) => {
+                let want = if matches!(aggregate.function, AggregateFunction::Min) {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                };
+                let better = match best {
+                    None => true,
+                    Some(b) => compare(&value, b)? == want,
+                };
+                if better {
+                    *best = Some(value);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The aggregate's value: SUM, MIN and MAX of no values are NULL, COUNT is 0.
+    fn finish(self) -> Value {
+        match self {
+            Running::Count(n) => Value::Integer(n),
+            Running::Sum(sum) => sum.map_or(Value::Null, Value::Integer),
+            Running::Min(v) | Running::Max(v) => v.unwrap_or(Value::Null),
+        }
     }
 }
 
@@ -192,6 +344,21 @@ pub fn collect(plan: &Plan, db: &mut Database) -> Result<Vec<Tuple>> {
     Ok(out)
 }
 
+/// Runs a plan over stored rows to the end and returns every row with its row id.
+/// UPDATE, DELETE and the key checks use this; their plans never group, so every row
+/// has an id.
+fn collect_stored(plan: &Plan, db: &mut Database) -> Result<Vec<(RowId, Row)>> {
+    collect(plan, db)?
+        .into_iter()
+        .map(|(rid, row)| match rid {
+            Some(rid) => Ok((rid, row)),
+            None => Err(Error::InvalidInput(
+                "internal error: a row without a row id reached UPDATE or DELETE".into(),
+            )),
+        })
+        .collect()
+}
+
 /// Runs a bound statement. CREATE DATABASE is not handled here: it makes a new file,
 /// which is the session's job.
 pub fn execute(statement: &BoundStatement, db: &mut Database) -> Result<StatementResult> {
@@ -212,11 +379,6 @@ pub fn execute(statement: &BoundStatement, db: &mut Database) -> Result<Statemen
             })
         }
         BoundStatement::Select(select) => {
-            if select.grouping.is_some() {
-                return Err(Error::NotImplemented(
-                    "running GROUP BY and aggregates (Phase 4b part 1, step 3)",
-                ));
-            }
             let plan = plan_select(select);
             let rows = collect(&plan, db)?
                 .into_iter()
@@ -235,7 +397,7 @@ pub fn execute(statement: &BoundStatement, db: &mut Database) -> Result<Statemen
         } => update(db, table, assignments, filter.as_ref()),
         BoundStatement::Delete { table, filter } => {
             // Collect first, then delete: never change a table while scanning it.
-            let doomed = collect(&rows(table, filter.as_ref()), db)?;
+            let doomed = collect_stored(&rows(table, filter.as_ref()), db)?;
             for (rid, _) in &doomed {
                 db.delete(table, *rid)?;
             }
@@ -255,7 +417,7 @@ fn key_of(value: &Value) -> String {
 /// Every primary key in the table, and the row that has it.
 fn existing_keys(db: &mut Database, table: &str, pk: usize) -> Result<HashMap<String, RowId>> {
     let mut keys = HashMap::new();
-    for (rid, row) in collect(&rows(table, None), db)? {
+    for (rid, row) in collect_stored(&rows(table, None), db)? {
         keys.insert(key_of(&row[pk]), rid);
     }
     Ok(keys)
@@ -319,7 +481,7 @@ fn update(
     let schema = db.table(table)?.clone();
     // 1. Collect the rows to change, before changing any: an updated row can move,
     //    and a scan still running could meet it again (the "Halloween problem").
-    let matched = collect(&rows(table, filter), db)?;
+    let matched = collect_stored(&rows(table, filter), db)?;
     // 2. Work out and check every new row. SET expressions read the old row.
     let mut changes = Vec::with_capacity(matched.len());
     for (rid, old) in &matched {

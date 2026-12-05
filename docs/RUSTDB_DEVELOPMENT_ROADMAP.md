@@ -126,7 +126,9 @@ subqueries.
   yet" for calls and grouping.
 - [x] Part 1 step 2: binder: grouping rules, group-row binding, deduplicated
   aggregate calls, HAVING, ORDER BY aliases (D4; sort keys are now expressions)
-- [ ] Part 1 steps 3–4: executor, tests and docs
+- [x] Part 1 step 3: executor: Aggregate plan step and hash-aggregation operator,
+  HAVING filter, optional row ids on operator rows, end-to-end tests
+- [ ] Part 1 step 4: script test, model test, acceptance queries, spec and docs
 - [ ] Part 1 approval (owner)
 - [ ] Part 2: JOIN
 - [ ] Part 3: subqueries

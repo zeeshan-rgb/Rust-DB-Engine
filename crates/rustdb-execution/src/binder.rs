@@ -111,6 +111,8 @@ pub struct Aggregate {
     pub function: AggregateFunction,
     /// `None` for `COUNT(*)`.
     pub arg: Option<BoundExpr>,
+    /// The call as first written (`SUM(age)`), for error messages.
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -622,12 +624,18 @@ fn bind_call(
         }
         AggregateFunction::Min | AggregateFunction::Max => arg_type,
     };
-    let call = Aggregate { function, arg };
     // The same call written twice is computed once.
-    let index = match aggregates.iter().position(|a| *a == call) {
+    let index = match aggregates
+        .iter()
+        .position(|a| a.function == function && a.arg == arg)
+    {
         Some(i) => i,
         None => {
-            aggregates.push(call);
+            aggregates.push(Aggregate {
+                function,
+                arg,
+                text: expr.to_string(),
+            });
             aggregates.len() - 1
         }
     };
