@@ -20,6 +20,8 @@ pub enum Error {
     Locked(String),
     /// The feature exists in the roadmap but is not built yet.
     NotImplemented(&'static str),
+    /// SQL text that is not valid SQL. The message starts with `line:column`.
+    Syntax(String),
 }
 
 impl fmt::Display for Error {
@@ -30,6 +32,7 @@ impl fmt::Display for Error {
             Error::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
             Error::Locked(msg) => write!(f, "database locked: {msg}"),
             Error::NotImplemented(what) => write!(f, "not implemented yet: {what}"),
+            Error::Syntax(msg) => write!(f, "syntax error at {msg}"),
         }
     }
 }
@@ -68,5 +71,10 @@ mod tests {
     fn messages_are_readable() {
         let err = Error::Corrupt("bad checksum on page 3".into());
         assert_eq!(err.to_string(), "database corrupt: bad checksum on page 3");
+        let err = Error::Syntax("1:8: expected FROM, found WHERE".into());
+        assert_eq!(
+            err.to_string(),
+            "syntax error at 1:8: expected FROM, found WHERE"
+        );
     }
 }

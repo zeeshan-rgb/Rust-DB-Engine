@@ -24,6 +24,13 @@ name = "rustdb-common"
 version = "0.0.1"
 
 [[package]]
+name = "rustdb-sql"
+version = "0.0.1"
+dependencies = [
+ "rustdb-common",
+]
+
+[[package]]
 name = "rustdb-storage"
 version = "0.0.1"
 dependencies = [

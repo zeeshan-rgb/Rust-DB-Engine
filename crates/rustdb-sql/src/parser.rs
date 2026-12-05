@@ -1,0 +1,1019 @@
+//! Parser: tokens → syntax tree.
+//!
+//! Hand-written recursive descent. Each grammar rule in the design note §4 is one
+//! method. Expressions use one method per precedence level (§5), lowest first:
+//!
+//! ```text
+//! or         := and (OR and)*
+//! and        := not (AND not)*
+//! not        := NOT not | comparison
+//! comparison := additive [(= | <> | < | <= | > | >=) additive | IS [NOT] NULL]
+//! additive   := term ((+ | -) term)*
+//! term       := unary ((* | /) unary)*
+//! unary      := - unary | primary
+//! primary    := literal | name | ( or )
+//! ```
+//!
+//! Comparisons do not chain: `a = b = c` is an error, not `(a = b) = c`.
+//! Every error is `Error::Syntax("line:column: expected X, found Y")`.
+
+use rustdb_common::{Error, Result};
+
+use crate::ast::{
+    BinaryOp, ColumnDef, Expr, Literal, OrderBy, Select, SelectItem, Statement, TypeName, UnaryOp,
+};
+use crate::lexer::tokenize;
+use crate::token::{Keyword, Pos, Token, TokenKind};
+
+/// Parses one or more statements separated by `;`. The last `;` is optional.
+/// Empty statements (`;;`) are allowed and skipped; empty input gives no statements.
+pub fn parse(sql: &str) -> Result<Vec<Statement>> {
+    let mut parser = Parser::new(sql)?;
+    let mut statements = Vec::new();
+    loop {
+        while parser.eat(&TokenKind::Semicolon) {}
+        if parser.at(&TokenKind::Eof) {
+            return Ok(statements);
+        }
+        statements.push(parser.statement()?);
+        if !parser.at(&TokenKind::Eof) {
+            parser.expect(&TokenKind::Semicolon, "';' or end of input")?;
+        }
+    }
+}
+
+/// Parses a single expression (used by tests and, later, by the shell).
+pub fn parse_expression(sql: &str) -> Result<Expr> {
+    let mut parser = Parser::new(sql)?;
+    let expr = parser.expr()?;
+    parser.expect(&TokenKind::Eof, "end of input")?;
+    Ok(expr)
+}
+
+struct Parser {
+    tokens: Vec<Token>,
+    at: usize,
+}
+
+impl Parser {
+    fn new(sql: &str) -> Result<Parser> {
+        Ok(Parser {
+            tokens: tokenize(sql)?,
+            at: 0,
+        })
+    }
+
+    // ----- token helpers -----
+
+    fn peek(&self) -> &Token {
+        // The lexer always ends with Eof, and `advance` never moves past it.
+        &self.tokens[self.at]
+    }
+
+    fn pos(&self) -> Pos {
+        self.peek().pos
+    }
+
+    fn advance(&mut self) -> Token {
+        let token = self.tokens[self.at].clone();
+        if self.at + 1 < self.tokens.len() {
+            self.at += 1;
+        }
+        token
+    }
+
+    fn at(&self, kind: &TokenKind) -> bool {
+        &self.peek().kind == kind
+    }
+
+    fn at_keyword(&self, keyword: Keyword) -> bool {
+        self.at(&TokenKind::Keyword(keyword))
+    }
+
+    /// Consumes the token if it is `kind`.
+    fn eat(&mut self, kind: &TokenKind) -> bool {
+        if self.at(kind) {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn eat_keyword(&mut self, keyword: Keyword) -> bool {
+        self.eat(&TokenKind::Keyword(keyword))
+    }
+
+    /// An error at the current token: "expected `what`, found <token>".
+    fn unexpected(&self, what: &str) -> Error {
+        let token = self.peek();
+        Error::Syntax(format!(
+            "{}: expected {what}, found {}",
+            token.pos, token.kind
+        ))
+    }
+
+    fn expect(&mut self, kind: &TokenKind, what: &str) -> Result<()> {
+        if self.eat(kind) {
+            Ok(())
+        } else {
+            Err(self.unexpected(what))
+        }
+    }
+
+    fn expect_keyword(&mut self, keyword: Keyword) -> Result<()> {
+        self.expect(&TokenKind::Keyword(keyword), keyword.as_str())
+    }
+
+    /// A table or column name. `what` names it in the error ("table name").
+    fn name(&mut self, what: &str) -> Result<String> {
+        if let TokenKind::Ident(name) = &self.peek().kind {
+            let name = name.clone();
+            self.advance();
+            return Ok(name);
+        }
+        if let TokenKind::Keyword(k) = self.peek().kind {
+            let pos = self.pos();
+            return Err(Error::Syntax(format!(
+                "{pos}: expected {what}, found {} ({} is a reserved word)",
+                k.as_str(),
+                k.as_str()
+            )));
+        }
+        Err(self.unexpected(what))
+    }
+
+    /// `item (, item)*`.
+    fn comma_list<T>(&mut self, mut item: impl FnMut(&mut Parser) -> Result<T>) -> Result<Vec<T>> {
+        let mut items = vec![item(self)?];
+        while self.eat(&TokenKind::Comma) {
+            items.push(item(self)?);
+        }
+        Ok(items)
+    }
+
+    // ----- statements -----
+
+    fn statement(&mut self) -> Result<Statement> {
+        let TokenKind::Keyword(keyword) = self.peek().kind else {
+            return Err(
+                self.unexpected("a statement (SELECT, INSERT, UPDATE, DELETE, CREATE, DROP)")
+            );
+        };
+        match keyword {
+            Keyword::Create => self.create(),
+            Keyword::Drop => self.drop_table(),
+            Keyword::Insert => self.insert(),
+            Keyword::Select => self.select().map(Statement::Select),
+            Keyword::Update => self.update(),
+            Keyword::Delete => self.delete(),
+            _ => Err(self.unexpected("a statement (SELECT, INSERT, UPDATE, DELETE, CREATE, DROP)")),
+        }
+    }
+
+    fn create(&mut self) -> Result<Statement> {
+        self.expect_keyword(Keyword::Create)?;
+        if self.eat_keyword(Keyword::Database) {
+            let name = self.name("database name")?;
+            return Ok(Statement::CreateDatabase { name });
+        }
+        if !self.eat_keyword(Keyword::Table) {
+            return Err(self.unexpected("TABLE or DATABASE"));
+        }
+        let name = self.name("table name")?;
+        self.expect(&TokenKind::LParen, "'('")?;
+        let columns = self.comma_list(Parser::column_def)?;
+        self.expect(&TokenKind::RParen, "',' or ')'")?;
+        Ok(Statement::CreateTable { name, columns })
+    }
+
+    /// `name type [NOT NULL] [PRIMARY KEY]`, the two constraints in any order, each
+    /// at most once.
+    fn column_def(&mut self) -> Result<ColumnDef> {
+        let name = self.name("column name")?;
+        let data_type = self.type_name()?;
+        let mut not_null = false;
+        let mut primary_key = false;
+        loop {
+            let pos = self.pos();
+            if self.eat_keyword(Keyword::Not) {
+                self.expect_keyword(Keyword::Null)?;
+                if not_null {
+                    return Err(Error::Syntax(format!("{pos}: NOT NULL is given twice")));
+                }
+                not_null = true;
+            } else if self.eat_keyword(Keyword::Primary) {
+                self.expect_keyword(Keyword::Key)?;
+                if primary_key {
+                    return Err(Error::Syntax(format!("{pos}: PRIMARY KEY is given twice")));
+                }
+                primary_key = true;
+            } else {
+                break;
+            }
+        }
+        Ok(ColumnDef {
+            name,
+            data_type,
+            not_null,
+            primary_key,
+        })
+    }
+
+    /// `INTEGER`, `TEXT` or `BOOLEAN`, in any case. They are names to the lexer.
+    fn type_name(&mut self) -> Result<TypeName> {
+        let data_type = match &self.peek().kind {
+            TokenKind::Ident(name) => match name.as_str() {
+                "integer" => Some(TypeName::Integer),
+                "text" => Some(TypeName::Text),
+                "boolean" => Some(TypeName::Boolean),
+                _ => None,
+            },
+            _ => None,
+        };
+        match data_type {
+            Some(t) => {
+                self.advance();
+                Ok(t)
+            }
+            None => Err(self.unexpected("a type (INTEGER, TEXT or BOOLEAN)")),
+        }
+    }
+
+    fn drop_table(&mut self) -> Result<Statement> {
+        self.expect_keyword(Keyword::Drop)?;
+        self.expect_keyword(Keyword::Table)?;
+        let name = self.name("table name")?;
+        Ok(Statement::DropTable { name })
+    }
+
+    fn insert(&mut self) -> Result<Statement> {
+        self.expect_keyword(Keyword::Insert)?;
+        self.expect_keyword(Keyword::Into)?;
+        let table = self.name("table name")?;
+        let columns = if self.eat(&TokenKind::LParen) {
+            let columns = self.comma_list(|p| p.name("column name"))?;
+            self.expect(&TokenKind::RParen, "',' or ')'")?;
+            Some(columns)
+        } else {
+            None
+        };
+        if !self.eat_keyword(Keyword::Values) {
+            return Err(self.unexpected(if columns.is_none() {
+                "'(' or VALUES"
+            } else {
+                "VALUES"
+            }));
+        }
+        let rows = self.comma_list(|p| {
+            p.expect(&TokenKind::LParen, "'('")?;
+            let row = p.comma_list(Parser::expr)?;
+            p.expect(&TokenKind::RParen, "',' or ')'")?;
+            Ok(row)
+        })?;
+        Ok(Statement::Insert {
+            table,
+            columns,
+            rows,
+        })
+    }
+
+    fn select(&mut self) -> Result<Select> {
+        self.expect_keyword(Keyword::Select)?;
+        let items = if self.eat(&TokenKind::Star) {
+            vec![SelectItem::Wildcard]
+        } else {
+            self.comma_list(|p| {
+                if p.at(&TokenKind::Star) {
+                    let pos = p.pos();
+                    return Err(Error::Syntax(format!(
+                        "{pos}: '*' must be the whole select list"
+                    )));
+                }
+                let expr = p.expr()?;
+                let alias = if p.eat_keyword(Keyword::As) {
+                    Some(p.name("a name after AS")?)
+                } else {
+                    None
+                };
+                Ok(SelectItem::Expr { expr, alias })
+            })?
+        };
+        if self.at(&TokenKind::Comma) {
+            let pos = self.pos();
+            return Err(Error::Syntax(format!(
+                "{pos}: '*' must be the whole select list"
+            )));
+        }
+        self.expect_keyword(Keyword::From)?;
+        let from = self.name("table name")?;
+        let filter = self.where_clause()?;
+        let mut order_by = Vec::new();
+        if self.eat_keyword(Keyword::Order) {
+            self.expect_keyword(Keyword::By)?;
+            order_by = self.comma_list(|p| {
+                let column = p.name("column name")?;
+                let descending = if p.eat_keyword(Keyword::Desc) {
+                    true
+                } else {
+                    p.eat_keyword(Keyword::Asc);
+                    false
+                };
+                Ok(OrderBy { column, descending })
+            })?;
+        }
+        let limit = if self.eat_keyword(Keyword::Limit) {
+            match self.peek().kind {
+                TokenKind::Integer(n) => {
+                    self.advance();
+                    Some(n)
+                }
+                _ => return Err(self.unexpected("a whole number after LIMIT")),
+            }
+        } else {
+            None
+        };
+        Ok(Select {
+            items,
+            from,
+            filter,
+            order_by,
+            limit,
+        })
+    }
+
+    fn update(&mut self) -> Result<Statement> {
+        self.expect_keyword(Keyword::Update)?;
+        let table = self.name("table name")?;
+        self.expect_keyword(Keyword::Set)?;
+        let assignments = self.comma_list(|p| {
+            let column = p.name("column name")?;
+            p.expect(&TokenKind::Eq, "'='")?;
+            Ok((column, p.expr()?))
+        })?;
+        let filter = self.where_clause()?;
+        Ok(Statement::Update {
+            table,
+            assignments,
+            filter,
+        })
+    }
+
+    fn delete(&mut self) -> Result<Statement> {
+        self.expect_keyword(Keyword::Delete)?;
+        self.expect_keyword(Keyword::From)?;
+        let table = self.name("table name")?;
+        let filter = self.where_clause()?;
+        Ok(Statement::Delete { table, filter })
+    }
+
+    fn where_clause(&mut self) -> Result<Option<Expr>> {
+        if self.eat_keyword(Keyword::Where) {
+            Ok(Some(self.expr()?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    // ----- expressions, lowest precedence first -----
+
+    fn expr(&mut self) -> Result<Expr> {
+        self.or()
+    }
+
+    fn or(&mut self) -> Result<Expr> {
+        let mut left = self.and()?;
+        while self.eat_keyword(Keyword::Or) {
+            let right = self.and()?;
+            left = binary(BinaryOp::Or, left, right);
+        }
+        Ok(left)
+    }
+
+    fn and(&mut self) -> Result<Expr> {
+        let mut left = self.not()?;
+        while self.eat_keyword(Keyword::And) {
+            let right = self.not()?;
+            left = binary(BinaryOp::And, left, right);
+        }
+        Ok(left)
+    }
+
+    fn not(&mut self) -> Result<Expr> {
+        if self.eat_keyword(Keyword::Not) {
+            let expr = self.not()?;
+            return Ok(Expr::Unary {
+                op: UnaryOp::Not,
+                expr: Box::new(expr),
+            });
+        }
+        self.comparison()
+    }
+
+    fn comparison(&mut self) -> Result<Expr> {
+        let left = self.additive()?;
+        let expr = if let Some(op) = self.comparison_op() {
+            self.advance();
+            let right = self.additive()?;
+            binary(op, left, right)
+        } else if self.eat_keyword(Keyword::Is) {
+            let negated = self.eat_keyword(Keyword::Not);
+            self.expect_keyword(Keyword::Null)?;
+            Expr::IsNull {
+                expr: Box::new(left),
+                negated,
+            }
+        } else {
+            return Ok(left);
+        };
+        if self.comparison_op().is_some() || self.at_keyword(Keyword::Is) {
+            let pos = self.pos();
+            return Err(Error::Syntax(format!(
+                "{pos}: comparisons cannot be chained; use AND, or parentheses"
+            )));
+        }
+        Ok(expr)
+    }
+
+    fn comparison_op(&self) -> Option<BinaryOp> {
+        Some(match self.peek().kind {
+            TokenKind::Eq => BinaryOp::Eq,
+            TokenKind::NotEq => BinaryOp::NotEq,
+            TokenKind::Lt => BinaryOp::Lt,
+            TokenKind::LtEq => BinaryOp::LtEq,
+            TokenKind::Gt => BinaryOp::Gt,
+            TokenKind::GtEq => BinaryOp::GtEq,
+            _ => return None,
+        })
+    }
+
+    fn additive(&mut self) -> Result<Expr> {
+        let mut left = self.term()?;
+        loop {
+            let op = match self.peek().kind {
+                TokenKind::Plus => BinaryOp::Add,
+                TokenKind::Minus => BinaryOp::Sub,
+                _ => return Ok(left),
+            };
+            self.advance();
+            let right = self.term()?;
+            left = binary(op, left, right);
+        }
+    }
+
+    fn term(&mut self) -> Result<Expr> {
+        let mut left = self.unary()?;
+        loop {
+            let op = match self.peek().kind {
+                TokenKind::Star => BinaryOp::Mul,
+                TokenKind::Slash => BinaryOp::Div,
+                _ => return Ok(left),
+            };
+            self.advance();
+            let right = self.unary()?;
+            left = binary(op, left, right);
+        }
+    }
+
+    /// `-` followed directly by a number is a negative literal (so the smallest
+    /// INTEGER, -9223372036854775808, can be written); otherwise it is arithmetic
+    /// minus.
+    fn unary(&mut self) -> Result<Expr> {
+        if !self.at(&TokenKind::Minus) {
+            return self.primary();
+        }
+        let pos = self.pos();
+        self.advance();
+        if let TokenKind::Integer(n) = self.peek().kind {
+            self.advance();
+            return match 0i64.checked_sub_unsigned(n) {
+                Some(v) => Ok(Expr::Literal(Literal::Integer(v))),
+                None => Err(Error::Syntax(format!(
+                    "{pos}: integer is too small (INTEGER is 64-bit)"
+                ))),
+            };
+        }
+        let expr = self.unary()?;
+        Ok(Expr::Unary {
+            op: UnaryOp::Neg,
+            expr: Box::new(expr),
+        })
+    }
+
+    fn primary(&mut self) -> Result<Expr> {
+        let token = self.peek().clone();
+        let expr = match token.kind {
+            TokenKind::Integer(n) => match i64::try_from(n) {
+                Ok(v) => Expr::Literal(Literal::Integer(v)),
+                Err(_) => {
+                    return Err(Error::Syntax(format!(
+                        "{}: integer is too large (INTEGER is 64-bit)",
+                        token.pos
+                    )))
+                }
+            },
+            TokenKind::String(s) => Expr::Literal(Literal::Text(s)),
+            TokenKind::Keyword(Keyword::True) => Expr::Literal(Literal::Boolean(true)),
+            TokenKind::Keyword(Keyword::False) => Expr::Literal(Literal::Boolean(false)),
+            TokenKind::Keyword(Keyword::Null) => Expr::Literal(Literal::Null),
+            TokenKind::Ident(name) => Expr::Column(name),
+            TokenKind::LParen => {
+                self.advance();
+                let expr = self.expr()?;
+                self.expect(&TokenKind::RParen, "')'")?;
+                return Ok(expr);
+            }
+            _ => return Err(self.unexpected("an expression")),
+        };
+        self.advance();
+        Ok(expr)
+    }
+}
+
+fn binary(op: BinaryOp, left: Expr, right: Expr) -> Expr {
+    Expr::Binary {
+        op,
+        left: Box::new(left),
+        right: Box::new(right),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn one(sql: &str) -> Statement {
+        let mut statements = parse(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(statements.len(), 1, "{sql}");
+        statements.remove(0)
+    }
+
+    fn error(sql: &str) -> String {
+        let err = parse(sql).unwrap_err();
+        assert!(matches!(err, Error::Syntax(_)), "{err}");
+        err.to_string()
+    }
+
+    fn expr(sql: &str) -> Expr {
+        parse_expression(sql).unwrap_or_else(|e| panic!("{sql}: {e}"))
+    }
+
+    /// Parses, prints, parses again: the tree must not change.
+    fn round_trip(sql: &str) -> String {
+        let first = one(sql);
+        let printed = first.to_string();
+        let second = one(&printed);
+        assert_eq!(first, second, "{sql} printed as {printed}");
+        printed
+    }
+
+    fn col(name: &str) -> Expr {
+        Expr::Column(name.into())
+    }
+
+    fn int(n: i64) -> Expr {
+        Expr::Literal(Literal::Integer(n))
+    }
+
+    #[test]
+    fn create_table_with_constraints() {
+        let s = one("CREATE TABLE users (id INTEGER PRIMARY KEY, name Text NOT NULL, ok boolean)");
+        assert_eq!(
+            s,
+            Statement::CreateTable {
+                name: "users".into(),
+                columns: vec![
+                    ColumnDef {
+                        name: "id".into(),
+                        data_type: TypeName::Integer,
+                        not_null: false,
+                        primary_key: true
+                    },
+                    ColumnDef {
+                        name: "name".into(),
+                        data_type: TypeName::Text,
+                        not_null: true,
+                        primary_key: false
+                    },
+                    ColumnDef {
+                        name: "ok".into(),
+                        data_type: TypeName::Boolean,
+                        not_null: false,
+                        primary_key: false
+                    },
+                ]
+            }
+        );
+        // Both constraints, either order; a type name may also name a column.
+        let s =
+            one("CREATE TABLE t (a INTEGER PRIMARY KEY NOT NULL, text TEXT NOT NULL PRIMARY KEY)");
+        let Statement::CreateTable { columns, .. } = s else {
+            panic!()
+        };
+        assert!(columns.iter().all(|c| c.not_null && c.primary_key));
+        assert_eq!(columns[1].name, "text");
+    }
+
+    #[test]
+    fn create_table_errors() {
+        assert!(error("CREATE TABLE t ()").contains("1:17: expected column name, found ')'"));
+        assert!(error("CREATE TABLE t (a VARCHAR)").contains("expected a type"));
+        assert!(error("CREATE TABLE t (a INTEGER NOT NULL NOT NULL)")
+            .contains("NOT NULL is given twice"));
+        assert!(error("CREATE TABLE t (a INTEGER PRIMARY KEY PRIMARY KEY)")
+            .contains("PRIMARY KEY is given twice"));
+        assert!(error("CREATE TABLE t (a INTEGER NOT)").contains("expected NULL"));
+        assert!(
+            error("CREATE TABLE t (a INTEGER").contains("expected ',' or ')', found end of input")
+        );
+        assert!(error("CREATE TABLE select (a INTEGER)").contains("SELECT is a reserved word"));
+        assert!(error("CREATE INDEX i").contains("expected TABLE or DATABASE"));
+    }
+
+    #[test]
+    fn create_database_and_drop_table() {
+        assert_eq!(
+            one("create database Shop;"),
+            Statement::CreateDatabase {
+                name: "shop".into()
+            }
+        );
+        assert_eq!(
+            one("DROP TABLE users"),
+            Statement::DropTable {
+                name: "users".into()
+            }
+        );
+        assert!(error("DROP users").contains("expected TABLE"));
+    }
+
+    #[test]
+    fn insert_forms() {
+        assert_eq!(
+            one("INSERT INTO t VALUES (1, 'a', NULL), (-2, 'b', TRUE)"),
+            Statement::Insert {
+                table: "t".into(),
+                columns: None,
+                rows: vec![
+                    vec![
+                        int(1),
+                        Expr::Literal(Literal::Text("a".into())),
+                        Expr::Literal(Literal::Null)
+                    ],
+                    vec![
+                        int(-2),
+                        Expr::Literal(Literal::Text("b".into())),
+                        Expr::Literal(Literal::Boolean(true))
+                    ],
+                ]
+            }
+        );
+        let Statement::Insert { columns, rows, .. } = one("INSERT INTO t (b, a) VALUES (1 + 1, a)")
+        else {
+            panic!()
+        };
+        assert_eq!(columns, Some(vec!["b".into(), "a".into()]));
+        assert_eq!(
+            rows[0][1],
+            col("a"),
+            "the binder rejects names in VALUES, not the parser"
+        );
+        assert!(error("INSERT t VALUES (1)").contains("expected INTO"));
+        assert!(error("INSERT INTO t (1)").contains("expected column name, found number 1"));
+        assert!(error("INSERT INTO t VALUES ()").contains("expected an expression, found ')'"));
+        assert!(error("INSERT INTO t SELECT").contains("expected '(' or VALUES"));
+    }
+
+    #[test]
+    fn select_all_clauses() {
+        let Statement::Select(s) =
+            one("SELECT id, name AS n, id * 2 FROM users WHERE id > 1 ORDER BY name DESC, id ASC LIMIT 10")
+        else {
+            panic!()
+        };
+        assert_eq!(s.from, "users");
+        assert_eq!(s.items.len(), 3);
+        assert_eq!(
+            s.items[1],
+            SelectItem::Expr {
+                expr: col("name"),
+                alias: Some("n".into())
+            }
+        );
+        assert_eq!(s.filter, Some(binary(BinaryOp::Gt, col("id"), int(1))));
+        assert_eq!(
+            s.order_by,
+            vec![
+                OrderBy {
+                    column: "name".into(),
+                    descending: true
+                },
+                OrderBy {
+                    column: "id".into(),
+                    descending: false
+                }
+            ]
+        );
+        assert_eq!(s.limit, Some(10));
+
+        let Statement::Select(s) = one("SELECT * FROM t") else {
+            panic!()
+        };
+        assert_eq!(s.items, vec![SelectItem::Wildcard]);
+        assert_eq!((s.filter, s.order_by.len(), s.limit), (None, 0, None));
+    }
+
+    #[test]
+    fn select_errors() {
+        assert!(error("SELECT id, * FROM t").contains("'*' must be the whole select list"));
+        assert!(error("SELECT *, id FROM t").contains("'*' must be the whole select list"));
+        assert!(error("SELECT id WHERE id = 1").contains("1:11: expected FROM, found WHERE"));
+        assert!(error("SELECT id FROM t LIMIT -1").contains("expected a whole number after LIMIT"));
+        assert!(error("SELECT id FROM t LIMIT 1 + 1").contains("expected ';' or end of input"));
+        assert!(error("SELECT id FROM t ORDER id").contains("expected BY"));
+        assert!(error("SELECT id FROM t ORDER BY id * 2").contains("expected ';' or end of input"));
+        assert!(error("SELECT id AS FROM t").contains("expected a name after AS, found FROM"));
+        assert!(error("SELECT FROM t").contains("expected an expression, found FROM"));
+    }
+
+    #[test]
+    fn update_and_delete() {
+        assert_eq!(
+            one("UPDATE t SET a = a + 1, b = NULL WHERE a < 5"),
+            Statement::Update {
+                table: "t".into(),
+                assignments: vec![
+                    ("a".into(), binary(BinaryOp::Add, col("a"), int(1))),
+                    ("b".into(), Expr::Literal(Literal::Null))
+                ],
+                filter: Some(binary(BinaryOp::Lt, col("a"), int(5)))
+            }
+        );
+        assert_eq!(
+            one("DELETE FROM t"),
+            Statement::Delete {
+                table: "t".into(),
+                filter: None
+            }
+        );
+        assert!(error("UPDATE t SET a == 1").contains("expected an expression, found '='"));
+        assert!(error("UPDATE t a = 1").contains("expected SET"));
+        assert!(error("DELETE t").contains("expected FROM"));
+    }
+
+    #[test]
+    fn several_statements() {
+        assert_eq!(parse("").unwrap(), vec![]);
+        assert_eq!(parse(" ; ;; -- nothing").unwrap(), vec![]);
+        let all = parse("DROP TABLE a; DROP TABLE b;\nDROP TABLE c").unwrap();
+        assert_eq!(all.len(), 3);
+        assert!(error("DROP TABLE a DROP TABLE b")
+            .contains("1:14: expected ';' or end of input, found DROP"));
+        assert!(error("hello").contains("expected a statement"));
+        assert!(error("WHERE x").contains("expected a statement"));
+    }
+
+    #[test]
+    fn precedence() {
+        // * before +, + before comparison, comparison before NOT, NOT before AND, AND before OR.
+        assert_eq!(
+            expr("1 + 2 * 3"),
+            binary(BinaryOp::Add, int(1), binary(BinaryOp::Mul, int(2), int(3)))
+        );
+        assert_eq!(
+            expr("a OR b AND NOT c = 1"),
+            binary(
+                BinaryOp::Or,
+                col("a"),
+                binary(
+                    BinaryOp::And,
+                    col("b"),
+                    Expr::Unary {
+                        op: UnaryOp::Not,
+                        expr: Box::new(binary(BinaryOp::Eq, col("c"), int(1)))
+                    }
+                )
+            )
+        );
+        // Left-associative.
+        assert_eq!(
+            expr("10 - 3 - 2"),
+            binary(
+                BinaryOp::Sub,
+                binary(BinaryOp::Sub, int(10), int(3)),
+                int(2)
+            )
+        );
+        assert_eq!(
+            expr("8 / 4 * 2"),
+            binary(BinaryOp::Mul, binary(BinaryOp::Div, int(8), int(4)), int(2))
+        );
+        // Parentheses override.
+        assert_eq!(
+            expr("(1 + 2) * 3"),
+            binary(BinaryOp::Mul, binary(BinaryOp::Add, int(1), int(2)), int(3))
+        );
+        assert_eq!(
+            expr("a + 1 IS NOT NULL"),
+            Expr::IsNull {
+                expr: Box::new(binary(BinaryOp::Add, col("a"), int(1))),
+                negated: true
+            }
+        );
+    }
+
+    #[test]
+    fn minus_and_integer_limits() {
+        assert_eq!(expr("-5"), int(-5));
+        assert_eq!(expr("-9223372036854775808"), int(i64::MIN));
+        assert_eq!(expr("9223372036854775807"), int(i64::MAX));
+        assert!(parse_expression("9223372036854775808")
+            .unwrap_err()
+            .to_string()
+            .contains("too large"));
+        assert!(parse_expression("-9223372036854775809")
+            .unwrap_err()
+            .to_string()
+            .contains("too small"));
+        assert_eq!(
+            expr("-a"),
+            Expr::Unary {
+                op: UnaryOp::Neg,
+                expr: Box::new(col("a"))
+            }
+        );
+        assert_eq!(
+            expr("- -5"),
+            Expr::Unary {
+                op: UnaryOp::Neg,
+                expr: Box::new(int(-5))
+            }
+        );
+        // `1 - 2` is subtraction, not 1 followed by -2.
+        assert_eq!(expr("1 -2"), binary(BinaryOp::Sub, int(1), int(2)));
+        // Unary minus binds tighter than *.
+        assert_eq!(
+            expr("-a * 2"),
+            binary(
+                BinaryOp::Mul,
+                Expr::Unary {
+                    op: UnaryOp::Neg,
+                    expr: Box::new(col("a"))
+                },
+                int(2)
+            )
+        );
+    }
+
+    #[test]
+    fn comparisons_do_not_chain() {
+        assert!(parse_expression("a = b = c")
+            .unwrap_err()
+            .to_string()
+            .contains("cannot be chained"));
+        assert!(parse_expression("a < b IS NULL")
+            .unwrap_err()
+            .to_string()
+            .contains("cannot be chained"));
+        assert!(parse_expression("a IS NULL = TRUE")
+            .unwrap_err()
+            .to_string()
+            .contains("cannot be chained"));
+        // With parentheses it is fine.
+        assert!(parse_expression("(a = b) = c").is_ok());
+        assert!(parse_expression("a = b AND b = c").is_ok());
+    }
+
+    #[test]
+    fn expression_errors() {
+        assert!(parse_expression("(1 + 2")
+            .unwrap_err()
+            .to_string()
+            .contains("expected ')'"));
+        assert!(parse_expression("1 +")
+            .unwrap_err()
+            .to_string()
+            .contains("expected an expression, found end of input"));
+        assert!(parse_expression("a IS 1")
+            .unwrap_err()
+            .to_string()
+            .contains("expected NULL"));
+        assert!(parse_expression("1 2")
+            .unwrap_err()
+            .to_string()
+            .contains("expected end of input, found number 2"));
+    }
+
+    #[test]
+    fn statements_print_and_parse_back() {
+        for (sql, printed) in [
+            (
+                "create table T (Id integer primary key, n text not null)",
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, n TEXT NOT NULL)",
+            ),
+            (
+                "insert into t values (1,'it''s',null)",
+                "INSERT INTO t VALUES (1, 'it''s', NULL)",
+            ),
+            (
+                "insert into t (a) values (1), (-2)",
+                "INSERT INTO t (a) VALUES (1), (-2)",
+            ),
+            (
+                "select a as x, a*2 from t where not a<>1 order by a desc limit 3",
+                "SELECT a AS x, a * 2 FROM t WHERE NOT a <> 1 ORDER BY a DESC LIMIT 3",
+            ),
+            (
+                "update t set a = (a + 1) * 2 where a is not null",
+                "UPDATE t SET a = (a + 1) * 2 WHERE a IS NOT NULL",
+            ),
+            (
+                "delete from t where (a or b) and c",
+                "DELETE FROM t WHERE (a OR b) AND c",
+            ),
+            (
+                "select * from t where a - (b - c) = 10 - b - c",
+                "SELECT * FROM t WHERE a - (b - c) = 10 - b - c",
+            ),
+            (
+                "select -a, -(1), - -5, -(a+1) from t",
+                "SELECT -a, -(1), -(-5), -(a + 1) from t",
+            ),
+            ("drop table t", "DROP TABLE t"),
+            ("create database d", "CREATE DATABASE d"),
+        ] {
+            assert_eq!(
+                round_trip(sql).to_lowercase(),
+                printed.to_lowercase(),
+                "{sql}"
+            );
+        }
+    }
+
+    /// Random expression trees: printing then parsing must give the same tree.
+    #[test]
+    fn random_expressions_round_trip() {
+        let mut seed: u64 = 0x5eed_1234_abcd_0001;
+        let mut next = move || {
+            // xorshift64
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        fn gen(next: &mut impl FnMut() -> u64, depth: u32) -> Expr {
+            let pick = next() % if depth == 0 { 5 } else { 10 };
+            match pick {
+                0 => Expr::Literal(Literal::Integer((next() % 2001) as i64 - 1000)),
+                1 => Expr::Literal(Literal::Text(
+                    ["", "x", "it's"][(next() % 3) as usize].into(),
+                )),
+                2 => Expr::Literal(match next() % 3 {
+                    0 => Literal::Boolean(true),
+                    1 => Literal::Boolean(false),
+                    _ => Literal::Null,
+                }),
+                3 | 4 => Expr::Column(["a", "b", "c"][(next() % 3) as usize].into()),
+                5 => Expr::Unary {
+                    op: if next().is_multiple_of(2) {
+                        UnaryOp::Not
+                    } else {
+                        UnaryOp::Neg
+                    },
+                    expr: Box::new(gen(next, depth - 1)),
+                },
+                6 => Expr::IsNull {
+                    expr: Box::new(gen(next, depth - 1)),
+                    negated: next().is_multiple_of(2),
+                },
+                _ => {
+                    const OPS: [BinaryOp; 12] = [
+                        BinaryOp::Or,
+                        BinaryOp::And,
+                        BinaryOp::Eq,
+                        BinaryOp::NotEq,
+                        BinaryOp::Lt,
+                        BinaryOp::LtEq,
+                        BinaryOp::Gt,
+                        BinaryOp::GtEq,
+                        BinaryOp::Add,
+                        BinaryOp::Sub,
+                        BinaryOp::Mul,
+                        BinaryOp::Div,
+                    ];
+                    binary(
+                        OPS[(next() % 12) as usize],
+                        gen(next, depth - 1),
+                        gen(next, depth - 1),
+                    )
+                }
+            }
+        }
+        for _ in 0..3000 {
+            let e = gen(&mut next, 5);
+            let printed = e.to_string();
+            let back = parse_expression(&printed).unwrap_or_else(|err| panic!("{printed}: {err}"));
+            assert_eq!(back, e, "{printed}");
+        }
+    }
+}

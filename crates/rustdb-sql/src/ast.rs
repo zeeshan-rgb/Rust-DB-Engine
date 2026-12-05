@@ -1,0 +1,392 @@
+//! The syntax tree: what a statement says, before any name is checked.
+//!
+//! Every node implements `Display`, printing valid SQL that parses back to the same
+//! tree. Expressions are printed with only the parentheses that precedence needs, so
+//! `id * 2` prints as `id * 2` (this text also names unnamed SELECT columns).
+
+use std::fmt;
+
+/// One SQL statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Statement {
+    CreateDatabase {
+        name: String,
+    },
+    CreateTable {
+        name: String,
+        columns: Vec<ColumnDef>,
+    },
+    DropTable {
+        name: String,
+    },
+    Insert {
+        table: String,
+        /// `None` when the statement lists no columns (all columns, in order).
+        columns: Option<Vec<String>>,
+        rows: Vec<Vec<Expr>>,
+    },
+    Select(Select),
+    Update {
+        table: String,
+        assignments: Vec<(String, Expr)>,
+        filter: Option<Expr>,
+    },
+    Delete {
+        table: String,
+        filter: Option<Expr>,
+    },
+}
+
+/// A column in CREATE TABLE.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnDef {
+    pub name: String,
+    pub data_type: TypeName,
+    /// As written: `NOT NULL` present. (PRIMARY KEY implies NOT NULL later, in the
+    /// catalog; the tree keeps what the text said.)
+    pub not_null: bool,
+    pub primary_key: bool,
+}
+
+/// A column type as written in SQL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeName {
+    Integer,
+    Text,
+    Boolean,
+}
+
+/// `SELECT items FROM from [WHERE filter] [ORDER BY ...] [LIMIT n]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Select {
+    pub items: Vec<SelectItem>,
+    pub from: String,
+    pub filter: Option<Expr>,
+    pub order_by: Vec<OrderBy>,
+    pub limit: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectItem {
+    /// `*`: every column. Only allowed as the whole select list.
+    Wildcard,
+    Expr {
+        expr: Expr,
+        alias: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderBy {
+    pub column: String,
+    pub descending: bool,
+}
+
+/// An expression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Expr {
+    Literal(Literal),
+    Column(String),
+    Unary {
+        op: UnaryOp,
+        expr: Box<Expr>,
+    },
+    Binary {
+        op: BinaryOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    /// `expr IS NULL`, or `expr IS NOT NULL` when `negated`.
+    IsNull {
+        expr: Box<Expr>,
+        negated: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Literal {
+    Integer(i64),
+    Text(String),
+    Boolean(bool),
+    Null,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Not,
+    /// Arithmetic minus.
+    Neg,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryOp {
+    Or,
+    And,
+    Eq,
+    NotEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+impl BinaryOp {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BinaryOp::Or => "OR",
+            BinaryOp::And => "AND",
+            BinaryOp::Eq => "=",
+            BinaryOp::NotEq => "<>",
+            BinaryOp::Lt => "<",
+            BinaryOp::LtEq => "<=",
+            BinaryOp::Gt => ">",
+            BinaryOp::GtEq => ">=",
+            BinaryOp::Add => "+",
+            BinaryOp::Sub => "-",
+            BinaryOp::Mul => "*",
+            BinaryOp::Div => "/",
+        }
+    }
+
+    /// Binding strength, as in the design note §5 (higher binds tighter).
+    pub fn precedence(self) -> u8 {
+        match self {
+            BinaryOp::Or => 1,
+            BinaryOp::And => 2,
+            BinaryOp::Eq
+            | BinaryOp::NotEq
+            | BinaryOp::Lt
+            | BinaryOp::LtEq
+            | BinaryOp::Gt
+            | BinaryOp::GtEq => COMPARISON,
+            BinaryOp::Add | BinaryOp::Sub => 5,
+            BinaryOp::Mul | BinaryOp::Div => 6,
+        }
+    }
+
+    pub fn is_comparison(self) -> bool {
+        self.precedence() == COMPARISON
+    }
+}
+
+const NOT: u8 = 3;
+const COMPARISON: u8 = 4;
+const NEG: u8 = 7;
+const ATOM: u8 = 8;
+
+impl Expr {
+    /// Binding strength of the expression's outermost operator.
+    pub fn precedence(&self) -> u8 {
+        match self {
+            Expr::Literal(_) | Expr::Column(_) => ATOM,
+            Expr::Unary {
+                op: UnaryOp::Not, ..
+            } => NOT,
+            Expr::Unary {
+                op: UnaryOp::Neg, ..
+            } => NEG,
+            Expr::Binary { op, .. } => op.precedence(),
+            Expr::IsNull { .. } => COMPARISON,
+        }
+    }
+}
+
+/// Writes `e`, in parentheses if `parens`.
+fn sub(f: &mut fmt::Formatter<'_>, e: &Expr, parens: bool) -> fmt::Result {
+    if parens {
+        write!(f, "({e})")
+    } else {
+        write!(f, "{e}")
+    }
+}
+
+impl fmt::Display for Expr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Expr::Literal(l) => write!(f, "{l}"),
+            Expr::Column(name) => f.write_str(name),
+            Expr::Unary {
+                op: UnaryOp::Not,
+                expr,
+            } => {
+                f.write_str("NOT ")?;
+                sub(f, expr, expr.precedence() < NOT)
+            }
+            Expr::Unary {
+                op: UnaryOp::Neg,
+                expr,
+            } => {
+                // `-x` for a column; anything else in parentheses, so a number is not
+                // read back as a negative literal and `--` never appears (a comment).
+                f.write_str("-")?;
+                sub(f, expr, !matches!(**expr, Expr::Column(_)))
+            }
+            Expr::Binary { op, left, right } => {
+                let p = op.precedence();
+                // Left-associative: a left operand of equal strength needs no
+                // parentheses, a right one does. Comparisons do not chain at all.
+                let left_parens =
+                    left.precedence() < p || (op.is_comparison() && left.precedence() == p);
+                sub(f, left, left_parens)?;
+                write!(f, " {} ", op.as_str())?;
+                sub(f, right, right.precedence() <= p)
+            }
+            Expr::IsNull { expr, negated } => {
+                sub(f, expr, expr.precedence() <= COMPARISON)?;
+                f.write_str(if *negated { " IS NOT NULL" } else { " IS NULL" })
+            }
+        }
+    }
+}
+
+impl fmt::Display for Literal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Literal::Integer(n) => write!(f, "{n}"),
+            Literal::Text(s) => write!(f, "'{}'", s.replace('\'', "''")),
+            Literal::Boolean(true) => f.write_str("TRUE"),
+            Literal::Boolean(false) => f.write_str("FALSE"),
+            Literal::Null => f.write_str("NULL"),
+        }
+    }
+}
+
+impl fmt::Display for TypeName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            TypeName::Integer => "INTEGER",
+            TypeName::Text => "TEXT",
+            TypeName::Boolean => "BOOLEAN",
+        })
+    }
+}
+
+impl fmt::Display for ColumnDef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.name, self.data_type)?;
+        if self.not_null {
+            f.write_str(" NOT NULL")?;
+        }
+        if self.primary_key {
+            f.write_str(" PRIMARY KEY")?;
+        }
+        Ok(())
+    }
+}
+
+fn list<T: fmt::Display>(f: &mut fmt::Formatter<'_>, items: &[T]) -> fmt::Result {
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            f.write_str(", ")?;
+        }
+        write!(f, "{item}")?;
+    }
+    Ok(())
+}
+
+impl fmt::Display for SelectItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SelectItem::Wildcard => f.write_str("*"),
+            SelectItem::Expr { expr, alias: None } => write!(f, "{expr}"),
+            SelectItem::Expr {
+                expr,
+                alias: Some(alias),
+            } => write!(f, "{expr} AS {alias}"),
+        }
+    }
+}
+
+impl fmt::Display for OrderBy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.column)?;
+        if self.descending {
+            f.write_str(" DESC")?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for Select {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SELECT ")?;
+        list(f, &self.items)?;
+        write!(f, " FROM {}", self.from)?;
+        if let Some(filter) = &self.filter {
+            write!(f, " WHERE {filter}")?;
+        }
+        if !self.order_by.is_empty() {
+            f.write_str(" ORDER BY ")?;
+            list(f, &self.order_by)?;
+        }
+        if let Some(n) = self.limit {
+            write!(f, " LIMIT {n}")?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for Statement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Statement::CreateDatabase { name } => write!(f, "CREATE DATABASE {name}"),
+            Statement::CreateTable { name, columns } => {
+                write!(f, "CREATE TABLE {name} (")?;
+                list(f, columns)?;
+                f.write_str(")")
+            }
+            Statement::DropTable { name } => write!(f, "DROP TABLE {name}"),
+            Statement::Insert {
+                table,
+                columns,
+                rows,
+            } => {
+                write!(f, "INSERT INTO {table}")?;
+                if let Some(columns) = columns {
+                    f.write_str(" (")?;
+                    list(f, columns)?;
+                    f.write_str(")")?;
+                }
+                f.write_str(" VALUES ")?;
+                for (i, row) in rows.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    f.write_str("(")?;
+                    list(f, row)?;
+                    f.write_str(")")?;
+                }
+                Ok(())
+            }
+            Statement::Select(select) => write!(f, "{select}"),
+            Statement::Update {
+                table,
+                assignments,
+                filter,
+            } => {
+                write!(f, "UPDATE {table} SET ")?;
+                for (i, (column, value)) in assignments.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{column} = {value}")?;
+                }
+                if let Some(filter) = filter {
+                    write!(f, " WHERE {filter}")?;
+                }
+                Ok(())
+            }
+            Statement::Delete { table, filter } => {
+                write!(f, "DELETE FROM {table}")?;
+                if let Some(filter) = filter {
+                    write!(f, " WHERE {filter}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
