@@ -7,14 +7,20 @@
 //! or         := and (OR and)*
 //! and        := not (AND not)*
 //! not        := NOT not | comparison
-//! comparison := additive [(= | <> | < | <= | > | >=) additive | IS [NOT] NULL]
+//! comparison := additive [(= | <> | < | <= | > | >=) additive | IS [NOT] NULL
+//!                         | [NOT] IN ( select ) | [NOT] IN ( or (, or)* )]
 //! additive   := term ((+ | -) term)*
 //! term       := unary ((* | /) unary)*
 //! unary      := - unary | primary
-//! primary    := literal | column | call | ( or )
+//! primary    := literal | column | call | ( or ) | ( select ) | EXISTS ( select )
 //! column     := name [. name]
 //! call       := name ( * ) | name ( [or (, or)*] )
 //! ```
+//!
+//! Subqueries (Phase 4b part 3) are whole SELECTs in brackets. Their brackets count
+//! against the bracket limit with those around them, and a subquery adds its deepest
+//! expression to the depth of the tree it stands in, so the stack guards below hold
+//! across subqueries. At most `MAX_SUBQUERY_DEPTH` are nested.
 //!
 //! FROM (Phase 4b part 2):
 //!
@@ -32,12 +38,12 @@
 use rustdb_common::{Error, Result};
 
 use crate::ast::{
-    BinaryOp, CallArgs, ColumnDef, ColumnRef, Expr, FromClause, Join, JoinKind, Literal, OrderBy,
-    Select, SelectItem, Statement, TableRef, TypeName, UnaryOp,
+    BinaryOp, CallArgs, ColumnDef, ColumnRef, Expr, FromClause, InSet, InsertSource, Join,
+    JoinKind, Literal, OrderBy, Select, SelectItem, Statement, TableRef, TypeName, UnaryOp,
 };
 use crate::lexer::tokenize;
 use crate::token::{Keyword, Pos, Token, TokenKind};
-use crate::{MAX_BRACKET_DEPTH, MAX_EXPRESSION_DEPTH, MAX_JOIN_TABLES};
+use crate::{MAX_BRACKET_DEPTH, MAX_EXPRESSION_DEPTH, MAX_JOIN_TABLES, MAX_SUBQUERY_DEPTH};
 
 /// Parses one or more statements separated by `;`. The last `;` is optional.
 /// Empty statements (`;;`) are allowed and skipped; empty input gives no statements.
@@ -71,6 +77,8 @@ struct Parser {
     brackets: usize,
     /// NOT and minus signs the parser is inside of right now.
     unary_nesting: usize,
+    /// Subqueries the parser is inside of right now.
+    subqueries: usize,
 }
 
 impl Parser {
@@ -80,6 +88,7 @@ impl Parser {
             at: 0,
             brackets: 0,
             unary_nesting: 0,
+            subqueries: 0,
         })
     }
 
@@ -278,11 +287,20 @@ impl Parser {
         } else {
             None
         };
+        // INSERT ... SELECT (Phase 4b part 3, decision D7).
+        if self.at_keyword(Keyword::Select) {
+            let select = Box::new(self.select()?);
+            return Ok(Statement::Insert {
+                table,
+                columns,
+                source: InsertSource::Select(select),
+            });
+        }
         if !self.eat_keyword(Keyword::Values) {
             return Err(self.unexpected(if columns.is_none() {
-                "'(' or VALUES"
+                "'(', VALUES or SELECT"
             } else {
-                "VALUES"
+                "VALUES or SELECT"
             }));
         }
         let rows = self.comma_list(|p| {
@@ -294,7 +312,7 @@ impl Parser {
         Ok(Statement::Insert {
             table,
             columns,
-            rows,
+            source: InsertSource::Values(rows),
         })
     }
 
@@ -627,16 +645,90 @@ impl Parser {
                     negated,
                 },
             )?
+        } else if self.at_in() {
+            self.in_set(pos, left)?
         } else {
             return Ok(left);
         };
-        if self.comparison_op().is_some() || self.at_keyword(Keyword::Is) {
+        if self.comparison_op().is_some() || self.at_keyword(Keyword::Is) || self.at_in() {
             let pos = self.pos();
             return Err(Error::Syntax(format!(
                 "{pos}: comparisons cannot be chained; use AND, or parentheses"
             )));
         }
         Ok(node)
+    }
+
+    /// Whether `IN` or `NOT IN` comes next.
+    fn at_in(&self) -> bool {
+        self.at_keyword(Keyword::In)
+            || (self.at_keyword(Keyword::Not) && self.next_is(&TokenKind::Keyword(Keyword::In)))
+    }
+
+    /// `[NOT] IN ( select )` or `[NOT] IN ( or (, or)* )` after `left`, with the
+    /// parser at NOT or IN (at `pos`).
+    fn in_set(&mut self, pos: Pos, left: Node) -> Result<Node> {
+        let negated = self.eat_keyword(Keyword::Not);
+        self.expect_keyword(Keyword::In)?;
+        if !self.at(&TokenKind::LParen) {
+            return Err(self.unexpected("'(' after IN"));
+        }
+        let (set, set_depth) = if self.next_is(&TokenKind::Keyword(Keyword::Select)) {
+            let (select, depth) = self.subquery()?;
+            (InSet::Subquery(select), depth)
+        } else {
+            let open = self.pos();
+            self.advance();
+            self.enter_bracket(open)?;
+            let values = self.comma_list(Parser::or)?;
+            self.brackets -= 1;
+            self.expect(&TokenKind::RParen, "',' or ')'")?;
+            let depth = values.iter().map(|v| v.depth).max().unwrap_or(0);
+            (
+                InSet::List(values.into_iter().map(|v| v.expr).collect()),
+                depth,
+            )
+        };
+        node(
+            pos,
+            1 + left.depth.max(set_depth),
+            Expr::In {
+                expr: Box::new(left.expr),
+                set,
+                negated,
+            },
+        )
+    }
+
+    /// `( select )`, with the parser at `(` and SELECT next: the subquery and its
+    /// depth as a node (one level plus its deepest expression).
+    fn subquery(&mut self) -> Result<(Box<Select>, usize)> {
+        let open = self.pos();
+        self.advance();
+        self.enter_bracket(open)?;
+        self.subqueries += 1;
+        if self.subqueries > MAX_SUBQUERY_DEPTH {
+            return Err(Error::Syntax(format!(
+                "{open}: subqueries are nested too deeply (at most {MAX_SUBQUERY_DEPTH})"
+            )));
+        }
+        let select = self.select()?;
+        self.subqueries -= 1;
+        self.brackets -= 1;
+        self.expect(&TokenKind::RParen, "')' after the subquery")?;
+        let depth = 1 + select_depth(&select);
+        Ok((Box::new(select), depth))
+    }
+
+    /// Steps into a bracket at `pos`.
+    fn enter_bracket(&mut self, pos: Pos) -> Result<()> {
+        self.brackets += 1;
+        if self.brackets > MAX_BRACKET_DEPTH {
+            return Err(Error::Syntax(format!(
+                "{pos}: brackets are nested too deeply (at most {MAX_BRACKET_DEPTH})"
+            )));
+        }
+        Ok(())
     }
 
     fn comparison_op(&self) -> Option<BinaryOp> {
@@ -737,19 +829,29 @@ impl Parser {
                 table: None,
                 column: name,
             }),
+            TokenKind::LParen if self.next_is(&TokenKind::Keyword(Keyword::Select)) => {
+                let (select, depth) = self.subquery()?;
+                return node(token.pos, depth, Expr::Subquery(select));
+            }
             TokenKind::LParen => {
                 self.advance();
-                self.brackets += 1;
-                if self.brackets > MAX_BRACKET_DEPTH {
-                    return Err(Error::Syntax(format!(
-                        "{}: brackets are nested too deeply (at most {MAX_BRACKET_DEPTH})",
-                        token.pos
-                    )));
-                }
+                self.enter_bracket(token.pos)?;
                 let inner = self.or()?;
                 self.brackets -= 1;
                 self.expect(&TokenKind::RParen, "')'")?;
                 return Ok(inner);
+            }
+            TokenKind::Keyword(Keyword::Exists) => {
+                self.advance();
+                if !self.at(&TokenKind::LParen) {
+                    return Err(self.unexpected("'(' after EXISTS"));
+                }
+                if !self.next_is(&TokenKind::Keyword(Keyword::Select)) {
+                    self.advance();
+                    return Err(self.unexpected("SELECT (EXISTS takes a subquery)"));
+                }
+                let (select, depth) = self.subquery()?;
+                return node(token.pos, depth, Expr::Exists(select));
             }
             // NOT binds more loosely than comparisons and arithmetic, so it cannot
             // be their operand without brackets. Say so instead of "expected an
@@ -784,12 +886,7 @@ impl Parser {
     fn call(&mut self, name: String, pos: Pos) -> Result<Node> {
         self.advance(); // name
         self.advance(); // (
-        self.brackets += 1;
-        if self.brackets > MAX_BRACKET_DEPTH {
-            return Err(Error::Syntax(format!(
-                "{pos}: brackets are nested too deeply (at most {MAX_BRACKET_DEPTH})"
-            )));
-        }
+        self.enter_bracket(pos)?;
         let (args, depth) = if self.eat(&TokenKind::Star) {
             if !self.at(&TokenKind::RParen) {
                 return Err(self.unexpected("')' (* stands alone, as in COUNT(*))"));
@@ -831,6 +928,52 @@ impl Node {
     fn leaf(expr: Expr) -> Node {
         Node { expr, depth: 1 }
     }
+}
+
+/// The depth of `expr`'s tree, counted as the parser counts it (a subquery is one
+/// level plus its deepest expression). Only called on trees the parser has already
+/// checked, so the recursion is bounded by the depth limit.
+fn expr_depth(expr: &Expr) -> usize {
+    match expr {
+        Expr::Literal(_) | Expr::Column(_) => 1,
+        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } => 1 + expr_depth(expr),
+        Expr::Binary { left, right, .. } => 1 + expr_depth(left).max(expr_depth(right)),
+        Expr::Call { args, .. } => match args {
+            CallArgs::Star => 1,
+            CallArgs::List(args) => 1 + args.iter().map(expr_depth).max().unwrap_or(0),
+        },
+        Expr::Subquery(select) | Expr::Exists(select) => 1 + select_depth(select),
+        Expr::In { expr, set, .. } => {
+            let set = match set {
+                InSet::Subquery(select) => 1 + select_depth(select),
+                InSet::List(values) => values.iter().map(expr_depth).max().unwrap_or(0),
+            };
+            1 + expr_depth(expr).max(set)
+        }
+    }
+}
+
+/// The depth of the deepest expression in a SELECT (0 if it has none).
+fn select_depth(select: &Select) -> usize {
+    let items = select.items.iter().filter_map(|item| match item {
+        SelectItem::Expr { expr, .. } => Some(expr),
+        _ => None,
+    });
+    let ons = select
+        .from
+        .joins
+        .iter()
+        .filter_map(|join| match &join.kind {
+            JoinKind::Inner(on) | JoinKind::Left(on) => Some(on),
+            JoinKind::Cross => None,
+        });
+    items
+        .chain(ons)
+        .chain(select.filter.iter())
+        .chain(select.having.iter())
+        .map(expr_depth)
+        .max()
+        .unwrap_or(0)
 }
 
 fn too_deep(pos: Pos) -> Error {
@@ -996,7 +1139,7 @@ mod tests {
             Statement::Insert {
                 table: "t".into(),
                 columns: None,
-                rows: vec![
+                source: InsertSource::Values(vec![
                     vec![
                         int(1),
                         Expr::Literal(Literal::Text("a".into())),
@@ -1007,10 +1150,14 @@ mod tests {
                         Expr::Literal(Literal::Text("b".into())),
                         Expr::Literal(Literal::Boolean(true))
                     ],
-                ]
+                ])
             }
         );
-        let Statement::Insert { columns, rows, .. } = one("INSERT INTO t (b, a) VALUES (1 + 1, a)")
+        let Statement::Insert {
+            columns,
+            source: InsertSource::Values(rows),
+            ..
+        } = one("INSERT INTO t (b, a) VALUES (1 + 1, a)")
         else {
             panic!()
         };
@@ -1023,7 +1170,9 @@ mod tests {
         assert!(error("INSERT t VALUES (1)").contains("expected INTO"));
         assert!(error("INSERT INTO t (1)").contains("expected column name, found number 1"));
         assert!(error("INSERT INTO t VALUES ()").contains("expected an expression, found ')'"));
-        assert!(error("INSERT INTO t SELECT").contains("expected '(' or VALUES"));
+        assert!(error("INSERT INTO t VALUE (1)").contains("expected '(', VALUES or SELECT"));
+        assert!(error("INSERT INTO t (a) (1)").contains("expected VALUES or SELECT"));
+        assert!(error("INSERT INTO t SELECT").contains("expected an expression"));
     }
 
     #[test]

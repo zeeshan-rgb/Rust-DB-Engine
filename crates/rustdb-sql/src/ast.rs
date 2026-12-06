@@ -23,7 +23,7 @@ pub enum Statement {
         table: String,
         /// `None` when the statement lists no columns (all columns, in order).
         columns: Option<Vec<String>>,
-        rows: Vec<Vec<Expr>>,
+        source: InsertSource,
     },
     Select(Select),
     Update {
@@ -35,6 +35,15 @@ pub enum Statement {
         table: String,
         filter: Option<Expr>,
     },
+}
+
+/// Where INSERT's rows come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InsertSource {
+    /// `VALUES (...), (...)`.
+    Values(Vec<Vec<Expr>>),
+    /// `SELECT ...` (Phase 4b part 3, decision D7).
+    Select(Box<Select>),
 }
 
 /// A column in CREATE TABLE.
@@ -177,6 +186,25 @@ pub enum Expr {
         name: String,
         args: CallArgs,
     },
+    /// `(SELECT ...)` used as a value (Phase 4b part 3).
+    Subquery(Box<Select>),
+    /// `EXISTS (SELECT ...)`.
+    Exists(Box<Select>),
+    /// `expr IN (...)`, or `expr NOT IN (...)` when `negated`.
+    In {
+        expr: Box<Expr>,
+        set: InSet,
+        negated: bool,
+    },
+}
+
+/// What `IN` looks in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InSet {
+    /// `IN (SELECT ...)`.
+    Subquery(Box<Select>),
+    /// `IN (a, b, ...)`: at least one value.
+    List(Vec<Expr>),
 }
 
 /// The arguments of a function call.
@@ -267,7 +295,11 @@ impl Expr {
     /// Binding strength of the expression's outermost operator.
     pub fn precedence(&self) -> u8 {
         match self {
-            Expr::Literal(_) | Expr::Column(_) | Expr::Call { .. } => ATOM,
+            Expr::Literal(_)
+            | Expr::Column(_)
+            | Expr::Call { .. }
+            | Expr::Subquery(_)
+            | Expr::Exists(_) => ATOM,
             Expr::Unary {
                 op: UnaryOp::Not, ..
             } => NOT,
@@ -275,7 +307,7 @@ impl Expr {
                 op: UnaryOp::Neg, ..
             } => NEG,
             Expr::Binary { op, .. } => op.precedence(),
-            Expr::IsNull { .. } => COMPARISON,
+            Expr::IsNull { .. } | Expr::In { .. } => COMPARISON,
         }
     }
 }
@@ -348,6 +380,19 @@ impl fmt::Display for Expr {
                 match args {
                     CallArgs::Star => f.write_str("*")?,
                     CallArgs::List(args) => list(f, args)?,
+                }
+                f.write_str(")")
+            }
+            Expr::Subquery(select) => write!(f, "({select})"),
+            Expr::Exists(select) => write!(f, "EXISTS ({select})"),
+            Expr::In { expr, set, negated } => {
+                // Like IS NULL: the operand is bracketed when it is a comparison or
+                // weaker, since comparisons do not chain.
+                sub(f, expr, expr.precedence() <= COMPARISON)?;
+                f.write_str(if *negated { " NOT IN (" } else { " IN (" })?;
+                match set {
+                    InSet::Subquery(select) => write!(f, "{select}")?,
+                    InSet::List(values) => list(f, values)?,
                 }
                 f.write_str(")")
             }
@@ -503,7 +548,7 @@ impl fmt::Display for Statement {
             Statement::Insert {
                 table,
                 columns,
-                rows,
+                source,
             } => {
                 write!(f, "INSERT INTO {table}")?;
                 if let Some(columns) = columns {
@@ -511,16 +556,21 @@ impl fmt::Display for Statement {
                     list(f, columns)?;
                     f.write_str(")")?;
                 }
-                f.write_str(" VALUES ")?;
-                for (i, row) in rows.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(", ")?;
+                match source {
+                    InsertSource::Values(rows) => {
+                        f.write_str(" VALUES ")?;
+                        for (i, row) in rows.iter().enumerate() {
+                            if i > 0 {
+                                f.write_str(", ")?;
+                            }
+                            f.write_str("(")?;
+                            list(f, row)?;
+                            f.write_str(")")?;
+                        }
+                        Ok(())
                     }
-                    f.write_str("(")?;
-                    list(f, row)?;
-                    f.write_str(")")?;
+                    InsertSource::Select(select) => write!(f, " {select}"),
                 }
-                Ok(())
             }
             Statement::Select(select) => write!(f, "{select}"),
             Statement::Update {

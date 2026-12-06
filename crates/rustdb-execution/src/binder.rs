@@ -22,7 +22,9 @@ use std::collections::HashSet;
 
 use rustdb_catalog::{Column, DataType, Database, TableSchema, Value};
 use rustdb_common::{Error, Result};
-use rustdb_sql::{ast, BinaryOp, Literal, SelectItem, Statement, TypeName, UnaryOp};
+use rustdb_sql::{
+    ast, BinaryOp, InSet, InsertSource, Literal, SelectItem, Statement, TypeName, UnaryOp,
+};
 
 use crate::expr::BoundExpr;
 
@@ -230,8 +232,15 @@ pub fn bind(statement: &Statement, schemas: &dyn Schemas) -> Result<BoundStateme
         Statement::Insert {
             table: name,
             columns,
-            rows,
-        } => bind_insert(table(schemas, name)?, columns.as_deref(), rows),
+            source,
+        } => match source {
+            InsertSource::Values(rows) => {
+                bind_insert(table(schemas, name)?, columns.as_deref(), rows)
+            }
+            InsertSource::Select(_) => Err(Error::NotImplemented(
+                "INSERT ... SELECT (Phase 4b part 3, step 4)",
+            )),
+        },
         Statement::Select(select) => bind_select(schemas, select).map(BoundStatement::Select),
         Statement::Update {
             table: name,
@@ -589,6 +598,15 @@ fn has_call(expr: &ast::Expr) -> bool {
         ast::Expr::Literal(_) | ast::Expr::Column(_) => false,
         ast::Expr::Unary { expr, .. } | ast::Expr::IsNull { expr, .. } => has_call(expr),
         ast::Expr::Binary { left, right, .. } => has_call(left) || has_call(right),
+        // Aggregates inside a subquery are the subquery's own (Phase 4b part 3 §4.8).
+        ast::Expr::Subquery(_) | ast::Expr::Exists(_) => false,
+        ast::Expr::In { expr, set, .. } => {
+            has_call(expr)
+                || match set {
+                    InSet::Subquery(_) => false,
+                    InSet::List(values) => values.iter().any(has_call),
+                }
+        }
     }
 }
 
@@ -964,6 +982,20 @@ fn bind_in(expr: &ast::Expr, ctx: &mut Ctx) -> Result<(BoundExpr, Option<DataTyp
             Ok((bound, Some(want)))
         }
         ast::Expr::Call { name, args } => bind_call(expr, name, args, ctx),
+        ast::Expr::Subquery(_)
+        | ast::Expr::Exists(_)
+        | ast::Expr::In {
+            set: InSet::Subquery(_),
+            ..
+        } => Err(Error::NotImplemented(
+            "subqueries (Phase 4b part 3, step 3)",
+        )),
+        ast::Expr::In {
+            set: InSet::List(_),
+            ..
+        } => Err(Error::NotImplemented(
+            "IN (...) lists (Phase 4b part 3, step 3)",
+        )),
         ast::Expr::IsNull {
             expr: operand,
             negated,

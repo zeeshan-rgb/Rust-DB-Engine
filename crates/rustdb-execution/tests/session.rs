@@ -780,3 +780,43 @@ fn aliases_and_qualified_names_on_one_table() {
         assert_eq!(rows(&mut s, sql).len(), n, "{sql}");
     }
 }
+
+/// Phase 4b part 3, step 1: the new syntax parses, and the binder answers
+/// "not implemented yet" with the step that brings it, without changing anything.
+#[test]
+fn subqueries_parse_but_are_not_run_yet() {
+    let (_dir, mut s) = people();
+    let before = snapshot(&mut s);
+    for (sql, step) in [
+        (
+            "SELECT (SELECT age FROM people) FROM people",
+            "subqueries (Phase 4b part 3, step 3)",
+        ),
+        (
+            "SELECT * FROM people WHERE EXISTS (SELECT * FROM people)",
+            "subqueries (Phase 4b part 3, step 3)",
+        ),
+        (
+            "SELECT * FROM people WHERE id IN (SELECT id FROM people)",
+            "subqueries (Phase 4b part 3, step 3)",
+        ),
+        (
+            "DELETE FROM people WHERE id NOT IN (1, 2)",
+            "IN (...) lists (Phase 4b part 3, step 3)",
+        ),
+        (
+            "UPDATE people SET age = (SELECT age FROM people) WHERE id = 1",
+            "subqueries (Phase 4b part 3, step 3)",
+        ),
+        (
+            "INSERT INTO people SELECT * FROM people",
+            "INSERT ... SELECT (Phase 4b part 3, step 4)",
+        ),
+    ] {
+        match fails(&mut s, sql) {
+            Error::NotImplemented(what) => assert_eq!(what, step, "{sql}"),
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+    assert_eq!(snapshot(&mut s), before);
+}

@@ -691,7 +691,7 @@ fn random_table(rng: &mut Rng, name: &str) -> rustdb_sql::TableRef {
 }
 
 fn random_expr(rng: &mut Rng, depth: u32) -> Expr {
-    let pick = rng.below(if depth <= 1 { 5 } else { 11 });
+    let pick = rng.below(if depth <= 1 { 5 } else { 14 });
     match pick {
         0 => int(match rng.below(6) {
             0 => i64::MIN,
@@ -737,6 +737,23 @@ fn random_expr(rng: &mut Rng, depth: u32) -> Expr {
                 )
             },
         },
+        // Phase 4b part 3: subqueries, EXISTS and IN; a subquery's own expressions
+        // are shallower, so the nesting ends.
+        11 => Expr::Subquery(Box::new(random_select(rng, depth - 1))),
+        12 => Expr::Exists(Box::new(random_select(rng, depth - 1))),
+        13 => Expr::In {
+            expr: Box::new(random_expr(rng, depth - 1)),
+            set: if rng.below(2) == 0 {
+                rustdb_sql::InSet::Subquery(Box::new(random_select(rng, depth - 1)))
+            } else {
+                rustdb_sql::InSet::List(
+                    (0..1 + rng.below(3))
+                        .map(|_| random_expr(rng, depth - 1))
+                        .collect(),
+                )
+            },
+            negated: rng.below(2) == 0,
+        },
         _ => {
             const OPS: [BinaryOp; 12] = [
                 BinaryOp::Or,
@@ -761,25 +778,85 @@ fn random_expr(rng: &mut Rng, depth: u32) -> Expr {
     }
 }
 
+const NAMES: [&str; 5] = ["t", "a", "b", "integer", "x_1"];
+
+/// A random expression of 1 to `max_depth` levels.
+fn some_expr(rng: &mut Rng, max_depth: u32) -> Expr {
+    let depth = 1 + rng.below(max_depth as usize) as u32;
+    random_expr(rng, depth)
+}
+
+fn maybe_expr(rng: &mut Rng, max_depth: u32) -> Option<Expr> {
+    if rng.below(2) == 0 {
+        Some(some_expr(rng, max_depth))
+    } else {
+        None
+    }
+}
+
+/// A random SELECT whose expressions have at most `max_depth` levels.
+fn random_select(rng: &mut Rng, max_depth: u32) -> rustdb_sql::Select {
+    let table = NAMES[rng.below(NAMES.len())];
+    rustdb_sql::Select {
+        items: if rng.below(4) == 0 {
+            vec![rustdb_sql::SelectItem::Wildcard]
+        } else {
+            (0..1 + rng.below(3))
+                .map(|i| match rng.below(5) {
+                    0 => rustdb_sql::SelectItem::TableWildcard(NAMES[i].into()),
+                    _ => rustdb_sql::SelectItem::Expr {
+                        expr: some_expr(rng, max_depth),
+                        alias: if rng.below(2) == 0 {
+                            None
+                        } else {
+                            Some(format!("c{i}"))
+                        },
+                    },
+                })
+                .collect()
+        },
+        from: rustdb_sql::FromClause {
+            table: random_table(rng, table),
+            joins: (0..rng.below(4))
+                .map(|_| {
+                    let name = NAMES[rng.below(NAMES.len())];
+                    let joined = random_table(rng, name);
+                    let kind = match rng.below(3) {
+                        0 => rustdb_sql::JoinKind::Inner(some_expr(rng, max_depth)),
+                        1 => rustdb_sql::JoinKind::Left(some_expr(rng, max_depth)),
+                        _ => rustdb_sql::JoinKind::Cross,
+                    };
+                    rustdb_sql::Join {
+                        kind,
+                        table: joined,
+                    }
+                })
+                .collect(),
+        },
+        filter: maybe_expr(rng, max_depth),
+        group_by: (0..rng.below(3)).map(|_| random_column(rng)).collect(),
+        having: maybe_expr(rng, max_depth),
+        order_by: (0..rng.below(3))
+            .map(|_| rustdb_sql::OrderBy {
+                column: random_column(rng),
+                descending: rng.below(2) == 0,
+            })
+            .collect(),
+        limit: if rng.below(2) == 0 {
+            None
+        } else {
+            Some(rng.next())
+        },
+    }
+}
+
 /// Random whole statements: printing then parsing gives the same statement, and
 /// printing again gives the same text.
 #[test]
 fn random_statements_round_trip() {
     let mut rng = Rng(0x0dd_ba11_cafe_f00d);
-    let names = ["t", "a", "b", "integer", "x_1"];
     for _ in 0..2000 {
-        let table = names[rng.below(names.len())].to_string();
-        let mut e = |rng: &mut Rng| {
-            let depth = 1 + rng.below(5) as u32;
-            random_expr(rng, depth)
-        };
-        let filter = |rng: &mut Rng, e: &mut dyn FnMut(&mut Rng) -> Expr| {
-            if rng.below(2) == 0 {
-                Some(e(rng))
-            } else {
-                None
-            }
-        };
+        let table = NAMES[rng.below(NAMES.len())].to_string();
         let statement = match rng.below(4) {
             0 => Statement::Insert {
                 table,
@@ -788,71 +865,28 @@ fn random_statements_round_trip() {
                 } else {
                     Some(vec!["a".into(), "b".into()])
                 },
-                rows: (0..1 + rng.below(3))
-                    .map(|_| vec![e(&mut rng), e(&mut rng)])
-                    .collect(),
+                // Phase 4b part 3: INSERT ... SELECT a quarter of the time.
+                source: if rng.below(4) == 0 {
+                    rustdb_sql::InsertSource::Select(Box::new(random_select(&mut rng, 4)))
+                } else {
+                    rustdb_sql::InsertSource::Values(
+                        (0..1 + rng.below(3))
+                            .map(|_| vec![some_expr(&mut rng, 5), some_expr(&mut rng, 5)])
+                            .collect(),
+                    )
+                },
             },
-            1 => Statement::Select(rustdb_sql::Select {
-                items: if rng.below(4) == 0 {
-                    vec![rustdb_sql::SelectItem::Wildcard]
-                } else {
-                    (0..1 + rng.below(3))
-                        .map(|i| match rng.below(5) {
-                            0 => rustdb_sql::SelectItem::TableWildcard(names[i].into()),
-                            _ => rustdb_sql::SelectItem::Expr {
-                                expr: e(&mut rng),
-                                alias: if rng.below(2) == 0 {
-                                    None
-                                } else {
-                                    Some(format!("c{i}"))
-                                },
-                            },
-                        })
-                        .collect()
-                },
-                from: rustdb_sql::FromClause {
-                    table: random_table(&mut rng, &table),
-                    joins: (0..rng.below(4))
-                        .map(|_| {
-                            let name = names[rng.below(names.len())];
-                            let joined = random_table(&mut rng, name);
-                            let kind = match rng.below(3) {
-                                0 => rustdb_sql::JoinKind::Inner(e(&mut rng)),
-                                1 => rustdb_sql::JoinKind::Left(e(&mut rng)),
-                                _ => rustdb_sql::JoinKind::Cross,
-                            };
-                            rustdb_sql::Join {
-                                kind,
-                                table: joined,
-                            }
-                        })
-                        .collect(),
-                },
-                filter: filter(&mut rng, &mut e),
-                group_by: (0..rng.below(3)).map(|_| random_column(&mut rng)).collect(),
-                having: filter(&mut rng, &mut e),
-                order_by: (0..rng.below(3))
-                    .map(|_| rustdb_sql::OrderBy {
-                        column: random_column(&mut rng),
-                        descending: rng.below(2) == 0,
-                    })
-                    .collect(),
-                limit: if rng.below(2) == 0 {
-                    None
-                } else {
-                    Some(rng.next())
-                },
-            }),
+            1 => Statement::Select(random_select(&mut rng, 5)),
             2 => Statement::Update {
                 table,
                 assignments: (0..1 + rng.below(3))
-                    .map(|i| (names[i].into(), e(&mut rng)))
+                    .map(|i| (NAMES[i].into(), some_expr(&mut rng, 5)))
                     .collect(),
-                filter: filter(&mut rng, &mut e),
+                filter: maybe_expr(&mut rng, 5),
             },
             _ => Statement::Delete {
                 table,
-                filter: filter(&mut rng, &mut e),
+                filter: maybe_expr(&mut rng, 5),
             },
         };
         let printed = statement.to_string();

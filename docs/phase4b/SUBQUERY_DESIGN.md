@@ -1,6 +1,6 @@
 # Phase 4b, part 3 — Subqueries: Design Note
 
-Status: **draft**, waiting for the owner's decisions in §9.
+Status: **approved** by the owner on 2026-12-06: all eight recommendations in §9.
 
 Phase 4b adds SQL in three separately approved parts: (1) GROUP BY and aggregates
 (approved 2026-12-06), (2) JOIN (approved 2026-12-06), (3) subqueries. This note
@@ -197,7 +197,7 @@ refused by the checks changes nothing, as for every INSERT.
 - **Acceptance:** subquery queries over the CLI acceptance data, with results computed
   in Rust.
 
-## 9. Decisions (waiting for the owner)
+## 9. Decisions (approved 2026-12-06: all eight, as recommended)
 
 | # | Decision | Options | Recommendation |
 |---|----------|---------|----------------|
@@ -220,6 +220,27 @@ Each step is tested, pushed and CI-checked before the next, as in parts 1 and 2:
 
 1. `rustdb-sql`: `IN` and `EXISTS` keywords, the expression forms, INSERT ... SELECT,
    printer and parser, nesting limit; parser tests and the random round trip.
+
+   **As built (step 1):**
+
+   - Keywords `EXISTS` and `IN` (38 keywords in all).
+   - AST: `Expr::Subquery(Box<Select>)`, `Expr::Exists(Box<Select>)` and
+     `Expr::In { expr, set, negated }` with `InSet::{Subquery(Box<Select>), List(Vec<Expr>)}`.
+     `IN` binds like a comparison, so `a IN (1) = b` is a chained-comparison error.
+     `Statement::Insert` now has `source: InsertSource::{Values(rows), Select(Box<Select>)}`.
+   - The printer writes `(SELECT ...)`, `EXISTS (SELECT ...)` and `x [NOT] IN (...)`,
+     bracketing the left side when it binds no tighter than a comparison.
+   - `MAX_SUBQUERY_DEPTH` = 16: "subqueries are nested too deeply (at most 16)", at the
+     opening bracket. The expression depth and bracket limits are counted across
+     subqueries, so a deep subquery cannot get around them.
+   - Errors added: "'(' after EXISTS", "SELECT (EXISTS takes a subquery)", "')' after the
+     subquery", and INSERT now asks for "'(', VALUES or SELECT" / "VALUES or SELECT".
+   - The binder answers "not implemented yet" with the step that brings each form:
+     subqueries and IN lists step 3, INSERT ... SELECT step 4. Nothing is read or written.
+   - Tests: `rustdb-sql/tests/subquery_syntax.rs` (every form, precedence, printing,
+     errors, the limits on a 1 MiB stack), the random round trip now makes subqueries,
+     EXISTS, IN and INSERT ... SELECT, and `session.rs` checks the "not implemented yet"
+     answers leave the database unchanged.
 2. Evaluation context: `eval(row, env)` and operators taking `env`, with no change in
    behaviour (all existing tests pass unchanged). Done on its own so the refactor can
    be reviewed apart from new features.
