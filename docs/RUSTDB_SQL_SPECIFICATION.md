@@ -5,7 +5,7 @@ Status: **approved** (2026-12-06) with the Phase 4 design
 follow the Phase 4b design ([phase4b/GROUP_BY_DESIGN.md](phase4b/GROUP_BY_DESIGN.md)),
 whose decisions were approved 2026-12-06. Joins follow the Phase 4b part 2 design
 ([phase4b/JOIN_DESIGN.md](phase4b/JOIN_DESIGN.md)), decisions approved 2026-12-06;
-the built part awaits the owner's approval.
+the built part was approved 2026-12-06.
 
 ## Lexical rules
 

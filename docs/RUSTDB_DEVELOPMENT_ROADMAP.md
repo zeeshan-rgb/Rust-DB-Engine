@@ -149,7 +149,7 @@ subqueries.
 - [x] Part 2 step 5: script test 07_joins, model test with a second table and random
   joins, acceptance joins in a third process, SQL specification and README; parser
   fix for RIGHT/FULL/NATURAL/USING after an alias.
-- [ ] Part 2 approval (owner)
+- [x] Part 2 approval (owner), 2026-12-06 (built in b4b8b50 and earlier steps, CI green)
 - [ ] Part 3: subqueries
 
 ## First real milestone

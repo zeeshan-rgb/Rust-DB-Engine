@@ -1,6 +1,7 @@
 # Phase 4b, part 2 — JOIN: Design Note
 
 Status: **approved** by the owner on 2026-12-06: all eight recommendations in §9.
+Built in five steps, and part 2 **approved** by the owner on 2026-12-06.
 
 Phase 4b adds SQL in three separately approved parts: (1) GROUP BY and aggregates
 (approved 2026-12-06), (2) JOIN, (3) subqueries. This note covers part 2 only. It
