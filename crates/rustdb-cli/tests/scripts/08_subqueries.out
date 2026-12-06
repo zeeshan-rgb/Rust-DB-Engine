@@ -1,0 +1,102 @@
+created table customers
+4 rows affected
+created table orders
+5 rows affected
+id | amount
+---+-------
+10 |     50
+12 |     30
+13 |     99
+(3 rows)
+name | none
+-----+-----
+ada  | NULL
+(1 row)
+name | latest | n
+-----+--------+--
+ada  |     30 | 2
+bob  |     20 | 1
+cy   | NULL   | 0
+di   | NULL   | 0
+(4 rows)
+name
+----
+ada
+bob
+(2 rows)
+name
+----
+ada
+bob
+(2 rows)
+name
+----
+(0 rows)
+name
+----
+cy
+di
+(2 rows)
+name
+----
+cy
+di
+(2 rows)
+name | here | away
+-----+------+------
+ada  | TRUE | FALSE
+bob  | TRUE | TRUE
+cy   | NULL | NULL
+di   | TRUE | FALSE
+(4 rows)
+name
+----
+ada
+(1 row)
+customer | total
+---------+------
+       1 |    80
+NULL     |    99
+(2 rows)
+customer | who  | n
+---------+------+--
+NULL     | NULL | 1
+       1 | ada  | 2
+       2 | bob  | 1
+       9 | NULL | 1
+(4 rows)
+1 row affected
+1 row affected
+1 row affected
+name | vip   | id   | amount
+-----+-------+------+-------
+ada  | TRUE  |   10 |     50
+ada  | TRUE  |   12 |     30
+bob  | FALSE |   11 |    119
+cy   | FALSE | NULL | NULL
+di   | FALSE | NULL | NULL
+(5 rows)
+created table archive
+3 rows affected
+3 rows affected
+id  | customer | amount
+----+----------+-------
+ 10 |        1 |     50
+ 12 |        1 |     30
+ 13 | NULL     |     99
+110 | NULL     |     50
+112 | NULL     |     30
+113 | NULL     |     99
+(6 rows)
+error: invalid input: a subquery used as a value returned more than one row (line 54)
+error: invalid input: a subquery used as a value must select one column, this one selects 2 (line 55)
+error: invalid input: type error: cannot compare INTEGER with TEXT: customer is INTEGER, and the subquery selects TEXT, in customer IN (SELECT name FROM customers) (line 56)
+error: invalid input: type error: IN compares customer with values of one type, but 'two' is TEXT, not INTEGER, in customer IN (1, 'two') (line 57)
+error: invalid input: subqueries are not allowed in ON (line 58)
+error: invalid input: subqueries are not allowed in an aggregate's argument (line 59)
+error: invalid input: subqueries are not allowed in VALUES (INSERT ... SELECT copies rows from a query) (line 60)
+error: invalid input: column o.amount is not a GROUP BY column of the grouped query around this subquery, so the subquery cannot use it (line 61)
+error: invalid input: the SELECT gives 2 columns, but 3 columns are being filled (line 62)
+error: constraint violated: duplicate PRIMARY KEY archive.id = 10: another row already has it (line 63)
+error: invalid input: table orders has no column named name (line 64)
+error: syntax error at 65:66: expected ')' after the subquery, found ';'

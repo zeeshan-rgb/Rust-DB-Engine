@@ -1,6 +1,8 @@
 # Phase 4b, part 3 — Subqueries: Design Note
 
 Status: **approved** by the owner on 2026-12-06: all eight recommendations in §9.
+**Built** 2026-12-06 in steps 1–5 (each "As built" in §10); the built part waits for
+the owner's approval.
 
 Phase 4b adds SQL in three separately approved parts: (1) GROUP BY and aggregates
 (approved 2026-12-06), (2) JOIN (approved 2026-12-06), (3) subqueries. This note
@@ -317,3 +319,24 @@ Each step is tested, pushed and CI-checked before the next, as in parts 1 and 2:
      a correlated answer, or marking only the innermost query as correlated, each
      make these tests fail (checked by changing the code).
 5. Script, model and acceptance tests; specification and docs; owner approval.
+
+   **As built (step 5):**
+
+   - Script test `crates/rustdb-cli/tests/scripts/08_subqueries.sql` and its `.out`,
+     read line by line against the data: the §1 examples, the NOT IN surprise next to
+     NOT EXISTS, IN lists with NULL, two levels out, HAVING and grouped select lists,
+     UPDATE / DELETE reading the tables they change, INSERT ... SELECT from a table
+     into itself, and every error with its line.
+   - Model test (`tests/model.rs`): a family of eight conditions between `t` and `u`
+     (IN and NOT IN over `u`, correlated and not, on INTEGER and TEXT; EXISTS and NOT
+     EXISTS; a correlated MAX and COUNT; IN lists with NULLs; IN over `t` itself),
+     checked in SELECTs and in `UPDATE t SET c = (condition)` against the model's own
+     IN with SQL's NULL rules. 800 steps per seed (was 600) so every case still comes
+     up at least 3 times; two new counters show subqueries choose rows and set NULLs.
+     Changing the engine's IN to ignore a NULL in the set makes it fail.
+   - Acceptance test: a fourth `rustdb` process runs subqueries over the 3,000
+     customers and about 5,800 orders (NOT IN over all rows, a correlated NOT EXISTS
+     and two correlated scalars over 20 customers, a MAX subquery, IN over a grouped
+     subquery), results computed in Rust.
+   - The SQL specification has a "Subqueries and IN" section and the INSERT ...
+     SELECT grammar; the README lists subqueries.

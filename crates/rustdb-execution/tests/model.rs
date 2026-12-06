@@ -1,12 +1,14 @@
 //! Model test: random INSERT, UPDATE, DELETE and SELECT statements (also grouped:
-//! GROUP BY, aggregates, HAVING; and joined: INNER and LEFT joins of `t` with a second
-//! table `u`) run against the engine and against a plain in-memory model of the same
-//! tables, which must agree after every statement: same success or failure, same
-//! rows. The database is closed and reopened every few statements.
+//! GROUP BY, aggregates, HAVING; joined: INNER and LEFT joins of `t` with a second
+//! table `u`; and with subqueries: IN, NOT IN, EXISTS and scalar subqueries over `u`
+//! or `t` itself, correlated and not, and IN lists) run against the engine and against
+//! a plain in-memory model of the same tables, which must agree after every
+//! statement: same success or failure, same rows. The database is closed and reopened
+//! every few statements.
 //!
 //! The model is small and written separately from the engine: its own WHERE
 //! evaluation (three-valued), its own sort, its own key checks, its own grouping, its
-//! own nested-loop join.
+//! own nested-loop join, its own IN with SQL's NULL rules.
 
 use std::cmp::Ordering;
 use std::path::PathBuf;
@@ -202,7 +204,7 @@ struct Model {
     /// The next id for a new row of `u` (never reused, so inserts never clash).
     next_u: i64,
     /// How often each interesting case came up, to show the test reaches them.
-    seen: [u32; 8],
+    seen: [u32; 10],
 }
 
 /// One row of `u`. `k` takes values like `t.a`, `v` like `t.b`, so they match often.
@@ -261,6 +263,156 @@ impl On {
     }
 }
 
+/// A condition on a row of `t` that holds a subquery or an IN list (Phase 4b part 3).
+#[derive(Clone, Debug)]
+enum Cond {
+    /// `t.a [NOT] IN (SELECT k FROM u [WHERE id > n])`: not correlated.
+    AInU { negated: bool, above: Option<i64> },
+    /// `t.b [NOT] IN (SELECT v FROM u)`: not correlated, TEXT.
+    BInU { negated: bool },
+    /// `[NOT] EXISTS (SELECT 1 FROM u WHERE u.k = t.a)`: correlated.
+    Exists { negated: bool },
+    /// `t.a [NOT] IN (SELECT u.k FROM u WHERE u.v = t.b)`: correlated.
+    AInMatchingU { negated: bool },
+    /// `t.a < (SELECT MAX(u.k) FROM u WHERE u.v = t.b)`: correlated scalar.
+    ABelowMax,
+    /// `(SELECT COUNT(*) FROM u WHERE u.k = t.a) > 1`: correlated scalar, never NULL.
+    TwoMatches,
+    /// `t.a [NOT] IN (v, ...)`, with NULLs sometimes.
+    AInList {
+        negated: bool,
+        list: Vec<Option<i64>>,
+    },
+    /// `t.a [NOT] IN (SELECT s.a FROM t s WHERE s.c)`: reads `t` itself.
+    AInTrueT { negated: bool },
+}
+
+impl Cond {
+    fn random(rng: &mut Rng, next_u: i64) -> Cond {
+        let negated = rng.chance(50);
+        match rng.below(8) {
+            0 => Cond::AInU {
+                negated,
+                above: rng
+                    .chance(30)
+                    .then(|| rng.below(next_u.max(1) as u64) as i64),
+            },
+            1 => Cond::BInU { negated },
+            2 => Cond::Exists { negated },
+            3 => Cond::AInMatchingU { negated },
+            4 => Cond::ABelowMax,
+            5 => Cond::TwoMatches,
+            6 => Cond::AInList {
+                negated,
+                list: (0..1 + rng.below(4))
+                    .map(|_| (!rng.chance(20)).then(|| rng.below(40) as i64 - 20))
+                    .collect(),
+            },
+            _ => Cond::AInTrueT { negated },
+        }
+    }
+
+    fn sql(&self) -> String {
+        let not = |negated: &bool| if *negated { "NOT " } else { "" };
+        match self {
+            Cond::AInU { negated, above } => format!(
+                "t.a {}IN (SELECT k FROM u{})",
+                not(negated),
+                above.map_or(String::new(), |n| format!(" WHERE id > {n}"))
+            ),
+            Cond::BInU { negated } => format!("t.b {}IN (SELECT v FROM u)", not(negated)),
+            Cond::Exists { negated } => {
+                format!("{}EXISTS (SELECT 1 FROM u WHERE u.k = t.a)", not(negated))
+            }
+            Cond::AInMatchingU { negated } => {
+                format!("t.a {}IN (SELECT u.k FROM u WHERE u.v = t.b)", not(negated))
+            }
+            Cond::ABelowMax => "t.a < (SELECT MAX(u.k) FROM u WHERE u.v = t.b)".into(),
+            Cond::TwoMatches => "(SELECT COUNT(*) FROM u WHERE u.k = t.a) > 1".into(),
+            Cond::AInList { negated, list } => format!(
+                "t.a {}IN ({})",
+                not(negated),
+                list.iter()
+                    .map(|v| int_or_null(*v))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Cond::AInTrueT { negated } => {
+                format!("t.a {}IN (SELECT s.a FROM t s WHERE s.c)", not(negated))
+            }
+        }
+    }
+
+    /// SQL's three-valued result for row `row`, with `t` and `u` as they are now.
+    fn eval(&self, row: &Row, t: &[Row], u: &[URow]) -> Option<bool> {
+        match self {
+            Cond::AInU { negated, above } => {
+                let set: Vec<Option<i64>> = u
+                    .iter()
+                    .filter(|r| above.is_none_or(|n| r.id > n))
+                    .map(|r| r.k)
+                    .collect();
+                in_model(&row.a, &set, *negated)
+            }
+            Cond::BInU { negated } => {
+                let set: Vec<Option<String>> = u.iter().map(|r| r.v.clone()).collect();
+                in_model(&row.b, &set, *negated)
+            }
+            Cond::Exists { negated } => {
+                let found = u.iter().any(|r| r.k.is_some() && r.k == row.a);
+                Some(found != *negated)
+            }
+            Cond::AInMatchingU { negated } => {
+                let set: Vec<Option<i64>> = u
+                    .iter()
+                    .filter(|r| r.v.is_some() && r.v == row.b)
+                    .map(|r| r.k)
+                    .collect();
+                in_model(&row.a, &set, *negated)
+            }
+            Cond::ABelowMax => {
+                let max = u
+                    .iter()
+                    .filter(|r| r.v.is_some() && r.v == row.b)
+                    .filter_map(|r| r.k)
+                    .max();
+                row.a.zip(max).map(|(a, m)| a < m)
+            }
+            Cond::TwoMatches => {
+                let n = u.iter().filter(|r| r.k.is_some() && r.k == row.a).count();
+                Some(n > 1)
+            }
+            Cond::AInList { negated, list } => in_model(&row.a, list, *negated),
+            Cond::AInTrueT { negated } => {
+                let set: Vec<Option<i64>> = t
+                    .iter()
+                    .filter(|r| r.c == Some(true))
+                    .map(|r| r.a)
+                    .collect();
+                in_model(&row.a, &set, *negated)
+            }
+        }
+    }
+}
+
+/// `x [NOT] IN (set)` with SQL's NULL rules: TRUE if a value equals `x`; else FALSE
+/// for an empty set; else NULL if `x` or a value is NULL; else FALSE.
+fn in_model<T: PartialEq>(x: &Option<T>, set: &[Option<T>], negated: bool) -> Option<bool> {
+    let found = x
+        .as_ref()
+        .is_some_and(|x| set.iter().any(|v| v.as_ref() == Some(x)));
+    let result = if found {
+        Some(true)
+    } else if set.is_empty() {
+        Some(false)
+    } else if x.is_none() || set.iter().any(Option::is_none) {
+        None
+    } else {
+        Some(false)
+    };
+    result.map(|b| b != negated)
+}
+
 fn text_or_null(v: &Option<String>) -> String {
     v.as_ref()
         .map_or("NULL".into(), |v| format!("'{}'", v.replace('\'', "''")))
@@ -274,6 +426,8 @@ const DELETED_ROWS: usize = 4;
 const GROUPED_ROWS: usize = 5;
 const JOINED_ROWS: usize = 6;
 const PADDED_ROWS: usize = 7;
+const SUBQUERY_ROWS: usize = 8;
+const SUBQUERY_NULLS: usize = 9;
 
 /// How the engine's result compares with what the model expects.
 fn check_ok(result: &Result<StatementResult, Error>, sql: &str) -> StatementResult {
@@ -420,6 +574,61 @@ impl Model {
         }
         if padded && !actual.is_empty() {
             self.seen[PADDED_ROWS] += 1;
+        }
+    }
+
+    /// A SELECT of `t` whose WHERE holds a subquery or an IN list, and maybe a plain
+    /// condition too.
+    fn subquery_select(&mut self, rng: &mut Rng, s: &mut Session) {
+        let cond = Cond::random(rng, self.next_u);
+        let pred = rng.chance(40).then(|| Pred::random(rng, 1));
+        let mut sql = format!("SELECT t.id, t.a FROM t WHERE ({})", cond.sql());
+        if let Some(pred) = &pred {
+            sql.push_str(&format!(" AND ({})", pred.sql_in("t.")));
+        }
+        sql.push_str(" ORDER BY t.id");
+        let mut rows: Vec<&Row> = self
+            .rows
+            .iter()
+            .filter(|r| cond.eval(r, &self.rows, &self.u) == Some(true))
+            .filter(|r| pred.as_ref().is_none_or(|p| p.keeps(r)))
+            .collect();
+        rows.sort_by_key(|r| r.id);
+        let expected: Vec<Vec<String>> = rows
+            .iter()
+            .map(|r| vec![r.id.to_string(), int_or_null(r.a)])
+            .collect();
+        let actual = select_rows(s, &sql);
+        assert_eq!(actual, expected, "{sql}");
+        if !actual.is_empty() {
+            self.seen[SUBQUERY_ROWS] += 1;
+        }
+    }
+
+    /// `UPDATE t SET c = (condition)`: every new value is worked out from the table as
+    /// it was, also when the condition reads `t` itself.
+    fn subquery_update(&mut self, rng: &mut Rng, s: &mut Session) {
+        let cond = Cond::random(rng, self.next_u);
+        let pred = rng.chance(50).then(|| Pred::random(rng, 1));
+        let mut sql = format!("UPDATE t SET c = ({})", cond.sql());
+        if let Some(pred) = &pred {
+            sql.push_str(&format!(" WHERE {}", pred.sql()));
+        }
+        let old = self.rows.clone();
+        let mut count = 0;
+        let mut nulls = false;
+        for row in self.rows.iter_mut() {
+            if pred.as_ref().is_none_or(|p| p.keeps(row)) {
+                row.c = cond.eval(row, &old, &self.u);
+                nulls |= row.c.is_none();
+                count += 1;
+            }
+        }
+        let r = check_ok(&run(s, &sql), &sql);
+        assert_eq!(r, StatementResult::Affected { count }, "{sql}");
+        assert_eq!(select_all(s), self.sorted_by_id(), "{sql}");
+        if nulls {
+            self.seen[SUBQUERY_NULLS] += 1;
         }
     }
 
@@ -751,7 +960,7 @@ fn int_or_null(v: Option<i64>) -> String {
     v.map_or("NULL".into(), |v| v.to_string())
 }
 
-fn model_run(seed: u64, steps: usize) -> [u32; 8] {
+fn model_run(seed: u64, steps: usize) -> [u32; 10] {
     let dir = std::env::temp_dir().join(format!("rustdb-model-{}-{seed}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -773,17 +982,19 @@ fn model_run(seed: u64, steps: usize) -> [u32; 8] {
         rows: Vec::new(),
         u: Vec::new(),
         next_u: 0,
-        seen: [0; 8],
+        seen: [0; 10],
     };
     for step in 0..steps {
-        match rng.below(12) {
+        match rng.below(14) {
             0..=3 => model.insert(&mut rng, &mut s),
             4..=5 => model.update(&mut rng, &mut s),
             6 => model.delete(&mut rng, &mut s),
             7..=8 => model.select(&mut rng, &mut s),
             9 => model.group_select(&mut rng, &mut s),
             10 => model.change_u(&mut rng, &mut s),
-            _ => model.join_select(&mut rng, &mut s),
+            11 => model.join_select(&mut rng, &mut s),
+            12 => model.subquery_select(&mut rng, &mut s),
+            _ => model.subquery_update(&mut rng, &mut s),
         }
         if step % 50 == 49 {
             // Restart: everything must come back from the file.
@@ -812,12 +1023,12 @@ fn model_run(seed: u64, steps: usize) -> [u32; 8] {
 #[test]
 fn engine_agrees_with_the_model() {
     for seed in [1, 2, 3, 0x5eed, 0xdead_beef] {
-        let seen = model_run(seed, 600);
+        let seen = model_run(seed, 800);
         assert!(
             seen.iter().all(|&n| n >= 3),
             "seed {seed} rarely reached some cases (refused insert, refused update, \
              moved key, selected rows, deleted rows, grouped rows, joined rows, padded \
-             rows): {seen:?}"
+             rows, rows chosen by a subquery, NULLs set by a subquery): {seen:?}"
         );
     }
 }

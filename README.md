@@ -6,11 +6,13 @@ SQL engine, indexes and transactions.
 [![CI](https://github.com/zeeshan-rgb/Rust-DB-Engine/actions/workflows/ci.yml/badge.svg)](https://github.com/zeeshan-rgb/Rust-DB-Engine/actions/workflows/ci.yml)
 
 Status: **Phase 4 (SQL engine) and Phase 4b parts 1 (GROUP BY and aggregates) and 2
-(joins) complete**. RustDB stores tables and rows in
+(joins) complete; part 3 (subqueries) built, waiting for the owner's approval**.
+RustDB stores tables and rows in
 its own file format, keeps them across restarts and detects damage, and runs SQL
-(CREATE/DROP TABLE, INSERT, SELECT with INNER/LEFT/CROSS joins, WHERE, GROUP BY,
-HAVING, COUNT/SUM/MIN/MAX, ORDER BY and LIMIT, UPDATE, DELETE) from the `rustdb sql`
-shell. There are no indexes (Phase 5) and no crash
+(CREATE/DROP TABLE, INSERT ... VALUES and INSERT ... SELECT, SELECT with
+INNER/LEFT/CROSS joins, WHERE, GROUP BY, HAVING, COUNT/SUM/MIN/MAX, ORDER BY and
+LIMIT, subqueries with IN, EXISTS and as values, IN lists, UPDATE, DELETE) from the
+`rustdb sql` shell. There are no indexes (Phase 5) and no crash
 atomicity or transactions yet (Phases 6 and 7). The SQL supported is in
 [docs/RUSTDB_SQL_SPECIFICATION.md](docs/RUSTDB_SQL_SPECIFICATION.md).
 

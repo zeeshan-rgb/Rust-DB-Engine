@@ -1,7 +1,8 @@
 //! Phase 4 acceptance test, through the real `rustdb` program: one run pipes a script
 //! that creates tables, inserts thousands of rows, selects, updates and deletes; a
 //! second run (a new process on the same file) checks everything again, and runs
-//! grouped queries (Phase 4b); a third runs joins (Phase 4b part 2); then
+//! grouped queries (Phase 4b); a third runs joins (Phase 4b part 2); a fourth runs
+//! subqueries (Phase 4b part 3); then
 //! `rustdb check` checks the file. The expected results are computed here, in Rust,
 //! from a plain model of the data.
 //!
@@ -345,6 +346,74 @@ fn thousands_of_rows_survive_a_new_process() {
     assert_eq!(run.stderr, "");
     assert!(run.ok);
     assert_eq!(run.stdout, joined);
+
+    // Phase 4b part 3: subqueries, in a fourth process, computed here from the model.
+    // Not correlated: run once, over all the rows. Correlated: run for 20 customers
+    // only (AND stops before the subquery for the others), as each run reads the
+    // orders table again. Customers above 2900 lost their orders above.
+    let script = "SELECT COUNT(*) FROM customers WHERE id NOT IN (SELECT customer FROM orders);\n\
+                  SELECT COUNT(*) FROM customers c WHERE c.id > 2890 AND c.id <= 2910 AND NOT EXISTS \
+                  (SELECT 1 FROM orders o WHERE o.customer = c.id);\n\
+                  SELECT id, amount FROM orders WHERE amount = (SELECT MAX(amount) FROM orders) \
+                  ORDER BY id;\n\
+                  SELECT c.id, (SELECT COUNT(*) FROM orders o WHERE o.customer = c.id) AS n, \
+                  (SELECT MAX(o.amount) FROM orders o WHERE o.customer = c.id) AS top \
+                  FROM customers c WHERE c.id <= 20 ORDER BY c.id;\n\
+                  SELECT COUNT(*) FROM customers WHERE vip AND id IN \
+                  (SELECT customer FROM orders GROUP BY customer HAVING SUM(amount) > 1500);\n";
+    let orders_of = |id: i64| os.iter().filter(move |o| o.customer == id);
+    let mut subqueries = rows_result(&["COUNT(*)"], vec![vec![Value::Integer(without as i64)]]);
+    let first_without = cs
+        .iter()
+        .filter(|c| c.id > 2890 && c.id <= 2910 && orders_of(c.id).next().is_none())
+        .count();
+    subqueries += &rows_result(
+        &["COUNT(*)"],
+        vec![vec![Value::Integer(first_without as i64)]],
+    );
+    let max = os.iter().map(|o| o.amount).max().unwrap();
+    let mut largest: Vec<&Order> = os.iter().filter(|o| o.amount == max).collect();
+    largest.sort_by_key(|o| o.id);
+    subqueries += &rows_result(
+        &["id", "amount"],
+        largest
+            .iter()
+            .map(|o| vec![Value::Integer(o.id), Value::Integer(o.amount)])
+            .collect(),
+    );
+    subqueries += &rows_result(
+        &["id", "n", "top"],
+        cs.iter()
+            .filter(|c| c.id <= 20)
+            .map(|c| {
+                vec![
+                    Value::Integer(c.id),
+                    Value::Integer(orders_of(c.id).count() as i64),
+                    orders_of(c.id)
+                        .map(|o| o.amount)
+                        .max()
+                        .map_or(Value::Null, Value::Integer),
+                ]
+            })
+            .collect(),
+    );
+    let mut totals: BTreeMap<i64, i64> = BTreeMap::new();
+    for o in &os {
+        *totals.entry(o.customer).or_default() += o.amount;
+    }
+    let big_vips = cs
+        .iter()
+        .filter(|c| c.vip && totals.get(&c.id).is_some_and(|&t| t > 1500))
+        .count();
+    subqueries += &rows_result(&["COUNT(*)"], vec![vec![Value::Integer(big_vips as i64)]]);
+    assert!(
+        first_without > 0 && big_vips > 0 && largest.len() > 1,
+        "the data reaches every case"
+    );
+    let run = rustdb(&["sql", "shop.rdb"], &dir, script.as_bytes());
+    assert_eq!(run.stderr, "");
+    assert!(run.ok);
+    assert_eq!(run.stdout, subqueries);
 
     // The file is sound.
     let run = rustdb(&["check", "shop.rdb"], &dir, b"");

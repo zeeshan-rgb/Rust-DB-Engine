@@ -5,7 +5,9 @@ Status: **approved** (2026-12-06) with the Phase 4 design
 follow the Phase 4b design ([phase4b/GROUP_BY_DESIGN.md](phase4b/GROUP_BY_DESIGN.md)),
 whose decisions were approved 2026-12-06. Joins follow the Phase 4b part 2 design
 ([phase4b/JOIN_DESIGN.md](phase4b/JOIN_DESIGN.md)), decisions approved 2026-12-06;
-the built part was approved 2026-12-06.
+the built part was approved 2026-12-06. Subqueries and IN follow the Phase 4b part 3
+design ([phase4b/SUBQUERY_DESIGN.md](phase4b/SUBQUERY_DESIGN.md)), decisions approved
+2026-12-06; the built part waits for the owner's approval.
 
 ## Lexical rules
 
@@ -27,6 +29,7 @@ No implicit conversions: `'5' = 5` is a type error.
     CREATE TABLE name (col type [NOT NULL] [PRIMARY KEY], ...);
     DROP TABLE name;
     INSERT INTO name [(col, ...)] VALUES (expr, ...), ...;
+    INSERT INTO name [(col, ...)] SELECT ...;
     SELECT * | t.* | expr [AS alias], ... FROM from [WHERE expr]
         [GROUP BY col, ...] [HAVING expr]
         [ORDER BY col [ASC|DESC], ...] [LIMIT n];
@@ -40,7 +43,11 @@ No implicit conversions: `'5' = 5` is a type error.
     UPDATE name SET col = expr, ... [WHERE expr];
     DELETE FROM name [WHERE expr];
 
-- INSERT: unlisted columns get NULL. VALUES expressions cannot refer to columns.
+- INSERT: unlisted columns get NULL. VALUES expressions cannot refer to columns and
+  cannot hold subqueries. INSERT ... SELECT takes one selected column per column
+  filled, of the column's type; it reads every row of the SELECT before writing any
+  (so `INSERT INTO t SELECT ... FROM t` copies each row once), and its rows are
+  checked like VALUES rows: a refused row changes nothing.
 - SELECT list: `*`, or expressions with an optional `AS alias`. Without an alias, a column
   is named after itself and any other expression after its SQL text.
 - ORDER BY may name any column of the table, including one not selected, or an `AS`
@@ -108,13 +115,58 @@ Function names are not reserved words.
   it may depend on this choice. Without indexes (Phase 5) a joined table must fit in
   memory.
 
+## Subqueries and IN
+
+    SELECT name FROM customers WHERE id IN (SELECT customer FROM orders);
+    SELECT c.name FROM customers c
+    WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer = c.id);
+    SELECT id FROM orders WHERE amount > (SELECT MAX(amount) FROM orders WHERE customer = 2);
+    SELECT name FROM customers WHERE city IN ('oslo', 'lima');
+
+- **Forms:** `(SELECT ...)` used as a value; `EXISTS (SELECT ...)`; `x [NOT] IN
+  (SELECT ...)`; `x [NOT] IN (v, ...)`. A subquery is a full SELECT (joins, WHERE,
+  GROUP BY, HAVING, ORDER BY, LIMIT). Not supported: `ANY`, `ALL`, `SOME`, subqueries
+  in FROM, and row values such as `(a, b) IN (...)`.
+- **Where:** in WHERE, HAVING and the select list (also inside another subquery), in
+  UPDATE's SET and WHERE, and in DELETE's WHERE. Not in ON, VALUES or an aggregate's
+  argument. IN lists are allowed wherever expressions are.
+- **Names:** a subquery's own FROM comes first. An unqualified name is always a column
+  of the subquery's own tables. A column of a query around it must be qualified with
+  that query's table name or alias (`o.customer = c.id`); such a subquery is
+  *correlated*. In the select list or HAVING of a grouped query, a subquery may use only
+  that query's GROUP BY columns.
+- **Shape and types:** a subquery used as a value or with IN must select exactly one
+  column, and with IN its type must be `x`'s. EXISTS may select anything. IN list
+  values must all have `x`'s type (NULL fits any). EXISTS and IN are BOOLEAN; a value
+  subquery has its column's type.
+- **Values:** a subquery used as a value gives NULL for no rows, and is an error for
+  more than one ("a subquery used as a value returned more than one row"). EXISTS is
+  TRUE or FALSE, never NULL. `x IN (set)` is TRUE if a value in the set equals `x`;
+  otherwise NULL if `x` is NULL or the set holds a NULL; otherwise FALSE. An empty
+  set gives FALSE, even for a NULL `x`. `x NOT IN (set)` is `NOT (x IN (set))`.
+- **The NOT IN surprise:** when the set holds a NULL, NOT IN is never TRUE, so `WHERE
+  id NOT IN (SELECT customer FROM orders)` keeps no row if any order has a NULL
+  customer. This is standard SQL. `NOT EXISTS (... WHERE o.customer = c.id)` keeps the
+  rows you would expect.
+- **When they run:** a subquery that is not correlated runs at most once per
+  statement, the first time it is needed. A correlated one runs again for each row of
+  the query around it, and without indexes (Phase 5) each run reads its tables again,
+  so a correlated subquery over two large tables is slow; rewriting such queries as
+  joins is the optimizer's job (Phase 8). EXISTS stops at the first row, and a value
+  subquery at the second. IN list values are evaluated left to right until one
+  matches.
+- **UPDATE, DELETE and INSERT ... SELECT** run all their subqueries before writing, so
+  they see the tables as they were before the statement, even the table being changed.
+- **Limits:** subqueries can be nested at most 16 deep. The expression depth and
+  bracket limits below count across subqueries.
+
 ## Expressions
 
 Literals, column names (`name` or `t.name`), `= <> != < <= > >=`, `AND OR NOT`, `IS NULL`, `IS NOT NULL`,
-`+ - * /` on integers, unary `-`, parentheses.
+`[NOT] IN`, `EXISTS`, subqueries, `+ - * /` on integers, unary `-`, parentheses.
 
-Precedence, lowest first: `OR`; `AND`; `NOT`; comparisons and `IS [NOT] NULL` (not
-chained); `+ -`; `* /`; unary `-`.
+Precedence, lowest first: `OR`; `AND`; `NOT`; comparisons, `IS [NOT] NULL` and `[NOT]
+IN` (not chained); `+ -`; `* /`; unary `-`.
 
 - Because `NOT` is weaker than comparisons and arithmetic, it needs brackets as their
   operand: `a = (NOT b)`, not `a = NOT b`.
@@ -129,6 +181,7 @@ Types are checked before a statement runs:
 - comparisons need equal types;
 - `AND OR NOT` need BOOLEAN;
 - WHERE, HAVING and ON must be BOOLEAN;
+- `IN` needs one type on both sides;
 - NULL fits any type.
 
 **Values:**
@@ -170,4 +223,4 @@ that file already exists. It does not switch to the new database; the shell comm
 ## Later additions
 
 Phase 4b, each designed and approved separately: GROUP BY and aggregates (above),
-joins (above), then subqueries.
+joins (above), and subqueries (above).
