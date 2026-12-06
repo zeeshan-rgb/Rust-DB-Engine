@@ -1,0 +1,336 @@
+# Phase 5 — Indexes: Design Note
+
+Status: **draft**, waiting for the owner's decisions in §12. No index code exists yet.
+
+Phase 5 adds B+Tree indexes, our own implementation on top of the Phase 2 storage
+engine. It keeps every earlier rule: each page change goes through the BufferPool,
+statements are checked before they write, NULLs follow SQL's three-valued logic, and no
+crash or transaction guarantee is claimed before Phase 6. An index is a second copy of
+some of a table's data. After a crash (before Phase 6), the index and its table can
+disagree. §10 says how that is found and repaired.
+
+## 1. Goal
+
+```sql
+-- Every table with a PRIMARY KEY gets an index on it automatically.
+CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT NOT NULL, city TEXT);
+CREATE TABLE orders (id INTEGER PRIMARY KEY, customer INTEGER, amount INTEGER);
+
+-- Secondary indexes, unique or not, on one or more columns.
+CREATE INDEX orders_customer ON orders (customer);
+CREATE UNIQUE INDEX customers_name_city ON customers (name, city);
+DROP INDEX customers_name_city;
+
+-- These now read a few pages instead of the whole table:
+SELECT * FROM customers WHERE id = 42;
+SELECT id, amount FROM orders WHERE customer = 7 AND amount >= 100;
+DELETE FROM orders WHERE id < 1000;
+SELECT c.name FROM customers c
+WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer = c.id);  -- one lookup per customer
+
+-- And show it (D9):
+EXPLAIN SELECT * FROM orders WHERE customer = 7;
+--   Filter (#1 = 7)
+--     IndexScan orders using orders_customer (customer = 7)
+```
+
+Today a PRIMARY KEY check reads the whole table, so each INSERT costs one table scan.
+Loading n keyed rows costs O(n²), and a correlated subquery over two tables of n rows
+costs n full scans. After Phase 5, both become O(log n) per row.
+
+**Not in Phase 5:** choosing between plans by cost (Phase 8). Also left for Phase 8:
+using indexes for joins, ORDER BY and `IN (...)` lists; statistics; and covering
+(index-only) scans. Crash safety of index changes waits for Phase 6. Indexes on
+expressions and partial indexes are not planned yet.
+
+## 2. What changes, crate by crate
+
+| Crate | Change |
+|-------|--------|
+| `rustdb-index` (new, as planned in RUSTDB_ARCHITECTURE.md) | Key encoding (§4), node pages (§5), the B+Tree: search, insert, delete, range cursor, structure check (§6). It knows pages and byte keys, nothing about tables or SQL. |
+| `rustdb-storage` | Page type 5 `Index`. Format version 2, and reading version 1 only for the upgrade (§8). |
+| `rustdb-catalog` | Index records in the catalog (§7). `Database` keeps every index up to date on insert, update and delete, checks unique indexes before writing, creates the PRIMARY KEY index, and has `create_index`, `drop_index`, `reindex` and `index_scan`. `find_by_primary_key` uses the index. `check_tables` checks indexes too. |
+| `rustdb-sql` | `CREATE [UNIQUE] INDEX`, `DROP INDEX`, `REINDEX`, `EXPLAIN`. |
+| `rustdb-execution` | Index choice in the planner (§9), an `IndexScan` operator, and unique checks through indexes instead of collecting every key of the table. |
+| `rustdb-cli` | `rustdb upgrade FILE` (§8). `.schema` shows indexes; `rustdb check` reports them. |
+
+## 3. SQL
+
+    CREATE [UNIQUE] INDEX name ON table (col, ...);
+    DROP INDEX name;
+    REINDEX table;            -- D11: rebuild every index of the table from its rows
+    EXPLAIN statement;        -- D9: print the plan instead of running it
+
+- **Names:** index names follow the table-name rules (lowercase, 1–63 bytes). They are
+  unique among indexes in the database, and may equal a table name.
+- **Columns:** 1 to 16 columns, each named at most once, in the order given. The order
+  matters: an index on `(a, b)` helps `WHERE a = 1` and `WHERE a = 1 AND b > 2`, but
+  not `WHERE b = 2`.
+- **PRIMARY KEY:** the table's PRIMARY KEY gets a unique index named `<table>_pkey`.
+  It is created with the table and dropped with it. `DROP INDEX` refuses it. If that
+  name is already taken by another index, CREATE TABLE is refused.
+- **CREATE INDEX on a table with rows** reads every row and builds the index. A UNIQUE
+  index is refused if two rows already have the same key: "cannot create unique index
+  x: rows 3:1:1 and 9:4:1 both have (name, city) = ('ada', 'oslo')". A refused
+  CREATE INDEX leaves nothing behind (its pages are freed). Before Phase 6, a crash
+  part way can still leave unreachable pages behind.
+- **DROP TABLE** drops the table's indexes and frees their pages.
+- **UNIQUE:** a unique index refuses a second row with the same key. Rows whose key
+  holds a NULL in any column are never duplicates (D5). The error has the same form as
+  the PRIMARY KEY error: "constraint violated: duplicate key in unique index x: (name,
+  city) = ('ada', 'oslo'): another row already has it".
+
+## 4. Key encoding (D3)
+
+Each indexed value is turned into bytes whose plain byte order (memcmp) is the SQL
+sort order. A composite key is the encodings of its columns placed one after another.
+
+| Value | Bytes |
+|-------|-------|
+| NULL | `00` |
+| BOOLEAN | `01`, then `00` for FALSE or `01` for TRUE |
+| INTEGER | `01`, then 8 bytes big-endian with the sign bit flipped (so −1 < 0 < 1 as bytes) |
+| TEXT | `01`, then the UTF-8 bytes, with each `00` written as `00 FF`, then the end mark `00 00` |
+
+- NULL sorts before every value, as in `ORDER BY ... ASC` today.
+- TEXT compares byte by byte, like the engine's own comparison (`expr::compare`
+  compares UTF-8 bytes). An index scan and a table scan therefore agree on the order.
+- Every encoding shows where it ends. So `encode(a) ‖ x` never sorts in between two
+  other keys by accident, and a key followed by a row id (§5) sorts as key first.
+- A column's type is fixed in the catalog, so the bytes never mix types.
+- **Size (D6):** an encoded key can be at most **990 bytes**: about 980 bytes of TEXT
+  in a one-column index. A longer key is refused with a clear error, at INSERT and
+  UPDATE (before writing) or at CREATE INDEX. The limit makes sure four entries
+  always fit on one node page, which splitting needs.
+
+A test checks the encoding against `expr::compare` for random value pairs and for
+the edge cases: `i64::MIN`, `i64::MAX`, empty text, text holding `\0`, and one text
+that is a prefix of another.
+
+## 5. Index pages (page type 5)
+
+Each B+Tree node is one page of the new type 5, `Index`. Its content (4072 bytes)
+starts with a 16-byte node header:
+
+| offset | size | field |
+|--------|------|-------|
+| 0 | 1 | kind: 1 leaf, 2 internal |
+| 1 | 1 | reserved, zero |
+| 2 | 2 | entry count |
+| 4 | 4 | owner: the index id |
+| 8 | 4 | leaf: next leaf (0 = last). Internal: the leftmost child |
+| 12 | 2 | data start: lowest offset used by entry data |
+| 14 | 2 | level: 0 for leaves, the parent's level is one more than its children's |
+| 16 | 2×n | offsets of the entries, sorted by key |
+
+Entries grow backward from the end of the content, as in the slotted page:
+
+- **Leaf entry:** `u16 length ‖ key bytes ‖ row id` (page u32, slot u16, generation
+  u32, all big-endian; 10 bytes).
+- **Internal entry:** `u16 length ‖ separator ‖ child u32`. The child holds the keys
+  at or above the separator, and below the next separator.
+
+**Every entry is unique (D4).** Each leaf entry is `key ‖ row id`, so a non-unique
+index never holds two equal entries, and deleting one row's entry finds exactly that
+entry. Separators are copies of full leaf entries, so they are unique too.
+
+**The root page never moves.** When the root splits, its entries move to two new pages
+and the root becomes their parent. So the catalog stores the root once and never
+rewrites it, and the tree's height grows by one.
+
+**Every read checks the node:** the page type and owner, the kind and the level, that
+the entries are sorted and inside the page, and that the lengths add up. A failure is
+`Corrupt`, naming the page.
+
+## 6. The B+Tree (crate `rustdb-index`)
+
+- **Search:** go down from the root, choosing the child by binary search on the
+  separators. Then binary search within the leaf.
+- **Range cursor:** start at the first entry ≥ the lower bound, follow `next leaf`,
+  and stop after the upper bound. Like the table cursor, it holds no page between
+  calls. It keeps the last entry it returned and finds its place again from that key
+  each time, so it stays correct while the tree changes. Statements that write still
+  collect their rows before writing, as now.
+- **Insert:** go down, remembering the path. Put the entry in the leaf. A full leaf
+  splits in the middle by bytes, not by count, and the separator goes up to the
+  parent; this may repeat up to the root.
+- **Delete (D7):** remove the entry. Nodes are **not merged or rebalanced**. A leaf
+  that becomes empty stays in the tree and takes later keys in its range. The tree
+  never gets shorter. `REINDEX` builds it again compactly.
+- **Build:** CREATE INDEX and REINDEX sort all entries, then fill leaves to about 90%
+  from left to right and build the levels above. This is faster than one insert per
+  row, and the result is compact.
+- **Free all:** `drop` frees every page of the tree.
+- **Check:** walk the whole tree. All leaves are at the same depth, levels go down by
+  one at each step, every node's keys lie between its separators, the leaf chain
+  visits the leaves in key order, no page appears twice, and every page has the right
+  owner.
+
+## 7. Catalog (format version 2)
+
+Index definitions are catalog records in the same Metadata chain as tables. A table
+record starts with its table id, which is never 0. An index record starts with
+**`u32 0`**, so a loader can tell them apart without changing the table record:
+
+| field | size |
+|-------|------|
+| marker | u32, 0 |
+| index id | u32, never 0. Taken from the same counter as table ids, so a page's owner says which table or index it belongs to |
+| table id | u32 |
+| root page | u32 |
+| flags | u8: bit 0 UNIQUE, bit 1 PRIMARY KEY index, other bits zero |
+| index name | u16 length + bytes |
+| column count | u8, 1 to 16 |
+| columns | u8 each: the column's position in the table |
+
+When the catalog loads, it refuses: an index of an unknown table, a column position
+past the table's columns, a column listed twice, a root outside the file, duplicate
+index names or ids, a PRIMARY KEY table with no PRIMARY KEY index, and a PRIMARY KEY
+index whose column is not the key.
+
+## 8. File format version 2 and upgrade (D10)
+
+The new page type and the catalog's index records are things a version 1 program
+would misread: it would report the index pages as damage. So the format version goes
+up to **2**. Version 2 is what Phase 5 writes. The redo-only log planned for Phase 6
+will be version 3. PHASE6_RECOVERY_COMPATIBILITY.md and STORAGE_FORMAT §5 will be
+corrected to say so.
+
+Recommended upgrade: an explicit command.
+
+    rustdb upgrade shop.rdb
+    upgraded shop.rdb from format 1 to 2: built 3 PRIMARY KEY indexes (15,220 rows)
+
+- Opening a version 1 file in any other way is refused, and nothing is written: "shop.rdb
+  uses file format 1; run `rustdb upgrade shop.rdb` to convert it to format 2".
+- The upgrade checks the whole file first (`check_tables`). It then builds every
+  PRIMARY KEY index, writes their catalog records and, last, the version number in page
+  0. If it stops part way, the file is still version 1 with some unreachable pages; run
+  the upgrade again.
+- A small version 1 file made by the current build is kept in the test data, so
+  the upgrade is tested on a real format 1 file.
+
+## 9. Planner: when an index is used (D8)
+
+Phase 5 uses fixed rules; Phase 8 replaces them with costs.
+
+1. **Where:** the FROM clause has a single table. This covers SELECT, UPDATE, DELETE
+   and subqueries over one table, including correlated ones. Joins keep their current
+   plans (Phase 8).
+2. **Usable conditions:** split WHERE at the top-level ANDs. Then look for
+   `col op e` or `e op col`, where `op` is `= < <= > >=`, `col` is a column of the
+   table, and `e` uses no column of this table. `e` can use literals, arithmetic,
+   outer columns of a correlated subquery, and uncorrelated subqueries.
+3. **Matching an index:** an index matches when equalities cover its first k columns
+   (k ≥ 0), with an optional range on column k+1, and at least one column is
+   constrained. Pick the index that, in this order: is unique with every column
+   equal (one row at most); has the most equal columns; has a range on the next
+   column; has the smallest name.
+4. **Bounds are computed when the scan starts:** once per statement, or once per outer
+   row for a correlated subquery. If a bound is NULL, the scan returns nothing,
+   because a comparison with NULL is never TRUE.
+5. **The WHERE clause still runs in full on every row** the index gives. The index
+   only narrows which rows are read. A wrong index choice can then cost speed, but
+   never change an answer. This is also why NULL handling, types and overflow stay
+   exactly as in Phase 4.
+
+Plan display (D9) adds one line:
+
+    IndexScan orders using orders_customer (customer = 7, amount >= 100)
+
+The subquery list under the plan, `$N (correlated: runs per row)`, stays as it is.
+
+## 10. Keeping indexes right
+
+- **Insert:** check the row (types, NOT NULL, key sizes). Check every unique index for
+  the new keys. Write the row, then add one entry to each index.
+- **Update:** read the old row and work out the new one. Check the unique indexes
+  whose keys change. Write the row. Then, for each index, if the key or the row id
+  changed (a row that moves gets a new id), delete the old entry and add the new one.
+- **Delete:** read the row, delete it, and remove its entries.
+- **Statements** keep their check-first rule. For every unique index (the PRIMARY KEY
+  is one), INSERT and UPDATE look each new key up in the index. Today they collect
+  every key of the table into a HashMap first. Keys repeated within the statement are
+  still caught with a HashMap of the statement's own keys. The rule that an UPDATE may
+  not move a key between two of its rows (`SET id = id + 1`) stays until Phase 7, and
+  now covers every unique index.
+- **`rustdb check` / `check_tables`** also check each index: its tree structure (§6),
+  that its entries match the table's rows one for one (each row has exactly its
+  entry, and each entry names a live row with that key), and that unique keys are
+  unique. A mismatch is `Corrupt`: "index orders_customer does not match table
+  orders: row 5:2:1 has no entry; run REINDEX orders". The report adds counts of
+  indexes and entries.
+- **Repair (D11):** `REINDEX table` builds each of the table's indexes again from the
+  rows, then frees the old trees. If the rows break a unique index, it says which rows
+  and changes nothing.
+- **No crash guarantee before Phase 6.** A crash between writing a row and its index
+  entry leaves them out of step. `rustdb check` finds it, and REINDEX repairs it.
+
+## 11. Tests (planned)
+
+- **Encoding:** order agrees with `expr::compare`, for random values and the edge
+  cases in §4. Decoding round-trips. Key-size limit: exactly 990 bytes is accepted,
+  991 is refused.
+- **B+Tree model test:** random inserts, deletes and range scans against a
+  `BTreeMap`. Runs on long and short keys, so the tree reaches 3–4 levels, and with a
+  small buffer pool, so pages are evicted and read again. After every few operations
+  the full structure check runs. Also: the same tests after reopening the file, a bulk
+  build compared with one insert per row, and damage tests (a flipped byte, entries out
+  of order, a child of the wrong level, a loop in the leaf chain) that must each be
+  `Corrupt`.
+- **Database:** indexes stay equal to the table through inserts, updates that move
+  rows, deletes, DROP TABLE and restarts. Unique and NULL rules. CREATE INDEX on
+  existing rows, including the refusal case. Upgrading the version 1 test file.
+- **SQL model test (`tests/model.rs`):** the same random statements run against two
+  databases, one with indexes and one without, and against the model. Every result
+  must be equal, including row order where ORDER BY fixes it. Counters show that index
+  plans were chosen, both point and range.
+- **Planner:** which index is picked for each rule in §9, the EXPLAIN text, and that
+  correlated subqueries use the index on each run.
+- **Mutation checks:** changing some lines on purpose must make a test fail:
+  forgetting the index on update, keeping the old row id after a move, an off-by-one
+  in the range end, and using the index without the full WHERE.
+- **Script test** `09_indexes.sql` and an acceptance test with a fifth `rustdb`
+  process (indexes over the 3,000 customers and 5,800 orders, results computed in
+  Rust).
+- **Benchmark** (test plan: "benchmark recorded"): `cargo run --release --example
+  index_bench`, written up in `docs/phase5/BENCHMARKS.md`. It measures:
+  - loading 100,000 keyed rows, before and after;
+  - point lookups and range scans, table scan against index;
+  - the NOT EXISTS query from §1.
+
+  The numbers are recorded for this machine. Nothing is claimed beyond them.
+
+## 12. Decisions
+
+| # | Question | Options | Recommendation |
+|---|----------|---------|----------------|
+| D1 | Index structure | (a) **B+Tree**: keys in the leaves, leaves linked in order. (b) hash index | **(a)**: serves `=` and ranges, gives keys in order (useful for ORDER BY in Phase 8), and is what the requirements name |
+| D2 | What can be indexed | (a) **the PRIMARY KEY automatically, plus `CREATE [UNIQUE] INDEX` on 1–16 columns and `DROP INDEX`**. (b) PRIMARY KEY only | **(a)**: the requirements ask for unique and composite indexes, and foreign-key columns like `orders.customer` are where joins and subqueries need them. A `UNIQUE` keyword in CREATE TABLE can come later; `CREATE UNIQUE INDEX` covers the need |
+| D3 | How keys are compared | (a) **order-preserving byte encoding** (§4): nodes compare plain bytes. (b) store typed values in nodes and compare them with schema types | **(a)**: node code stays type-free, composite keys need nothing extra, and the order is tested once against `expr::compare`. Cost: keys are a few bytes longer |
+| D4 | Equal keys in non-unique indexes | (a) **append the row id to every entry**, so all entries are unique. (b) one key with a list of row ids | **(a)**: one code path for unique and non-unique indexes, and deleting finds exactly one entry. (b) saves space for very repetitive keys but needs list pages and is harder to keep correct |
+| D5 | NULLs in a UNIQUE index | (a) **many rows may have NULL** (a key with any NULL never conflicts), as in standard SQL and PostgreSQL. (b) at most one NULL | **(a)**: same as other databases; NULL means "unknown", not a value |
+| D6 | Long keys | (a) **refuse keys over 990 encoded bytes** with a clear error. (b) store only a prefix and check the rest in the row | **(a)**: simple and honest; 980-byte TEXT keys are enough for names, codes and e-mail addresses. (b) can come with overflow pages later |
+| D7 | Deleting from the B+Tree | (a) **remove entries only; no merging or rebalancing**; REINDEX compacts. (b) full textbook deletion with merging and borrowing | **(a)**: much less code where bugs hide, and many real databases (PostgreSQL among them) do not merge on delete either. Space after mass deletes comes back with REINDEX. (b) can be added later without a format change |
+| D8 | When the planner uses an index | (a) **fixed rules of §9**: single-table FROM; `=` and ranges against values that do not depend on the row; the full WHERE is still applied. (b) also index joins, ORDER BY and IN lists now | **(a)**: covers lookups, ranges, UPDATE/DELETE and correlated subqueries. (b) is real optimizer work and belongs with costs in Phase 8 |
+| D9 | EXPLAIN | (a) **add `EXPLAIN statement` now**, printing the existing plan text. (b) wait for Phase 8 | **(a)**: the plan text already exists, and without it nobody can see whether an index is used. Phase 8 adds costs to it |
+| D10 | Existing format 1 files | (a) **refuse them with a hint; `rustdb upgrade FILE` converts them** (builds PRIMARY KEY indexes, then sets version 2). (b) upgrade silently when opened. (c) no upgrade: create them again | **(a)**: no file is changed without being asked, also not by `rustdb check`. (b) would write to a file someone only wanted to inspect |
+| D11 | Repairing an index | (a) **`REINDEX table`**, and `rustdb check` names it in its message. (b) nothing until Phase 11 (administration) | **(a)**: before Phase 6 a crash can put an index out of step. The build code exists anyway for CREATE INDEX, so REINDEX is small |
+
+## 13. Build order
+
+Each step is tested, pushed and CI-checked, and the next step waits for the owner's
+go-ahead.
+
+1. `rustdb-index`: key encoding, node pages, B+Tree with search, insert, delete,
+   range cursor, bulk build and check. Unit tests, the BTreeMap model test and damage
+   tests. Nothing uses it yet.
+2. Storage and catalog: page type 5, format version 2, index catalog records,
+   `rustdb upgrade`. `Database` creates and maintains indexes (the PRIMARY KEY index
+   first), plus `find_by_primary_key`, `create_index`, `drop_index`, `reindex`,
+   `index_scan` and the `check_tables` index checks.
+3. SQL: parser for `CREATE [UNIQUE] INDEX`, `DROP INDEX`, `REINDEX`, `EXPLAIN`; binder
+   and executor; unique checks through indexes; `.schema`.
+4. Planner: index choice (§9), the `IndexScan` operator, plan display, EXPLAIN output.
+5. Script, model and acceptance tests, mutation checks, the benchmark, the
+   specification and docs; owner approval.

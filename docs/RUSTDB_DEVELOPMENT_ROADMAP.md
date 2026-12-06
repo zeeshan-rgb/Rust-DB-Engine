@@ -9,8 +9,8 @@ documentation, approval. A phase starts only after the previous one is approved.
 | 1     | Project foundation                   | 1         | Done        |
 | 2     | Storage engine                       | 1         | Done        |
 | 3     | Records and catalog                  | 1         | Done        |
-| 4     | SQL query engine                     | 1 (v0.1)  | In progress |
-| 5     | Indexing                             | 2         | Not started |
+| 4     | SQL query engine (and 4b)            | 1 (v0.1)  | Done        |
+| 5     | Indexing                             | 2         | In progress |
 | 6     | WAL and crash recovery               | 2         | Not started |
 | 7     | Transactions and concurrency         | 2         | Not started |
 | 8     | Query optimization                   | 2 (v0.2)  | Not started |
@@ -158,6 +158,24 @@ subqueries.
 - [x] Part 3 step 4: executor (subqueries run, INSERT ... SELECT)
 - [x] Part 3 step 5: script, model and acceptance tests; specification
 - [x] Part 3 approval (owner), 2026-12-06 (built in 8871f4c and earlier steps, CI green)
+
+Phase 4b complete on 2026-12-06.
+
+## Phase 5 checklist
+
+Design: [phase5/INDEX_DESIGN.md](phase5/INDEX_DESIGN.md). New crate: `rustdb-index`.
+
+- [x] Design note drafted
+- [ ] Decisions D1–D11 (owner)
+- [ ] Step 1: `rustdb-index`: key encoding, node pages, B+Tree (search, insert,
+  delete, range cursor, bulk build, check)
+- [ ] Step 2: page type 5, format version 2, index catalog records, `rustdb upgrade`;
+  `Database` maintains indexes, PRIMARY KEY lookups through the index
+- [ ] Step 3: SQL `CREATE [UNIQUE] INDEX`, `DROP INDEX`, `REINDEX`, `EXPLAIN`; unique
+  checks through indexes
+- [ ] Step 4: planner index choice and `IndexScan`
+- [ ] Step 5: script, model and acceptance tests, benchmark, specification and docs
+- [ ] Phase approval (owner)
 
 ## First real milestone
 
