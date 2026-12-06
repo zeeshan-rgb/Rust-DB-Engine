@@ -3,8 +3,8 @@
 
 use rustdb_common::Error;
 use rustdb_sql::{
-    parse, parse_expression, BinaryOp, CallArgs, Expr, Literal, OrderBy, Select, SelectItem,
-    Statement, MAX_BRACKET_DEPTH,
+    parse, parse_expression, BinaryOp, CallArgs, ColumnRef, Expr, Literal, OrderBy, Select,
+    SelectItem, Statement, MAX_BRACKET_DEPTH,
 };
 
 fn select(sql: &str) -> Select {
@@ -56,7 +56,10 @@ fn a_full_grouped_select() {
         ]
     );
     assert_eq!(s.filter, Some(col("active")));
-    assert_eq!(s.group_by, ["city", "zone"]);
+    assert_eq!(
+        s.group_by,
+        [ColumnRef::from("city"), ColumnRef::from("zone")]
+    );
     assert_eq!(
         s.having,
         Some(Expr::Binary {

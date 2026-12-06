@@ -433,7 +433,9 @@ fn invalid_names() {
     assert!(expr_error("1abc").contains("1:1: a number cannot be followed by letters"));
     assert!(expr_error("1_000").contains("a number cannot be followed by letters"));
     assert!(expr_error("a$b").contains("1:2: unexpected character '$'"));
-    assert!(expr_error("a.b").contains("1:2: unexpected character '.'"));
+    // `a.b` is a qualified column since Phase 4b part 2; a dot without names is not.
+    assert!(expr_error(".b").contains("1:1: expected an expression, found '.'"));
+    assert!(expr_error("a.").contains("1:3: expected column name after '.'"));
     assert!(expr_error("\"a\"").contains("1:1: quoted names"));
     assert!(expr_error("`a`").contains("unexpected character '`'"));
     let long = "n".repeat(64);
@@ -491,7 +493,7 @@ fn capitalise(k: &str) -> String {
 #[test]
 fn words_that_are_not_reserved_can_be_names() {
     for name in [
-        "integer", "text", "boolean", "index", "join", "count", "user", "key1", "selected",
+        "integer", "text", "boolean", "index", "right", "count", "user", "key1", "selected",
     ] {
         let sql = format!("CREATE TABLE {name} ({name} INTEGER)");
         assert!(parse(&sql).is_ok(), "{sql}");
@@ -542,8 +544,8 @@ fn malformed_statements_report_where_and_what() {
         ("SELECT (a FROM t", "1:11: expected ')', found FROM"),
         ("SELECT a) FROM t", "1:9: expected FROM, found ')'"),
         (
-            "SELECT a FROM t t2",
-            "1:17: expected ';' or end of input, found name t2",
+            "SELECT a FROM t t2 t3",
+            "1:17: unexpected name t2 after table t (a misspelled keyword?)",
         ),
         (
             "INSERT INTO t VALUES (1,)",
@@ -672,6 +674,22 @@ fn statements_print_as_canonical_sql_and_parse_back() {
 }
 
 /// A random expression of at most `depth` levels.
+/// A column, qualified (`t.a`) half of the time.
+fn random_column(rng: &mut Rng) -> rustdb_sql::ColumnRef {
+    rustdb_sql::ColumnRef {
+        table: (rng.below(2) == 0).then(|| ["t", "p", "x_1"][rng.below(3)].to_string()),
+        column: ["a", "b", "c"][rng.below(3)].into(),
+    }
+}
+
+/// A table in FROM, with an alias a third of the time.
+fn random_table(rng: &mut Rng, name: &str) -> rustdb_sql::TableRef {
+    rustdb_sql::TableRef {
+        name: name.into(),
+        alias: (rng.below(3) == 0).then(|| ["p", "q"][rng.below(2)].to_string()),
+    }
+}
+
 fn random_expr(rng: &mut Rng, depth: u32) -> Expr {
     let pick = rng.below(if depth <= 1 { 5 } else { 11 });
     match pick {
@@ -692,7 +710,8 @@ fn random_expr(rng: &mut Rng, depth: u32) -> Expr {
             ][rng.below(3)]
             .clone(),
         ),
-        3 | 4 => col(["a", "b", "c"][rng.below(3)]),
+        3 => col(["a", "b", "c"][rng.below(3)]),
+        4 => Expr::Column(random_column(rng)),
         5 => {
             let inner = random_expr(rng, depth - 1);
             if rng.below(2) == 0 {
@@ -778,23 +797,43 @@ fn random_statements_round_trip() {
                     vec![rustdb_sql::SelectItem::Wildcard]
                 } else {
                     (0..1 + rng.below(3))
-                        .map(|i| rustdb_sql::SelectItem::Expr {
-                            expr: e(&mut rng),
-                            alias: if rng.below(2) == 0 {
-                                None
-                            } else {
-                                Some(format!("c{i}"))
+                        .map(|i| match rng.below(5) {
+                            0 => rustdb_sql::SelectItem::TableWildcard(names[i].into()),
+                            _ => rustdb_sql::SelectItem::Expr {
+                                expr: e(&mut rng),
+                                alias: if rng.below(2) == 0 {
+                                    None
+                                } else {
+                                    Some(format!("c{i}"))
+                                },
                             },
                         })
                         .collect()
                 },
-                from: table,
+                from: rustdb_sql::FromClause {
+                    table: random_table(&mut rng, &table),
+                    joins: (0..rng.below(4))
+                        .map(|_| {
+                            let name = names[rng.below(names.len())];
+                            let joined = random_table(&mut rng, name);
+                            let kind = match rng.below(3) {
+                                0 => rustdb_sql::JoinKind::Inner(e(&mut rng)),
+                                1 => rustdb_sql::JoinKind::Left(e(&mut rng)),
+                                _ => rustdb_sql::JoinKind::Cross,
+                            };
+                            rustdb_sql::Join {
+                                kind,
+                                table: joined,
+                            }
+                        })
+                        .collect(),
+                },
                 filter: filter(&mut rng, &mut e),
-                group_by: (0..rng.below(3)).map(|i| names[i].into()).collect(),
+                group_by: (0..rng.below(3)).map(|_| random_column(&mut rng)).collect(),
                 having: filter(&mut rng, &mut e),
                 order_by: (0..rng.below(3))
-                    .map(|i| rustdb_sql::OrderBy {
-                        column: names[i].into(),
+                    .map(|_| rustdb_sql::OrderBy {
+                        column: random_column(&mut rng),
                         descending: rng.below(2) == 0,
                     })
                     .collect(),

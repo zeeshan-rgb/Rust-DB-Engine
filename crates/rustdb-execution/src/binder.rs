@@ -182,7 +182,11 @@ pub fn bind(statement: &Statement, schemas: &dyn Schemas) -> Result<BoundStateme
             rows,
         } => bind_insert(table(schemas, name)?, columns.as_deref(), rows),
         Statement::Select(select) => {
-            bind_select(table(schemas, &select.from)?, select).map(BoundStatement::Select)
+            if !select.from.joins.is_empty() || select.from.table.alias.is_some() {
+                return Err(Error::NotImplemented(JOINS_LATER));
+            }
+            bind_select(table(schemas, &select.from.table.name)?, select)
+                .map(BoundStatement::Select)
         }
         Statement::Update {
             table: name,
@@ -339,6 +343,17 @@ fn bind_filter(schema: &TableSchema, filter: Option<&ast::Expr>) -> Result<Optio
     }
 }
 
+/// What the binder answers for join syntax until Phase 4b part 2 step 2 binds it.
+const JOINS_LATER: &str = "JOIN, table aliases, table.column and table.* (Phase 4b part 2, step 2)";
+
+/// The name of an unqualified column; qualified ones (`t.c`) wait for step 2.
+fn unqualified(column: &ast::ColumnRef) -> Result<&str> {
+    match column.table {
+        None => Ok(&column.column),
+        Some(_) => Err(Error::NotImplemented(JOINS_LATER)),
+    }
+}
+
 /// Whether `expr` contains a function call. Every function is an aggregate for now,
 /// so this decides whether a SELECT is grouped.
 fn has_call(expr: &ast::Expr) -> bool {
@@ -354,7 +369,7 @@ fn bind_select(schema: &TableSchema, select: &ast::Select) -> Result<BoundSelect
     // Grouped: GROUP BY, or an aggregate in the select list or HAVING (rule §4.2).
     let grouped = !select.group_by.is_empty()
         || select.items.iter().any(|item| match item {
-            SelectItem::Wildcard => false,
+            SelectItem::Wildcard | SelectItem::TableWildcard(_) => false,
             SelectItem::Expr { expr, .. } => has_call(expr),
         })
         || select.having.as_ref().is_some_and(has_call);
@@ -366,7 +381,8 @@ fn bind_select(schema: &TableSchema, select: &ast::Select) -> Result<BoundSelect
     let filter = bind_filter(schema, select.filter.as_ref())?;
 
     let mut keys = Vec::new();
-    for name in &select.group_by {
+    for column in &select.group_by {
+        let name = unqualified(column)?;
         let i = column_index(schema, name)?;
         if keys.contains(&i) {
             return Err(Error::InvalidInput(format!(
@@ -408,11 +424,12 @@ fn bind_select(schema: &TableSchema, select: &ast::Select) -> Result<BoundSelect
                     });
                 }
             }
+            SelectItem::TableWildcard(_) => return Err(Error::NotImplemented(JOINS_LATER)),
             SelectItem::Expr { expr, alias } => {
                 let (bound, data_type) = bind_in(expr, &mut ctx)?;
                 let name = match (alias, expr) {
                     (Some(alias), _) => alias.clone(),
-                    (None, ast::Expr::Column(name)) => name.clone(),
+                    (None, ast::Expr::Column(column)) => column.column.clone(),
                     (None, other) => other.to_string(),
                 };
                 columns.push(OutputColumn {
@@ -445,7 +462,7 @@ fn bind_select(schema: &TableSchema, select: &ast::Select) -> Result<BoundSelect
                 select,
                 &columns,
                 grouped.then_some(&keys),
-                &o.column,
+                unqualified(&o.column)?,
             )?,
             descending: o.descending,
         });
@@ -664,24 +681,27 @@ fn bind_in(expr: &ast::Expr, ctx: &mut Ctx) -> Result<(BoundExpr, Option<DataTyp
             ),
             Literal::Null => (BoundExpr::Literal(Value::Null), None),
         }),
-        ast::Expr::Column(name) => match ctx {
-            Ctx::Values => Err(Error::InvalidInput(format!(
-                "column {name} cannot be used here: VALUES has no row to read it from"
-            ))),
-            Ctx::Row { schema, .. } => {
-                let i = column_index(schema, name)?;
-                Ok((BoundExpr::Column(i), Some(schema.columns[i].data_type)))
-            }
-            Ctx::Group { schema, keys, .. } => {
-                let i = column_index(schema, name)?;
-                match keys.iter().position(|&k| k == i) {
-                    Some(p) => Ok((BoundExpr::Column(p), Some(schema.columns[i].data_type))),
-                    None => Err(Error::InvalidInput(format!(
-                        "column {name} must be in GROUP BY or inside an aggregate"
-                    ))),
+        ast::Expr::Column(column) => {
+            let name = unqualified(column)?;
+            match ctx {
+                Ctx::Values => Err(Error::InvalidInput(format!(
+                    "column {name} cannot be used here: VALUES has no row to read it from"
+                ))),
+                Ctx::Row { schema, .. } => {
+                    let i = column_index(schema, name)?;
+                    Ok((BoundExpr::Column(i), Some(schema.columns[i].data_type)))
+                }
+                Ctx::Group { schema, keys, .. } => {
+                    let i = column_index(schema, name)?;
+                    match keys.iter().position(|&k| k == i) {
+                        Some(p) => Ok((BoundExpr::Column(p), Some(schema.columns[i].data_type))),
+                        None => Err(Error::InvalidInput(format!(
+                            "column {name} must be in GROUP BY or inside an aggregate"
+                        ))),
+                    }
                 }
             }
-        },
+        }
         ast::Expr::Unary { op, expr: operand } => {
             let (inner, ty) = bind_in(operand, ctx)?;
             let (want, bound) = match op {

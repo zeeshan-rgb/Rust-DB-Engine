@@ -1,6 +1,6 @@
 created table p
 3 rows affected
-error: syntax error at 9:3: expected ';' or end of input, found name wher
+error: syntax error at 9:3: unexpected name wher after table p (a misspelled keyword?)
 error: syntax error at 10:31: expected ')', found ';'
 1
 -

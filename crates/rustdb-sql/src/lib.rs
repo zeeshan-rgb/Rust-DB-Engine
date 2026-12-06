@@ -15,8 +15,8 @@ pub mod parser;
 pub mod token;
 
 pub use ast::{
-    BinaryOp, CallArgs, ColumnDef, Expr, Literal, OrderBy, Select, SelectItem, Statement, TypeName,
-    UnaryOp,
+    BinaryOp, CallArgs, ColumnDef, ColumnRef, Expr, FromClause, Join, JoinKind, Literal, OrderBy,
+    Select, SelectItem, Statement, TableRef, TypeName, UnaryOp,
 };
 pub use lexer::tokenize;
 pub use parser::{parse, parse_expression};
@@ -35,3 +35,7 @@ pub const MAX_EXPRESSION_DEPTH: usize = 128;
 /// Most brackets one inside another in an expression. Smaller than the tree limit
 /// because each bracket re-enters every precedence level of the parser.
 pub const MAX_BRACKET_DEPTH: usize = 32;
+
+/// Most tables in one FROM, the first one included (Phase 4b part 2). A guard against
+/// runaway plans: every join step holds its right table in memory.
+pub const MAX_JOIN_TABLES: usize = 16;

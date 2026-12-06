@@ -11,8 +11,19 @@
 //! additive   := term ((+ | -) term)*
 //! term       := unary ((* | /) unary)*
 //! unary      := - unary | primary
-//! primary    := literal | name | call | ( or )
+//! primary    := literal | column | call | ( or )
+//! column     := name [. name]
 //! call       := name ( * ) | name ( [or (, or)*] )
+//! ```
+//!
+//! FROM (Phase 4b part 2):
+//!
+//! ```text
+//! from       := table_ref join*
+//! table_ref  := name [[AS] name]
+//! join       := [INNER] JOIN table_ref ON or
+//!             | LEFT [OUTER] JOIN table_ref ON or
+//!             | CROSS JOIN table_ref
 //! ```
 //!
 //! Comparisons do not chain: `a = b = c` is an error, not `(a = b) = c`.
@@ -21,12 +32,12 @@
 use rustdb_common::{Error, Result};
 
 use crate::ast::{
-    BinaryOp, CallArgs, ColumnDef, Expr, Literal, OrderBy, Select, SelectItem, Statement, TypeName,
-    UnaryOp,
+    BinaryOp, CallArgs, ColumnDef, ColumnRef, Expr, FromClause, Join, JoinKind, Literal, OrderBy,
+    Select, SelectItem, Statement, TableRef, TypeName, UnaryOp,
 };
 use crate::lexer::tokenize;
 use crate::token::{Keyword, Pos, Token, TokenKind};
-use crate::{MAX_BRACKET_DEPTH, MAX_EXPRESSION_DEPTH};
+use crate::{MAX_BRACKET_DEPTH, MAX_EXPRESSION_DEPTH, MAX_JOIN_TABLES};
 
 /// Parses one or more statements separated by `;`. The last `;` is optional.
 /// Empty statements (`;;`) are allowed and skipped; empty input gives no statements.
@@ -299,6 +310,16 @@ impl Parser {
                         "{pos}: '*' must be the whole select list"
                     )));
                 }
+                // `t.*`: every column of one table.
+                if let TokenKind::Ident(table) = &p.peek().kind {
+                    if p.next_is(&TokenKind::Dot) && p.nth_is(2, &TokenKind::Star) {
+                        let table = table.clone();
+                        p.advance();
+                        p.advance();
+                        p.advance();
+                        return Ok(SelectItem::TableWildcard(table));
+                    }
+                }
                 let expr = p.expr()?;
                 let alias = if p.eat_keyword(Keyword::As) {
                     Some(p.name("a name after AS")?)
@@ -315,12 +336,12 @@ impl Parser {
             )));
         }
         self.expect_keyword(Keyword::From)?;
-        let from = self.name("table name")?;
+        let from = self.tables_and_joins()?;
         let filter = self.where_clause()?;
         let mut group_by = Vec::new();
         if self.eat_keyword(Keyword::Group) {
             self.expect_keyword(Keyword::By)?;
-            group_by = self.comma_list(|p| p.name("column name"))?;
+            group_by = self.comma_list(Parser::column_ref)?;
         }
         let having = if self.eat_keyword(Keyword::Having) {
             Some(self.expr()?)
@@ -331,7 +352,7 @@ impl Parser {
         if self.eat_keyword(Keyword::Order) {
             self.expect_keyword(Keyword::By)?;
             order_by = self.comma_list(|p| {
-                let column = p.name("column name")?;
+                let column = p.column_ref()?;
                 let descending = if p.eat_keyword(Keyword::Desc) {
                     true
                 } else {
@@ -360,6 +381,131 @@ impl Parser {
             having,
             order_by,
             limit,
+        })
+    }
+
+    /// `table_ref join*` (Phase 4b part 2). Joins read left to right.
+    fn tables_and_joins(&mut self) -> Result<FromClause> {
+        let table = self.table_ref()?;
+        let mut joins = Vec::new();
+        loop {
+            let pos = self.pos();
+            if self.at(&TokenKind::Comma) {
+                return Err(Error::Syntax(format!(
+                    "{pos}: tables in FROM cannot be separated by ','; \
+                     write CROSS JOIN, or JOIN ... ON"
+                )));
+            }
+            let kind = if self.eat_keyword(Keyword::Cross) {
+                self.expect_keyword(Keyword::Join)?;
+                None
+            } else if self.eat_keyword(Keyword::Left) {
+                self.eat_keyword(Keyword::Outer);
+                self.expect_keyword(Keyword::Join)?;
+                Some(true)
+            } else if self.eat_keyword(Keyword::Inner) {
+                self.expect_keyword(Keyword::Join)?;
+                Some(false)
+            } else if self.eat_keyword(Keyword::Join) {
+                Some(false)
+            } else {
+                return Ok(FromClause { table, joins });
+            };
+            // Counting the first table: at most MAX_JOIN_TABLES in all.
+            if joins.len() + 2 > MAX_JOIN_TABLES {
+                return Err(Error::Syntax(format!(
+                    "{pos}: too many tables in FROM (at most {MAX_JOIN_TABLES})"
+                )));
+            }
+            let joined = self.table_ref()?;
+            let kind = match kind {
+                None => {
+                    if self.at_keyword(Keyword::On) {
+                        let pos = self.pos();
+                        return Err(Error::Syntax(format!(
+                            "{pos}: CROSS JOIN takes no ON condition; use JOIN ... ON"
+                        )));
+                    }
+                    JoinKind::Cross
+                }
+                Some(left) => {
+                    self.expect_keyword(Keyword::On)?;
+                    let on = self.expr()?;
+                    if left {
+                        JoinKind::Left(on)
+                    } else {
+                        JoinKind::Inner(on)
+                    }
+                }
+            };
+            joins.push(Join {
+                kind,
+                table: joined,
+            });
+        }
+    }
+
+    /// `name`, `name alias` or `name AS alias`.
+    fn table_ref(&mut self) -> Result<TableRef> {
+        let name = self.name("table name")?;
+        let alias = if self.eat_keyword(Keyword::As) {
+            Some(self.name("a table alias after AS")?)
+        } else if let TokenKind::Ident(alias) = &self.peek().kind {
+            // A name right after the alias is never valid. Most likely the "alias"
+            // is a misspelled keyword (`FROM p WHER id = 1`): say so at that word,
+            // not at the name after it.
+            // Join kinds RustDB does not have would otherwise read as an alias and
+            // then a plain JOIN: `a RIGHT JOIN b` as `a AS right JOIN b`, silently an
+            // INNER JOIN. Refuse them by name instead (the words stay usable as
+            // names, so they are not reserved).
+            let next_is_join = self.next_is(&TokenKind::Keyword(Keyword::Join))
+                || self.next_is(&TokenKind::Keyword(Keyword::Outer));
+            let unsupported = match alias.as_str() {
+                "right" if next_is_join => Some(
+                    "RIGHT JOIN is not supported: put the two tables the other way round and \
+                     use LEFT JOIN",
+                ),
+                "full" if next_is_join => Some("FULL JOIN is not supported yet"),
+                "natural" if next_is_join => {
+                    Some("NATURAL JOIN is not supported: use JOIN ... ON with the columns")
+                }
+                "using" if self.next_is(&TokenKind::LParen) => {
+                    Some("USING (...) is not supported yet: use ON a.x = b.x")
+                }
+                _ => None,
+            };
+            if let Some(message) = unsupported {
+                return Err(Error::Syntax(format!("{}: {message}", self.pos())));
+            }
+            if matches!(self.tokens.get(self.at + 1), Some(t) if matches!(t.kind, TokenKind::Ident(_)))
+            {
+                return Err(Error::Syntax(format!(
+                    "{}: unexpected name {alias} after table {name} (a misspelled keyword?)",
+                    self.pos()
+                )));
+            }
+            let alias = alias.clone();
+            self.advance();
+            Some(alias)
+        } else {
+            None
+        };
+        Ok(TableRef { name, alias })
+    }
+
+    /// `name` or `table.name`, in GROUP BY and ORDER BY.
+    fn column_ref(&mut self) -> Result<ColumnRef> {
+        let first = self.name("column name")?;
+        if self.eat(&TokenKind::Dot) {
+            let column = self.name("column name after '.'")?;
+            return Ok(ColumnRef {
+                table: Some(first),
+                column,
+            });
+        }
+        Ok(ColumnRef {
+            table: None,
+            column: first,
         })
     }
 
@@ -565,7 +711,19 @@ impl Parser {
             TokenKind::Ident(name) if self.next_is(&TokenKind::LParen) => {
                 return self.call(name, token.pos);
             }
-            TokenKind::Ident(name) => Expr::Column(name),
+            TokenKind::Ident(_) if self.next_is(&TokenKind::Dot) => {
+                if self.nth_is(2, &TokenKind::Star) {
+                    return Err(Error::Syntax(format!(
+                        "{}: table.* is only allowed as an item of the select list",
+                        token.pos
+                    )));
+                }
+                return Ok(Node::leaf(Expr::Column(self.column_ref()?)));
+            }
+            TokenKind::Ident(name) => Expr::Column(ColumnRef {
+                table: None,
+                column: name,
+            }),
             TokenKind::LParen => {
                 self.advance();
                 self.brackets += 1;
@@ -597,8 +755,13 @@ impl Parser {
 
     /// Whether the token after the current one is `kind`.
     fn next_is(&self, kind: &TokenKind) -> bool {
+        self.nth_is(1, kind)
+    }
+
+    /// Whether the token `n` places after the current one is `kind`.
+    fn nth_is(&self, n: usize, kind: &TokenKind) -> bool {
         self.tokens
-            .get(self.at + 1)
+            .get(self.at + n)
             .is_some_and(|t| &t.kind == kind)
     }
 
@@ -857,7 +1020,7 @@ mod tests {
         else {
             panic!()
         };
-        assert_eq!(s.from, "users");
+        assert_eq!(s.from, FromClause::table("users"));
         assert_eq!(s.items.len(), 3);
         assert_eq!(
             s.items[1],

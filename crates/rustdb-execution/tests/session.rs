@@ -722,3 +722,31 @@ fn aggregate_errors() {
     assert_eq!(affected(&mut s, "DELETE FROM big WHERE g = 1"), 3);
     assert_eq!(rows(&mut s, "SELECT COUNT(*), SUM(n) FROM big"), ["1, 1"]);
 }
+
+#[test]
+fn join_syntax_waits_for_step_2() {
+    // Phase 4b part 2 step 1 parses joins, aliases and qualified names; the binder
+    // binds them in step 2. Until then each answers "not implemented yet", cleanly.
+    let (_dir, mut s) = people();
+    ok(
+        &mut s,
+        "CREATE TABLE teams (name TEXT PRIMARY KEY, city TEXT)",
+    );
+    for sql in [
+        "SELECT * FROM people p",
+        "SELECT * FROM people JOIN teams ON people.team = teams.name",
+        "SELECT * FROM people LEFT JOIN teams ON team = name",
+        "SELECT * FROM people CROSS JOIN teams",
+        "SELECT people.name FROM people",
+        "SELECT people.* FROM people",
+        "SELECT name FROM people WHERE people.age > 1",
+        "SELECT team, COUNT(*) FROM people GROUP BY people.team",
+        "SELECT name FROM people ORDER BY people.name",
+    ] {
+        let e = fails(&mut s, sql);
+        assert!(matches!(e, Error::NotImplemented(_)), "{sql}: {e}");
+        assert!(e.to_string().contains("step 2"), "{sql}: {e}");
+    }
+    // Plain single-table SQL is unchanged.
+    assert_eq!(rows(&mut s, "SELECT COUNT(*) FROM people"), ["5"]);
+}

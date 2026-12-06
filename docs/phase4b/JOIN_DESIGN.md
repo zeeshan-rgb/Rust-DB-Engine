@@ -1,6 +1,6 @@
 # Phase 4b, part 2 — JOIN: Design Note
 
-Status: **draft, waiting for the owner's decisions** (§9). Nothing is built yet.
+Status: **approved** by the owner on 2026-12-06: all eight recommendations in §9.
 
 Phase 4b adds SQL in three separately approved parts: (1) GROUP BY and aggregates
 (approved 2026-12-06), (2) JOIN, (3) subqueries. This note covers part 2 only. It
@@ -64,6 +64,40 @@ col_ref   := name | name.name
   joins that result with `c`. No brackets around joins in this part.
 - **Not in this part:** `FROM a, b` (D2), `USING (...)` and `NATURAL JOIN` (D3),
   `RIGHT` and `FULL` joins (D1), joins in UPDATE and DELETE (D8).
+
+**As built (step 1):**
+
+- AST: `FromClause { table, joins }`, `TableRef { name, alias }`,
+  `Join { kind, table }` with `JoinKind::{Inner(on), Left(on), Cross}`, and
+  `ColumnRef { table, column }` in `Expr::Column`, GROUP BY and ORDER BY.
+  `SelectItem::TableWildcard` is `t.*`; it may stand next to other items, while a bare
+  `*` must still be the whole list. The printer writes `JOIN` (not `INNER JOIN`) and
+  `AS` before every alias.
+- `MAX_JOIN_TABLES` = 16 is checked by the parser: "too many tables in FROM (at most
+  16)".
+- Errors added:
+  - `FROM a, b`: "tables in FROM cannot be separated by ','; write CROSS JOIN, or
+    JOIN ... ON";
+  - `CROSS JOIN b ON ...`: "CROSS JOIN takes no ON condition";
+  - `t.*` outside the select list;
+  - `1.5`: "numbers with a fraction are not supported".
+- **Two traps found by the tests, now refused:**
+  - `RIGHT`, `FULL` and `NATURAL` are not keywords, so `a RIGHT JOIN b ON ...`
+    read as `a AS right JOIN b ON ...`, which is silently an INNER JOIN. When one of
+    those words stands where an alias would and JOIN (or OUTER) follows, the parser
+    now refuses it by name ("RIGHT JOIN is not supported: put the two tables the other
+    way round and use LEFT JOIN"). `JOIN b USING (x)` likewise says USING is not
+    supported. The words stay usable as table, column and alias names.
+  - With bare aliases, a misspelled keyword after a table (`FROM p WHER id = 1`)
+    reads as an alias. A name right after an alias is never valid, so the parser
+    reports the misspelled word itself: "unexpected name wher after table p (a
+    misspelled keyword?)". The script test `04_errors` shows this message now, at
+    the same position as before.
+- Phase 4 tests whose expectations the approved syntax changes: `a.b` is now a
+  qualified column (was "unexpected character '.'"), `FROM t t2` is now an alias, and
+  `join` is no longer usable as a name.
+- Until step 2, the binder answers "not implemented yet" for joins, aliases,
+  `t.column` and `t.*`. Single-table SQL is unchanged.
 
 ## 4. Rules the binder checks (all before any row is read)
 
@@ -171,7 +205,7 @@ optimizer (Phase 8).
 - **Acceptance:** join queries over the CLI acceptance data (customers and orders),
   with results computed in Rust.
 
-## 9. Decisions (for the owner)
+## 9. Decisions (approved 2026-12-06: all eight, as recommended)
 
 | # | Decision | Options | Recommendation |
 |---|----------|---------|----------------|

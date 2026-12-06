@@ -131,6 +131,11 @@ impl Lexer {
                 self.bump();
             } else if c.is_alphanumeric() || c == '_' {
                 return Err(syntax(pos, "a number cannot be followed by letters"));
+            } else if c == '.' {
+                return Err(syntax(
+                    pos,
+                    "numbers with a fraction are not supported (INTEGER is the only number type)",
+                ));
             } else {
                 break;
             }
@@ -192,6 +197,7 @@ impl Lexer {
             '(' => TokenKind::LParen,
             ')' => TokenKind::RParen,
             ',' => TokenKind::Comma,
+            '.' => TokenKind::Dot,
             ';' => TokenKind::Semicolon,
             '"' => {
                 return Err(syntax(

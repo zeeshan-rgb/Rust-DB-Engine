@@ -132,8 +132,12 @@ subqueries.
   SQL specification section, README
 - [x] Part 1 approval (owner), 2026-12-06 (built in a4177041 and earlier steps, CI green)
 - [x] Part 2 design note: [phase4b/JOIN_DESIGN.md](phase4b/JOIN_DESIGN.md)
-- [ ] Part 2 decisions D1–D8 (owner)
-- [ ] Part 2 steps 1–5: parser, binder, nested-loop join, hash join, tests and docs
+- [x] Part 2 decisions D1–D8 approved (owner), 2026-12-06: all recommendations
+- [x] Part 2 step 1: `rustdb-sql`: `.` token, keywords JOIN INNER LEFT OUTER CROSS ON,
+  `FromClause`/`TableRef`/`Join`, `ColumnRef` (qualified names) in expressions,
+  GROUP BY and ORDER BY, `t.*`, 16-table limit; RIGHT/FULL/NATURAL/USING refused by
+  name. Until step 2 the binder answers "not implemented yet" for join syntax.
+- [ ] Part 2 steps 2–5: binder, nested-loop join, hash join, tests and docs
 - [ ] Part 2 approval (owner)
 - [ ] Part 3: subqueries
 

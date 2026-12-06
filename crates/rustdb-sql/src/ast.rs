@@ -61,19 +61,84 @@ pub enum TypeName {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Select {
     pub items: Vec<SelectItem>,
-    pub from: String,
+    pub from: FromClause,
     pub filter: Option<Expr>,
-    /// Column names (Phase 4b decision D6: names only, not expressions).
-    pub group_by: Vec<String>,
+    /// Columns (Phase 4b part 1 decision D6: columns only, not expressions).
+    pub group_by: Vec<ColumnRef>,
     pub having: Option<Expr>,
     pub order_by: Vec<OrderBy>,
     pub limit: Option<u64>,
+}
+
+/// `FROM table [join ...]`: the first table, then the tables joined to it, left to
+/// right (Phase 4b part 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FromClause {
+    pub table: TableRef,
+    pub joins: Vec<Join>,
+}
+
+impl FromClause {
+    /// `FROM name`: one table, no alias.
+    pub fn table(name: &str) -> FromClause {
+        FromClause {
+            table: TableRef {
+                name: name.into(),
+                alias: None,
+            },
+            joins: Vec::new(),
+        }
+    }
+}
+
+/// A table in FROM: `name`, `name alias` or `name AS alias`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableRef {
+    pub name: String,
+    pub alias: Option<String>,
+}
+
+/// One join: `[INNER] JOIN table ON expr`, `LEFT [OUTER] JOIN table ON expr` or
+/// `CROSS JOIN table`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Join {
+    pub kind: JoinKind,
+    pub table: TableRef,
+}
+
+/// The kind of a join, with its ON condition (CROSS JOIN has none).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JoinKind {
+    Inner(Expr),
+    Left(Expr),
+    Cross,
+}
+
+/// A column, as written: `name`, or `table.name` where `table` is a table's name or
+/// alias in FROM. Which table an unqualified name means is the binder's business.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnRef {
+    pub table: Option<String>,
+    pub column: String,
+}
+
+impl From<&str> for ColumnRef {
+    /// An unqualified column name.
+    fn from(column: &str) -> ColumnRef {
+        ColumnRef {
+            table: None,
+            column: column.into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectItem {
     /// `*`: every column. Only allowed as the whole select list.
     Wildcard,
+    /// `t.*`: every column of table `t` (by name or alias). May stand next to other
+    /// items.
+    TableWildcard(String),
     Expr {
         expr: Expr,
         alias: Option<String>,
@@ -82,7 +147,7 @@ pub enum SelectItem {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrderBy {
-    pub column: String,
+    pub column: ColumnRef,
     pub descending: bool,
 }
 
@@ -90,7 +155,7 @@ pub struct OrderBy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expr {
     Literal(Literal),
-    Column(String),
+    Column(ColumnRef),
     Unary {
         op: UnaryOp,
         expr: Box<Expr>,
@@ -228,7 +293,7 @@ impl fmt::Display for Expr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Expr::Literal(l) => write!(f, "{l}"),
-            Expr::Column(name) => f.write_str(name),
+            Expr::Column(column) => write!(f, "{column}"),
             Expr::Unary {
                 op: UnaryOp::Not,
                 expr,
@@ -339,6 +404,7 @@ impl fmt::Display for SelectItem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SelectItem::Wildcard => f.write_str("*"),
+            SelectItem::TableWildcard(table) => write!(f, "{table}.*"),
             SelectItem::Expr { expr, alias: None } => write!(f, "{expr}"),
             SelectItem::Expr {
                 expr,
@@ -350,9 +416,49 @@ impl fmt::Display for SelectItem {
 
 impl fmt::Display for OrderBy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.column)?;
+        write!(f, "{}", self.column)?;
         if self.descending {
             f.write_str(" DESC")?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for ColumnRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.table {
+            Some(table) => write!(f, "{table}.{}", self.column),
+            None => f.write_str(&self.column),
+        }
+    }
+}
+
+impl fmt::Display for TableRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.name)?;
+        if let Some(alias) = &self.alias {
+            write!(f, " AS {alias}")?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for Join {
+    /// `JOIN t ON e` (INNER is not printed), `LEFT JOIN t ON e`, `CROSS JOIN t`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.kind {
+            JoinKind::Inner(on) => write!(f, "JOIN {} ON {on}", self.table),
+            JoinKind::Left(on) => write!(f, "LEFT JOIN {} ON {on}", self.table),
+            JoinKind::Cross => write!(f, "CROSS JOIN {}", self.table),
+        }
+    }
+}
+
+impl fmt::Display for FromClause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.table)?;
+        for join in &self.joins {
+            write!(f, " {join}")?;
         }
         Ok(())
     }
