@@ -7,7 +7,7 @@ whose decisions were approved 2026-12-06. Joins follow the Phase 4b part 2 desig
 ([phase4b/JOIN_DESIGN.md](phase4b/JOIN_DESIGN.md)), decisions approved 2026-12-06;
 the built part was approved 2026-12-06. Subqueries and IN follow the Phase 4b part 3
 design ([phase4b/SUBQUERY_DESIGN.md](phase4b/SUBQUERY_DESIGN.md)), decisions approved
-2026-12-06; the built part waits for the owner's approval.
+2026-12-06; the built part was approved 2026-12-06.
 
 ## Lexical rules
 

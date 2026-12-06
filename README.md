@@ -5,8 +5,8 @@ SQL engine, indexes and transactions.
 
 [![CI](https://github.com/zeeshan-rgb/Rust-DB-Engine/actions/workflows/ci.yml/badge.svg)](https://github.com/zeeshan-rgb/Rust-DB-Engine/actions/workflows/ci.yml)
 
-Status: **Phase 4 (SQL engine) and Phase 4b parts 1 (GROUP BY and aggregates) and 2
-(joins) complete; part 3 (subqueries) built, waiting for the owner's approval**.
+Status: **Phase 4 (SQL engine) and Phase 4b (GROUP BY and aggregates, joins,
+subqueries) complete**.
 RustDB stores tables and rows in
 its own file format, keeps them across restarts and detects damage, and runs SQL
 (CREATE/DROP TABLE, INSERT ... VALUES and INSERT ... SELECT, SELECT with

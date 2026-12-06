@@ -157,7 +157,7 @@ subqueries.
 - [x] Part 3 step 3: binder (outer scopes, correlation), IN lists run
 - [x] Part 3 step 4: executor (subqueries run, INSERT ... SELECT)
 - [x] Part 3 step 5: script, model and acceptance tests; specification
-- [ ] Part 3 approval (owner)
+- [x] Part 3 approval (owner), 2026-12-06 (built in 8871f4c and earlier steps, CI green)
 
 ## First real milestone
 

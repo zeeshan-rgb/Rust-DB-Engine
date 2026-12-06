@@ -1,8 +1,8 @@
 # Phase 4b, part 3 — Subqueries: Design Note
 
 Status: **approved** by the owner on 2026-12-06: all eight recommendations in §9.
-**Built** 2026-12-06 in steps 1–5 (each "As built" in §10); the built part waits for
-the owner's approval.
+**Built** 2026-12-06 in steps 1–5 (each "As built" in §10), up to 8871f4c, CI green;
+the built part was **approved** by the owner on 2026-12-06.
 
 Phase 4b adds SQL in three separately approved parts: (1) GROUP BY and aggregates
 (approved 2026-12-06), (2) JOIN (approved 2026-12-06), (3) subqueries. This note
