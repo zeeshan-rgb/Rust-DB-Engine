@@ -25,11 +25,15 @@
 //! Steps a statement does not need are left out: no WHERE, no Filter. Project comes
 //! last, so ORDER BY can sort on a column that is not selected. In a grouped SELECT,
 //! everything above Aggregate reads group rows (design note §6).
+//!
+//! A subquery (Phase 4b part 3) is planned the same way, as a SELECT of its own, when
+//! it first runs. In a printed plan it shows as `$1`, and its plan follows the main
+//! plan.
 
 use std::fmt;
 
 use crate::binder::{Aggregate, BoundFrom, BoundSelect, JoinKind, SortKey};
-use crate::expr::BoundExpr;
+use crate::expr::{BoundExpr, BoundSubquery};
 use rustdb_sql::BinaryOp;
 
 /// One step of a plan, and the steps below it that feed it rows.
@@ -303,11 +307,87 @@ impl Plan {
     }
 }
 
+impl Plan {
+    /// The expressions of this step and of the steps below it.
+    fn expressions(&self) -> Vec<&BoundExpr> {
+        let mut out = Vec::new();
+        let mut plan = Some(self);
+        while let Some(p) = plan {
+            plan = match p {
+                Plan::Scan { .. } => None,
+                Plan::NestedLoopJoin { left, on, .. } => {
+                    out.extend(on.iter());
+                    Some(left)
+                }
+                Plan::HashJoin { left, on, .. } => {
+                    out.push(on);
+                    Some(left)
+                }
+                Plan::Filter { input, predicate } => {
+                    out.push(predicate);
+                    Some(input)
+                }
+                Plan::Aggregate {
+                    input, aggregates, ..
+                } => {
+                    out.extend(aggregates.iter().filter_map(|a| a.arg.as_ref()));
+                    Some(input)
+                }
+                Plan::Sort { input, keys } => {
+                    out.extend(keys.iter().map(|k| &k.expr));
+                    Some(input)
+                }
+                Plan::Limit { input, .. } => Some(input),
+                Plan::Project { input, columns } => {
+                    out.extend(columns.iter());
+                    Some(input)
+                }
+            };
+        }
+        out
+    }
+
+    /// Every subquery in this plan, and in their plans, each once, by number.
+    fn subqueries(&self) -> Vec<(BoundSubquery, Plan)> {
+        let mut found: Vec<(BoundSubquery, Plan)> = Vec::new();
+        let mut todo: Vec<BoundSubquery> = self
+            .expressions()
+            .into_iter()
+            .flat_map(|e| e.subqueries().into_iter().cloned())
+            .collect();
+        while let Some(sub) = todo.pop() {
+            if found.iter().any(|(s, _)| s.id == sub.id) {
+                continue; // An ORDER BY alias repeats its select-list subquery.
+            }
+            let plan = plan_select(&sub.select);
+            todo.extend(
+                plan.expressions()
+                    .into_iter()
+                    .flat_map(|e| e.subqueries().into_iter().cloned()),
+            );
+            found.push((sub, plan));
+        }
+        found.sort_by_key(|(s, _)| s.id);
+        found
+    }
+}
+
 impl fmt::Display for Plan {
     /// One step per line, each indented under the step it feeds. Columns print as
-    /// `#position`. Phase 8 builds EXPLAIN on this.
+    /// `#position`. Then each subquery's plan, under a line saying how often it runs.
+    /// Phase 8 builds EXPLAIN on this.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.write(f, 0)
+        self.write(f, 0)?;
+        for (sub, plan) in self.subqueries() {
+            let runs = if sub.correlated {
+                "correlated: runs per row"
+            } else {
+                "runs once"
+            };
+            writeln!(f, "${} ({runs})", sub.id)?;
+            plan.write(f, 1)?;
+        }
+        Ok(())
     }
 }
 
@@ -452,6 +532,53 @@ mod tests {
              \x20     Scan cities\n\
              \x20     Scan users\n"
         );
+    }
+
+    #[test]
+    fn subquery_plans_follow_the_main_plan() {
+        // users is #0-#3 (id, name, age, city), cities #0-#1 (name, country).
+        assert_eq!(
+            plan(
+                "SELECT name FROM users u \
+                 WHERE NOT EXISTS (SELECT 1 FROM cities c WHERE c.name = u.city)"
+            )
+            .to_string(),
+            "Project #1\n\
+             \x20 Filter (NOT (EXISTS $1))\n\
+             \x20   Scan users\n\
+             $1 (correlated: runs per row)\n\
+             \x20 Project 1\n\
+             \x20   Filter (#0 = outer #3)\n\
+             \x20     Scan cities\n"
+        );
+        // Nested, numbered outermost first; an IN list stays in the expression.
+        assert_eq!(
+            plan(
+                "SELECT id FROM users WHERE age > (SELECT MAX(age) FROM users \
+                 WHERE city IN (SELECT name FROM cities WHERE country IN ('no', 'pe')))"
+            )
+            .to_string(),
+            "Project #0\n\
+             \x20 Filter (#2 > $1)\n\
+             \x20   Scan users\n\
+             $1 (runs once)\n\
+             \x20 Project #0\n\
+             \x20   Aggregate MAX(#2)\n\
+             \x20     Filter (#3 IN $2)\n\
+             \x20       Scan users\n\
+             $2 (runs once)\n\
+             \x20 Project #0\n\
+             \x20   Filter (#1 IN ('no', 'pe'))\n\
+             \x20     Scan cities\n"
+        );
+        // A select-list subquery sorted on through its alias is listed once.
+        let text = plan(
+            "SELECT id, (SELECT COUNT(*) FROM cities c WHERE c.name = u.city) AS n \
+             FROM users u ORDER BY n",
+        )
+        .to_string();
+        assert_eq!(text.matches("$1 (").count(), 1, "{text}");
+        assert!(text.starts_with("Project #0, $1\n  Sort $1\n"), "{text}");
     }
 
     /// The join step of a plan for `SELECT * FROM users u JOIN cities c ON <on>`.

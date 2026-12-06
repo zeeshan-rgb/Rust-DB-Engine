@@ -22,12 +22,14 @@
 //! returns an "internal error" instead of panicking.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
-use rustdb_catalog::{Database, Value};
+use rustdb_catalog::{Database, Row, Value};
 use rustdb_common::{Error, Result};
 use rustdb_sql::BinaryOp;
 
 use crate::binder::BoundSelect;
+use crate::executor::SubqueryState;
 
 /// An expression whose names are resolved and whose types are checked.
 #[derive(Debug, Clone, PartialEq)]
@@ -123,24 +125,64 @@ impl BoundExpr {
 }
 
 /// What evaluation needs besides the row (Phase 4b part 3 design note §6): the
-/// database a statement runs against. Operators get it in `next`, and pass it to the
-/// expressions they evaluate.
+/// database a statement runs against, the rows of the queries around a running
+/// subquery, and what the statement's subqueries have found so far. Operators get it
+/// in `next`, and pass it to the expressions they evaluate. One `Env` lives for one
+/// statement.
 ///
 /// An environment without a database ([`Env::detached`]) is enough for an expression
 /// that reads no table, such as `1 + 2`, and for tests.
 pub struct Env<'a> {
     db: Option<&'a mut Database>,
+    /// The rows of the queries around the subquery running now, innermost last:
+    /// `Outer { level: 1, .. }` reads the last one.
+    pub(crate) outer: Vec<Row>,
+    /// Per subquery number: its plan, and, once known, the answer of one that is not
+    /// correlated.
+    pub(crate) subqueries: HashMap<usize, SubqueryState>,
+    /// Per subquery number: how many times it has run.
+    pub(crate) runs: HashMap<usize, u64>,
 }
 
 impl<'a> Env<'a> {
     /// The environment of a statement running against `db`.
     pub fn new(db: &'a mut Database) -> Env<'a> {
-        Env { db: Some(db) }
+        Env {
+            db: Some(db),
+            outer: Vec::new(),
+            subqueries: HashMap::new(),
+            runs: HashMap::new(),
+        }
     }
 
     /// An environment with no database.
     pub fn detached() -> Env<'static> {
-        Env { db: None }
+        Env {
+            db: None,
+            outer: Vec::new(),
+            subqueries: HashMap::new(),
+            runs: HashMap::new(),
+        }
+    }
+
+    /// How many times subquery `$id` has run in this environment.
+    pub fn runs(&self, id: usize) -> u64 {
+        self.runs.get(&id).copied().unwrap_or(0)
+    }
+
+    /// Column `column` of the row `level` queries out.
+    fn outer_value(&self, level: usize, column: usize) -> Result<Value> {
+        self.outer
+            .len()
+            .checked_sub(level)
+            .and_then(|i| self.outer[i].get(column))
+            .cloned()
+            .ok_or_else(|| {
+                internal(format!(
+                    "outer column {column} at level {level}, with {} rows around",
+                    self.outer.len()
+                ))
+            })
     }
 
     /// The database; an internal error when there is none.
@@ -185,9 +227,8 @@ impl BoundExpr {
                 list,
                 negated,
             } => in_list(expr, list, *negated, row, env),
-            BoundExpr::Outer { .. } | BoundExpr::Subquery(_) => Err(Error::NotImplemented(
-                "running subqueries (Phase 4b part 3, step 4)",
-            )),
+            BoundExpr::Outer { level, column } => env.outer_value(*level, *column),
+            BoundExpr::Subquery(sub) => crate::executor::subquery(sub, row, env),
         }
     }
 }

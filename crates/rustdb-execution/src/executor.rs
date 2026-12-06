@@ -12,15 +12,25 @@
 //! before changing anything. A statement refused by those checks changes nothing.
 //! Only a failure while writing (a disk error) can leave a statement half done, until
 //! transactions arrive in Phase 7.
+//!
+//! **Subqueries (Phase 4b part 3, design note §6).** An expression that holds a
+//! subquery runs the subquery's plan from inside the operator evaluating it, with the
+//! row being evaluated pushed on the environment's stack of outer rows. A subquery
+//! that is not correlated runs once per statement, the first time it is needed, and
+//! its answer is kept; a correlated one runs again for each row. EXISTS and a scalar
+//! subquery stop pulling rows as soon as the answer is known. Subqueries only read,
+//! and UPDATE, DELETE and INSERT ... SELECT run them all before writing anything, so
+//! they see the tables as they were before the statement.
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use rustdb_catalog::{Database, Row, RowId, TableScan, TableSchema, Value};
 use rustdb_common::{Error, Result};
 
 use crate::binder::{Aggregate, AggregateFunction, BoundStatement, JoinKind, SortKey};
-use crate::expr::{compare, BoundExpr, Env};
+use crate::expr::{compare, in_result, BoundExpr, BoundSubquery, Env, SubqueryKind};
 use crate::planner::{plan_select, rows, Plan};
 
 /// What a statement produced.
@@ -508,6 +518,159 @@ impl Operator for Project {
     }
 }
 
+/// A subquery's plan, and once known the answer of one that is not correlated.
+pub(crate) struct SubqueryState {
+    plan: Rc<Plan>,
+    answer: Option<Rc<Answer>>,
+}
+
+/// What running a subquery found.
+enum Answer {
+    /// A scalar subquery's value (NULL for no rows).
+    Value(Value),
+    /// Whether EXISTS found a row.
+    Exists(bool),
+    /// All the values of an IN subquery, as keys (one type per column, so the text
+    /// key of GROUP BY and the primary key check), kept for one that is not correlated.
+    Set {
+        keys: HashSet<String>,
+        has_null: bool,
+        empty: bool,
+    },
+    /// A correlated IN subquery, run for one `x`: whether it found `x`.
+    Member {
+        found: bool,
+        has_null: bool,
+        empty: bool,
+    },
+}
+
+impl Answer {
+    /// The subquery's value; `x` is the IN operand's value.
+    fn value(&self, kind: &SubqueryKind, x: Option<&Value>) -> Value {
+        let negated = matches!(kind, SubqueryKind::In { negated: true, .. });
+        let x_null = x.is_none_or(Value::is_null);
+        match self {
+            Answer::Value(v) => v.clone(),
+            Answer::Exists(found) => Value::Boolean(*found),
+            Answer::Set {
+                keys,
+                has_null,
+                empty,
+            } => {
+                let found = x.is_some_and(|x| !x.is_null() && keys.contains(&key_of(x)));
+                in_result(found, x_null, *has_null, *empty, negated)
+            }
+            Answer::Member {
+                found,
+                has_null,
+                empty,
+            } => in_result(*found, x_null, *has_null, *empty, negated),
+        }
+    }
+}
+
+/// The value of a subquery in the row `row` of the query around it.
+#[inline(never)]
+pub(crate) fn subquery(sub: &BoundSubquery, row: &[Value], env: &mut Env) -> Result<Value> {
+    // The IN operand reads the row around the subquery, not the subquery's rows.
+    let x = match &sub.kind {
+        SubqueryKind::In { expr, .. } => Some(expr.eval(row, env)?),
+        _ => None,
+    };
+    let state = env
+        .subqueries
+        .entry(sub.id)
+        .or_insert_with(|| SubqueryState {
+            plan: Rc::new(plan_select(&sub.select)),
+            answer: None,
+        });
+    if let Some(answer) = &state.answer {
+        return Ok(answer.value(&sub.kind, x.as_ref()));
+    }
+    let plan = Rc::clone(&state.plan);
+    *env.runs.entry(sub.id).or_insert(0) += 1;
+    env.outer.push(row.to_vec());
+    let answer = run_subquery(sub, &plan, x.as_ref(), env);
+    env.outer.pop();
+    let answer = answer?;
+    let value = answer.value(&sub.kind, x.as_ref());
+    if !sub.correlated {
+        if let Some(state) = env.subqueries.get_mut(&sub.id) {
+            state.answer = Some(Rc::new(answer));
+        }
+    }
+    Ok(value)
+}
+
+/// Runs a subquery's plan, pulling only as many rows as its use needs.
+fn run_subquery(
+    sub: &BoundSubquery,
+    plan: &Plan,
+    x: Option<&Value>,
+    env: &mut Env,
+) -> Result<Answer> {
+    let mut op = start(plan, env.db()?)?;
+    match &sub.kind {
+        SubqueryKind::Exists => Ok(Answer::Exists(op.next(env)?.is_some())),
+        SubqueryKind::Scalar => {
+            let Some((_, first)) = op.next(env)? else {
+                return Ok(Answer::Value(Value::Null));
+            };
+            if op.next(env)?.is_some() {
+                return Err(Error::InvalidInput(
+                    "a subquery used as a value returned more than one row".into(),
+                ));
+            }
+            Ok(Answer::Value(
+                first.into_iter().next().unwrap_or(Value::Null),
+            ))
+        }
+        SubqueryKind::In { .. } if !sub.correlated => {
+            let (mut keys, mut has_null, mut empty) = (HashSet::new(), false, true);
+            while let Some((_, row)) = op.next(env)? {
+                empty = false;
+                match row.first() {
+                    None | Some(Value::Null) => has_null = true,
+                    Some(v) => {
+                        keys.insert(key_of(v));
+                    }
+                }
+            }
+            Ok(Answer::Set {
+                keys,
+                has_null,
+                empty,
+            })
+        }
+        SubqueryKind::In { .. } => {
+            // Correlated: runs for this x only, and stops at a match. A NULL x matches
+            // nothing; only whether the set is empty matters then.
+            let (mut found, mut has_null, mut empty) = (false, false, true);
+            while let Some((_, row)) = op.next(env)? {
+                empty = false;
+                let Some(x) = x.filter(|x| !x.is_null()) else {
+                    break;
+                };
+                match row.first() {
+                    None | Some(Value::Null) => has_null = true,
+                    Some(v) => {
+                        if compare(x, v)? == Ordering::Equal {
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(Answer::Member {
+                found,
+                has_null,
+                empty,
+            })
+        }
+    }
+}
+
 /// Runs a plan to the end and returns every row.
 pub fn collect(plan: &Plan, env: &mut Env) -> Result<Vec<Tuple>> {
     let mut op = start(plan, env.db()?)?;
@@ -564,7 +727,36 @@ pub fn execute(statement: &BoundStatement, db: &mut Database) -> Result<Statemen
                 rows,
             })
         }
-        BoundStatement::Insert { table, rows } => insert(env, table, rows),
+        BoundStatement::Insert { table, rows } => {
+            // 1. Work out every row.
+            let mut new_rows = Vec::with_capacity(rows.len());
+            for exprs in rows {
+                let row = exprs
+                    .iter()
+                    .map(|e| e.eval(&[], env))
+                    .collect::<Result<Row>>()?;
+                new_rows.push(row);
+            }
+            insert(env, table, new_rows)
+        }
+        BoundStatement::InsertSelect {
+            table,
+            targets,
+            select,
+        } => {
+            // 1. Read every row of the SELECT before writing any (decision D7), so an
+            //    INSERT from the table itself adds each row once.
+            let width = env.db()?.table(table)?.columns.len();
+            let mut new_rows = Vec::new();
+            for (_, got) in collect(&plan_select(select), env)? {
+                let mut row = vec![Value::Null; width];
+                for (value, &i) in got.into_iter().zip(targets) {
+                    row[i] = value;
+                }
+                new_rows.push(row);
+            }
+            insert(env, table, new_rows)
+        }
         BoundStatement::Update {
             table,
             assignments,
@@ -605,17 +797,13 @@ fn duplicate(schema: &TableSchema, pk: usize, value: &Value, why: String) -> Err
     ))
 }
 
-fn insert(env: &mut Env, table: &str, rows: &[Vec<BoundExpr>]) -> Result<StatementResult> {
+/// Checks and writes the rows of an INSERT, worked out by the caller.
+fn insert(env: &mut Env, table: &str, new_rows: Vec<Row>) -> Result<StatementResult> {
     let schema = env.db()?.table(table)?.clone();
-    // 1. Work out and check every row.
-    let mut new_rows = Vec::with_capacity(rows.len());
-    for exprs in rows {
-        let row = exprs
-            .iter()
-            .map(|e| e.eval(&[], env))
-            .collect::<Result<Row>>()?;
-        schema.check_row(&row)?;
-        new_rows.push(row);
+    let count = new_rows.len() as u64;
+    // 1. Check every row.
+    for row in &new_rows {
+        schema.check_row(row)?;
     }
     // 2. Keys must be new, and not repeated within the statement.
     if let Some(pk) = schema.primary_key() {
@@ -645,9 +833,7 @@ fn insert(env: &mut Env, table: &str, rows: &[Vec<BoundExpr>]) -> Result<Stateme
     for row in new_rows {
         env.db()?.insert(table, row)?;
     }
-    Ok(StatementResult::Affected {
-        count: rows.len() as u64,
-    })
+    Ok(StatementResult::Affected { count })
 }
 
 fn update(
@@ -807,6 +993,67 @@ mod tests {
             .map(|r| r[1].to_string().replace('\'', ""))
             .collect();
         assert_eq!(tags, "ecadb");
+    }
+
+    #[test]
+    fn subqueries_run_once_or_once_per_row() {
+        let path = std::env::temp_dir().join(format!("rustdb-runs-{}.rdb", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut db = Database::create(&path).unwrap();
+        db.create_table("c", vec![Column::new("id", DataType::Integer)])
+            .unwrap();
+        db.create_table("o", vec![Column::new("k", DataType::Integer)])
+            .unwrap();
+        for n in 1..=5 {
+            db.insert("c", vec![n.into()]).unwrap();
+        }
+        for k in [2, 4, 4] {
+            db.insert("o", vec![k.into()]).unwrap();
+        }
+        // (query, rows, runs of $1, runs of $2)
+        for (sql, want_rows, want_runs) in [
+            // Not correlated: once, for five rows.
+            ("SELECT id FROM c WHERE id IN (SELECT k FROM o)", 2, [1, 0]),
+            ("SELECT id, (SELECT MAX(k) FROM o) FROM c", 5, [1, 0]),
+            // Never needed: AND stops before it.
+            (
+                "SELECT id FROM c WHERE id > 100 AND id IN (SELECT k FROM o)",
+                0,
+                [0, 0],
+            ),
+            // Correlated: once per row.
+            (
+                "SELECT id FROM c WHERE EXISTS (SELECT 1 FROM o WHERE o.k = c.id)",
+                2,
+                [5, 0],
+            ),
+            // Not correlated inside correlated: the inner one still runs once.
+            (
+                "SELECT id FROM c WHERE EXISTS \
+                 (SELECT 1 FROM o WHERE o.k = c.id AND o.k IN (SELECT id FROM c WHERE id > 3))",
+                1,
+                [5, 1],
+            ),
+            // Correlated with the middle query only: once per middle row, for each
+            // run of the middle one.
+            (
+                "SELECT id FROM c WHERE id IN \
+                 (SELECT k FROM o WHERE EXISTS (SELECT 1 FROM c WHERE c.id = o.k))",
+                2,
+                [1, 3],
+            ),
+        ] {
+            let statement = &rustdb_sql::parse(sql).unwrap()[0];
+            let BoundStatement::Select(select) = bind(statement, &db).unwrap() else {
+                panic!("{sql}");
+            };
+            let mut env = Env::new(&mut db);
+            let got = collect(&plan_select(&select), &mut env).unwrap();
+            assert_eq!(got.len(), want_rows, "{sql}");
+            assert_eq!([env.runs(1), env.runs(2)], want_runs, "{sql}");
+        }
+        db.close().unwrap();
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

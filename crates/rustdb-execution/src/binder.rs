@@ -72,6 +72,13 @@ pub enum BoundStatement {
         table: String,
         rows: Vec<Vec<BoundExpr>>,
     },
+    /// INSERT ... SELECT (Phase 4b part 3, decision D7): the SELECT's columns fill the
+    /// table columns at `targets`, in order; the other columns are `NULL`.
+    InsertSelect {
+        table: String,
+        targets: Vec<usize>,
+        select: Box<BoundSelect>,
+    },
     Select(BoundSelect),
     /// `(column position, new value)`; each column at most once.
     Update {
@@ -247,9 +254,9 @@ pub fn bind(statement: &Statement, schemas: &dyn Schemas) -> Result<BoundStateme
             InsertSource::Values(rows) => {
                 bind_insert(table(schemas, name)?, columns.as_deref(), rows)
             }
-            InsertSource::Select(_) => Err(Error::NotImplemented(
-                "INSERT ... SELECT (Phase 4b part 3, step 4)",
-            )),
+            InsertSource::Select(select) => {
+                bind_insert_select(table(schemas, name)?, columns.as_deref(), select, sub)
+            }
         },
         Statement::Select(select) => bind_select(select, sub).map(BoundStatement::Select),
         Statement::Update {
@@ -320,12 +327,9 @@ fn column(def: &ast::ColumnDef) -> Column {
     }
 }
 
-fn bind_insert(
-    schema: &TableSchema,
-    columns: Option<&[String]>,
-    rows: &[Vec<ast::Expr>],
-) -> Result<BoundStatement> {
-    // Which table column each VALUES position fills.
+/// Which table column each value of an INSERT fills: the listed columns, or all of
+/// them in table order. A NOT NULL column cannot be left out.
+fn insert_targets(schema: &TableSchema, columns: Option<&[String]>) -> Result<Vec<usize>> {
     let targets: Vec<usize> = match columns {
         None => (0..schema.columns.len()).collect(),
         Some(names) => {
@@ -350,6 +354,49 @@ fn bind_insert(
             )));
         }
     }
+    Ok(targets)
+}
+
+/// INSERT ... SELECT: the SELECT gives one column per column filled, each of the
+/// column's type (or always NULL).
+fn bind_insert_select(
+    schema: &TableSchema,
+    columns: Option<&[String]>,
+    select: &ast::Select,
+    sub: Sub,
+) -> Result<BoundStatement> {
+    let targets = insert_targets(schema, columns)?;
+    let select = bind_select(select, sub)?;
+    if select.columns.len() != targets.len() {
+        return Err(Error::InvalidInput(format!(
+            "the SELECT gives {} columns, but {} columns are being filled",
+            select.columns.len(),
+            targets.len()
+        )));
+    }
+    for (out, &i) in select.columns.iter().zip(&targets) {
+        let column = &schema.columns[i];
+        if let Some(t) = out.data_type.filter(|t| *t != column.data_type) {
+            return Err(Error::InvalidInput(format!(
+                "type error: column {}.{} is {}, but the SELECT's column {} is {t}",
+                schema.name, column.name, column.data_type, out.name
+            )));
+        }
+    }
+    Ok(BoundStatement::InsertSelect {
+        table: schema.name.clone(),
+        targets,
+        select: Box::new(select),
+    })
+}
+
+fn bind_insert(
+    schema: &TableSchema,
+    columns: Option<&[String]>,
+    rows: &[Vec<ast::Expr>],
+) -> Result<BoundStatement> {
+    // Which table column each VALUES position fills.
+    let targets = insert_targets(schema, columns)?;
     let mut bound = Vec::with_capacity(rows.len());
     for (r, row) in rows.iter().enumerate() {
         if row.len() != targets.len() {
