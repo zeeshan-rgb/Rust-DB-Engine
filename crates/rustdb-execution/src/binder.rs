@@ -9,7 +9,10 @@
 //!   comparisons between values of the same type, WHERE is BOOLEAN, INSERT and SET
 //!   values match their column. NULL fits anywhere. There are no implicit conversions;
 //! - INSERT column lists have no duplicates, every VALUES row has the right number of
-//!   values, and a NOT NULL column cannot be left out.
+//!   values, and a NOT NULL column cannot be left out;
+//! - a subquery is bound as a SELECT of its own, with the queries around it as outer
+//!   scopes (Phase 4b part 3, design note §4): its shape, its type, where it may appear,
+//!   and whether it is correlated.
 //!
 //! All of this happens before any row is read or written, so these mistakes never
 //! leave a statement half done. What the binder cannot know (a value that turns out
@@ -18,6 +21,7 @@
 //! Errors: a wrong name, type or count is `InvalidInput`; leaving out a NOT NULL
 //! column is `Constraint`.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 
 use rustdb_catalog::{Column, DataType, Database, TableSchema, Value};
@@ -26,7 +30,7 @@ use rustdb_sql::{
     ast, BinaryOp, InSet, InsertSource, Literal, SelectItem, Statement, TypeName, UnaryOp,
 };
 
-use crate::expr::BoundExpr;
+use crate::expr::{BoundExpr, BoundSubquery, SubqueryKind};
 
 /// Where the binder finds table definitions. [`Database`] is one; tests use a list.
 pub trait Schemas {
@@ -218,6 +222,12 @@ pub struct SortKey {
 
 /// Binds one parsed statement against the tables in `schemas`.
 pub fn bind(statement: &Statement, schemas: &dyn Schemas) -> Result<BoundStatement> {
+    let stmt = Stmt::new(schemas);
+    let sub = Sub {
+        stmt: &stmt,
+        outer: None,
+        refused: None,
+    };
     match statement {
         Statement::CreateDatabase { name } => {
             Ok(BoundStatement::CreateDatabase { name: name.clone() })
@@ -241,7 +251,7 @@ pub fn bind(statement: &Statement, schemas: &dyn Schemas) -> Result<BoundStateme
                 "INSERT ... SELECT (Phase 4b part 3, step 4)",
             )),
         },
-        Statement::Select(select) => bind_select(schemas, select).map(BoundStatement::Select),
+        Statement::Select(select) => bind_select(select, sub).map(BoundStatement::Select),
         Statement::Update {
             table: name,
             assignments,
@@ -259,6 +269,7 @@ pub fn bind(statement: &Statement, schemas: &dyn Schemas) -> Result<BoundStateme
                 let mut ctx = Ctx::Row {
                     scope: &scope,
                     clause: "UPDATE SET",
+                    sub,
                 };
                 let expr = bind_value(&schema.columns[i], schema, value, &mut ctx)?;
                 bound.push((i, expr));
@@ -266,7 +277,7 @@ pub fn bind(statement: &Statement, schemas: &dyn Schemas) -> Result<BoundStateme
             Ok(BoundStatement::Update {
                 table: schema.name.clone(),
                 assignments: bound,
-                filter: bind_filter(&scope, filter.as_ref())?,
+                filter: bind_filter(&scope, filter.as_ref(), sub)?,
             })
         }
         Statement::Delete {
@@ -276,7 +287,7 @@ pub fn bind(statement: &Statement, schemas: &dyn Schemas) -> Result<BoundStateme
             let schema = table(schemas, name)?;
             Ok(BoundStatement::Delete {
                 table: schema.name.clone(),
-                filter: bind_filter(&Scope::single(schema), filter.as_ref())?,
+                filter: bind_filter(&Scope::single(schema), filter.as_ref(), sub)?,
             })
         }
     }
@@ -381,13 +392,14 @@ fn bind_value(
     Ok(expr)
 }
 
-fn bind_filter(scope: &Scope, filter: Option<&ast::Expr>) -> Result<Option<BoundExpr>> {
+fn bind_filter(scope: &Scope, filter: Option<&ast::Expr>, sub: Sub) -> Result<Option<BoundExpr>> {
     let Some(filter) = filter else {
         return Ok(None);
     };
     let mut ctx = Ctx::Row {
         scope,
         clause: "WHERE (use HAVING to filter groups)",
+        sub,
     };
     let (expr, ty) = bind_in(filter, &mut ctx)?;
     match ty {
@@ -535,6 +547,7 @@ impl<'a> Scope<'a> {
 fn bind_from<'a>(
     schemas: &'a dyn Schemas,
     from: &ast::FromClause,
+    sub: Sub,
 ) -> Result<(Scope<'a>, BoundFrom)> {
     let mut scope = Scope {
         tables: Vec::new(),
@@ -563,6 +576,8 @@ fn bind_from<'a>(
                 let mut ctx = Ctx::Row {
                     scope: &scope,
                     clause: "ON",
+                    // ON may use outer columns, but holds no subquery (decision D6).
+                    sub: sub.refuse("ON"),
                 };
                 let (expr, ty) = bind_in(on, &mut ctx)?;
                 if let Some(t) = ty.filter(|t| *t != DataType::Boolean) {
@@ -610,8 +625,8 @@ fn has_call(expr: &ast::Expr) -> bool {
     }
 }
 
-fn bind_select(schemas: &dyn Schemas, select: &ast::Select) -> Result<BoundSelect> {
-    let (scope, from) = bind_from(schemas, &select.from)?;
+fn bind_select(select: &ast::Select, sub: Sub) -> Result<BoundSelect> {
+    let (scope, from) = bind_from(sub.stmt.schemas, &select.from, sub)?;
     // Grouped: GROUP BY, or an aggregate in the select list or HAVING (rule §4.2).
     let grouped = !select.group_by.is_empty()
         || select.items.iter().any(|item| match item {
@@ -624,7 +639,7 @@ fn bind_select(schemas: &dyn Schemas, select: &ast::Select) -> Result<BoundSelec
             "HAVING needs GROUP BY or an aggregate (use WHERE to filter rows)".into(),
         ));
     }
-    let filter = bind_filter(&scope, select.filter.as_ref())?;
+    let filter = bind_filter(&scope, select.filter.as_ref(), sub)?;
 
     let mut keys = Vec::new();
     for column in &select.group_by {
@@ -642,11 +657,13 @@ fn bind_select(schemas: &dyn Schemas, select: &ast::Select) -> Result<BoundSelec
             scope: &scope,
             keys: &keys,
             aggregates: &mut aggregates,
+            sub,
         }
     } else {
         Ctx::Row {
             scope: &scope,
             clause: "the select list",
+            sub,
         }
     };
 
@@ -801,6 +818,7 @@ enum Ctx<'a> {
     Row {
         scope: &'a Scope<'a>,
         clause: &'static str,
+        sub: Sub<'a>,
     },
     /// A group row of a grouped SELECT: the select list and HAVING. A column must be a
     /// GROUP BY column; each new aggregate call is added to `aggregates`.
@@ -808,7 +826,124 @@ enum Ctx<'a> {
         scope: &'a Scope<'a>,
         keys: &'a [usize],
         aggregates: &'a mut Vec<Aggregate>,
+        sub: Sub<'a>,
     },
+}
+
+/// The statement being bound: what all its subqueries share.
+struct Stmt<'s> {
+    schemas: &'s dyn Schemas,
+    /// The number the next subquery gets (`$1`, `$2`, ...).
+    next_id: Cell<usize>,
+    /// For each nesting depth (0: the statement itself), whether the query being
+    /// bound there uses a column of a query around it.
+    correlated: RefCell<Vec<bool>>,
+}
+
+impl<'s> Stmt<'s> {
+    fn new(schemas: &'s dyn Schemas) -> Stmt<'s> {
+        Stmt {
+            schemas,
+            next_id: Cell::new(1),
+            correlated: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// A query at `depth` uses a column `level` queries out: it and the queries
+    /// between are correlated.
+    fn uses_outer(&self, depth: usize, level: usize) {
+        let mut flags = self.correlated.borrow_mut();
+        if flags.len() <= depth {
+            flags.resize(depth + 1, false);
+        }
+        for d in depth + 1 - level..=depth {
+            flags[d] = true;
+        }
+    }
+
+    /// Whether the query at `depth` was correlated, clearing the mark for the next
+    /// query bound at that depth.
+    fn take_correlated(&self, depth: usize) -> bool {
+        self.correlated
+            .borrow_mut()
+            .get_mut(depth)
+            .is_some_and(std::mem::take)
+    }
+}
+
+/// A query around the one being bound: an outer scope (design note §4.1).
+struct Frame<'a> {
+    scope: &'a Scope<'a>,
+    /// When the subquery is in the select list or HAVING of a grouped query: that
+    /// query's GROUP BY columns, the only ones a group row has (rule §4.7).
+    keys: Option<&'a [usize]>,
+    parent: Option<&'a Frame<'a>>,
+}
+
+/// What binding a subquery needs from where it is written.
+#[derive(Clone, Copy)]
+struct Sub<'a> {
+    stmt: &'a Stmt<'a>,
+    /// The queries around the one being bound, innermost first.
+    outer: Option<&'a Frame<'a>>,
+    /// Where subqueries may not appear (decision D6): the place, for the error.
+    refused: Option<&'static str>,
+}
+
+impl<'a> Sub<'a> {
+    fn refuse(self, place: &'static str) -> Sub<'a> {
+        Sub {
+            refused: Some(place),
+            ..self
+        }
+    }
+
+    /// How deeply the query being bound is nested: 0 for the statement itself.
+    fn depth(&self) -> usize {
+        let mut depth = 0;
+        let mut frame = self.outer;
+        while let Some(f) = frame {
+            depth += 1;
+            frame = f.parent;
+        }
+        depth
+    }
+
+    /// `t.c` where no table of the query being bound is called `t`: the innermost
+    /// query around it that has a table `t` (rule §4.3). `None` if there is none.
+    fn outer_column(
+        &self,
+        scope: &Scope,
+        column: &ast::ColumnRef,
+    ) -> Result<Option<(BoundExpr, Option<DataType>)>> {
+        let Some(t) = &column.table else {
+            return Ok(None); // Unqualified names never reach outside (rule §4.2).
+        };
+        if scope.find(t).is_some() {
+            return Ok(None); // The inner table wins (rule §4.1).
+        }
+        let mut level = 0;
+        let mut frame = self.outer;
+        while let Some(f) = frame {
+            level += 1;
+            if f.scope.find(t).is_some() {
+                let (i, ty) = f.scope.resolve(column)?;
+                let at = match f.keys {
+                    None => i,
+                    Some(keys) => keys.iter().position(|&k| k == i).ok_or_else(|| {
+                        Error::InvalidInput(format!(
+                            "column {column} is not a GROUP BY column of the grouped query \
+                             around this subquery, so the subquery cannot use it"
+                        ))
+                    })?,
+                };
+                self.stmt.uses_outer(self.depth(), level);
+                return Ok(Some((BoundExpr::Outer { level, column: at }, Some(ty))));
+            }
+            frame = f.parent;
+        }
+        Ok(None)
+    }
 }
 
 /// Binds an expression. `scope` is the table whose columns it may name; `None` where
@@ -820,11 +955,18 @@ pub fn bind_expression(
     scope: Option<&TableSchema>,
 ) -> Result<(BoundExpr, Option<DataType>)> {
     let single = scope.map(Scope::single);
+    let no_tables: Vec<TableSchema> = Vec::new();
+    let stmt = Stmt::new(&no_tables);
     let mut ctx = match &single {
         None => Ctx::Values,
         Some(scope) => Ctx::Row {
             scope,
             clause: "this expression",
+            sub: Sub {
+                stmt: &stmt,
+                outer: None,
+                refused: Some("a single expression"),
+            },
         },
     };
     bind_in(expr, &mut ctx)
@@ -857,12 +999,13 @@ fn bind_call(
     ctx: &mut Ctx,
 ) -> Result<(BoundExpr, Option<DataType>)> {
     let function = aggregate_function(name)?;
-    let (scope, keys, aggregates) = match ctx {
+    let (scope, keys, aggregates, sub) = match ctx {
         Ctx::Group {
             scope,
             keys,
             aggregates,
-        } => (*scope, *keys, &mut **aggregates),
+            sub,
+        } => (*scope, *keys, &mut **aggregates, *sub),
         Ctx::Values => {
             return Err(Error::InvalidInput(format!(
                 "aggregates are not allowed in VALUES: {expr}"
@@ -893,6 +1036,7 @@ fn bind_call(
             let mut inner = Ctx::Row {
                 scope,
                 clause: "an aggregate's argument",
+                sub: sub.refuse("an aggregate's argument"),
             };
             let (arg, ty) = bind_in(&list[0], &mut inner)?;
             (Some(arg), ty)
@@ -928,6 +1072,154 @@ fn bind_call(
     Ok((BoundExpr::Column(keys.len() + index), result_type))
 }
 
+/// Binds the SELECT of a subquery written where `ctx` is, with the query `ctx` belongs
+/// to as its innermost outer scope. Returns its number, the bound SELECT, and whether
+/// it is correlated.
+fn bind_subquery(select: &ast::Select, ctx: &mut Ctx) -> Result<(usize, BoundSelect, bool)> {
+    let (scope, keys, sub) = match ctx {
+        Ctx::Values => {
+            return Err(Error::InvalidInput(
+                "subqueries are not allowed in VALUES (INSERT ... SELECT copies rows from a \
+                 query)"
+                    .into(),
+            ))
+        }
+        Ctx::Row { scope, sub, .. } => (*scope, None, *sub),
+        Ctx::Group {
+            scope, keys, sub, ..
+        } => (*scope, Some(*keys), *sub),
+    };
+    if let Some(place) = sub.refused {
+        return Err(Error::InvalidInput(format!(
+            "subqueries are not allowed in {place}"
+        )));
+    }
+    let frame = Frame {
+        scope,
+        keys,
+        parent: sub.outer,
+    };
+    let inner = Sub {
+        stmt: sub.stmt,
+        outer: Some(&frame),
+        refused: None,
+    };
+    let depth = inner.depth();
+    let id = sub.stmt.next_id.get();
+    sub.stmt.next_id.set(id + 1);
+    sub.stmt.take_correlated(depth); // A fresh mark for this subquery.
+    let bound = bind_select(select, inner)?;
+    Ok((id, bound, sub.stmt.take_correlated(depth)))
+}
+
+/// The type of a subquery's one column; an error unless it selects exactly one
+/// (rule §4.4).
+fn one_column(select: &BoundSelect, used: &str) -> Result<Option<DataType>> {
+    match select.columns.as_slice() {
+        [column] => Ok(column.data_type),
+        columns => Err(Error::InvalidInput(format!(
+            "a subquery {used} must select one column, this one selects {}",
+            columns.len()
+        ))),
+    }
+}
+
+/// Subqueries and IN, bound apart from [`bind_in`] so that its stack frame, used once
+/// per level of a deep expression, stays small.
+#[inline(never)]
+fn bind_set_expr(expr: &ast::Expr, ctx: &mut Ctx) -> Result<(BoundExpr, Option<DataType>)> {
+    let type_error = |what: String| {
+        Err(Error::InvalidInput(format!(
+            "type error: {what}, in {expr}"
+        )))
+    };
+    match expr {
+        ast::Expr::Subquery(select) => {
+            let (id, select, correlated) = bind_subquery(select, ctx)?;
+            let data_type = one_column(&select, "used as a value")?;
+            Ok((
+                BoundExpr::Subquery(Box::new(BoundSubquery {
+                    id,
+                    kind: SubqueryKind::Scalar,
+                    select,
+                    correlated,
+                })),
+                data_type,
+            ))
+        }
+        ast::Expr::Exists(select) => {
+            let (id, select, correlated) = bind_subquery(select, ctx)?;
+            Ok((
+                BoundExpr::Subquery(Box::new(BoundSubquery {
+                    id,
+                    kind: SubqueryKind::Exists,
+                    select,
+                    correlated,
+                })),
+                Some(DataType::Boolean),
+            ))
+        }
+        ast::Expr::In {
+            expr: operand,
+            set,
+            negated,
+        } => {
+            let (x, xt) = bind_in(operand, ctx)?;
+            let bound = match set {
+                InSet::List(values) => {
+                    // Every value has x's type; NULL fits any (rule §4.5).
+                    let mut ty = xt;
+                    let mut list = Vec::with_capacity(values.len());
+                    for value in values {
+                        let (v, vt) = bind_in(value, ctx)?;
+                        match (ty, vt) {
+                            (Some(a), Some(b)) if a != b => {
+                                return type_error(format!(
+                                    "IN compares {operand} with values of one type, but \
+                                     {value} is {b}, not {a}"
+                                ))
+                            }
+                            (None, Some(b)) => ty = Some(b),
+                            _ => {}
+                        }
+                        list.push(v);
+                    }
+                    BoundExpr::InList {
+                        expr: Box::new(x),
+                        list,
+                        negated: *negated,
+                    }
+                }
+                InSet::Subquery(select) => {
+                    let (id, select, correlated) = bind_subquery(select, ctx)?;
+                    let ct = one_column(&select, "after IN")?;
+                    if let (Some(a), Some(b)) = (xt, ct) {
+                        if a != b {
+                            return type_error(format!(
+                                "cannot compare {a} with {b}: {operand} is {a}, and the \
+                                 subquery selects {b}"
+                            ));
+                        }
+                    }
+                    BoundExpr::Subquery(Box::new(BoundSubquery {
+                        id,
+                        kind: SubqueryKind::In {
+                            expr: Box::new(x),
+                            negated: *negated,
+                        },
+                        select,
+                        correlated,
+                    }))
+                }
+            };
+            Ok((bound, Some(DataType::Boolean)))
+        }
+        _ => Err(Error::InvalidInput(format!(
+            "internal error: {expr} is not a subquery or IN"
+        ))),
+    }
+}
+
 fn bind_in(expr: &ast::Expr, ctx: &mut Ctx) -> Result<(BoundExpr, Option<DataType>)> {
     let type_error = |what: String| {
         Err(Error::InvalidInput(format!(
@@ -954,11 +1246,19 @@ fn bind_in(expr: &ast::Expr, ctx: &mut Ctx) -> Result<(BoundExpr, Option<DataTyp
             Ctx::Values => Err(Error::InvalidInput(format!(
                 "column {column} cannot be used here: VALUES has no row to read it from"
             ))),
-            Ctx::Row { scope, .. } => {
+            Ctx::Row { scope, sub, .. } => {
+                if let Some(outer) = sub.outer_column(scope, column)? {
+                    return Ok(outer);
+                }
                 let (i, ty) = scope.resolve(column)?;
                 Ok((BoundExpr::Column(i), Some(ty)))
             }
-            Ctx::Group { scope, keys, .. } => {
+            Ctx::Group {
+                scope, keys, sub, ..
+            } => {
+                if let Some(outer) = sub.outer_column(scope, column)? {
+                    return Ok(outer);
+                }
                 let (i, ty) = scope.resolve(column)?;
                 match keys.iter().position(|&k| k == i) {
                     Some(p) => Ok((BoundExpr::Column(p), Some(ty))),
@@ -982,20 +1282,9 @@ fn bind_in(expr: &ast::Expr, ctx: &mut Ctx) -> Result<(BoundExpr, Option<DataTyp
             Ok((bound, Some(want)))
         }
         ast::Expr::Call { name, args } => bind_call(expr, name, args, ctx),
-        ast::Expr::Subquery(_)
-        | ast::Expr::Exists(_)
-        | ast::Expr::In {
-            set: InSet::Subquery(_),
-            ..
-        } => Err(Error::NotImplemented(
-            "subqueries (Phase 4b part 3, step 3)",
-        )),
-        ast::Expr::In {
-            set: InSet::List(_),
-            ..
-        } => Err(Error::NotImplemented(
-            "IN (...) lists (Phase 4b part 3, step 3)",
-        )),
+        ast::Expr::Subquery(_) | ast::Expr::Exists(_) | ast::Expr::In { .. } => {
+            bind_set_expr(expr, ctx)
+        }
         ast::Expr::IsNull {
             expr: operand,
             negated,

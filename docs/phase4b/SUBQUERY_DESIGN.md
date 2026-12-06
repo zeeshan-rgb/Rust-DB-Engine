@@ -253,6 +253,36 @@ Each step is tested, pushed and CI-checked before the next, as in parts 1 and 2:
    The outer-row stack and the subquery results join `Env` in step 4.
 3. Binder: outer scopes (§4), subquery shapes and types, where subqueries may appear,
    correlation detection; IN lists bound and evaluated end to end.
+
+   **As built (step 3):**
+
+   - `BoundExpr` gains `InList { expr, list, negated }`, `Outer { level, column }` and
+     `Subquery(BoundSubquery { id, kind, select, correlated })`, with `SubqueryKind::
+     {Scalar, Exists, In { expr, negated }}`. Plans print them as `(#0 IN (1, 2))`,
+     `outer #0` (`outer(2) #0` two queries out), `$1`, `(EXISTS $1)`, `(#0 IN $1)`.
+   - Subqueries are numbered `$1`, `$2`, ... in the order written, outermost first.
+   - The binder keeps the queries around a subquery as a chain of outer scopes. A
+     qualified name whose table is not in the subquery's own FROM is looked up there,
+     innermost first; for a group row (select list or HAVING of a grouped query) the
+     column must be a GROUP BY column and is read from the group row.
+   - Correlation: a subquery that uses a column `k` levels out marks itself and the
+     `k - 1` queries between as correlated, so a middle subquery whose own subquery
+     reaches past it counts as correlated too.
+   - Where: WHERE, HAVING and the select list (also inside subqueries), UPDATE SET and
+     WHERE, DELETE WHERE. Refused: "subqueries are not allowed in ON", "... in an
+     aggregate's argument", "... in VALUES (INSERT ... SELECT copies rows from a
+     query)". An ON inside a subquery may still use outer columns.
+   - Shape and types: "a subquery used as a value must select one column, this one
+     selects 3", "a subquery after IN must select one column, ...", "IN compares x
+     with values of one type, but 'a' is TEXT, not INTEGER".
+   - IN lists run (decision D5); list values are evaluated left to right until one
+     matches, and not at all for a NULL `x`. Running a subquery answers "not
+     implemented yet: running subqueries (Phase 4b part 3, step 4)".
+   - The new match arms live in their own functions (`bind_set_expr`, `in_list`) so
+     the deepest expressions still bind and evaluate on a 1 MiB stack.
+   - Tests: `tests/subquery_binding.rs` (every rule in §4 with its message, levels,
+     correlation), `tests/subqueries.rs` (IN lists end to end), and the D5 truth table
+     in `expr.rs`.
 4. Executor: uncorrelated subqueries run once, correlated per row, IN sets with the
    NULL rules, EXISTS stopping early, the scalar row check, plan Display; UPDATE /
    DELETE with subqueries; INSERT ... SELECT; end-to-end tests.

@@ -13,6 +13,10 @@
 //! - **INTEGER:** 64-bit; overflow is an error, never a silent wrap. `/` truncates
 //!   toward zero; division by zero is an error.
 //! - **TEXT** compares byte by byte (case-sensitive); **BOOLEAN**: FALSE < TRUE.
+//! - **`x IN (set)`** (Phase 4b part 3 decision D5): TRUE if a value in the set equals
+//!   `x`; otherwise NULL if `x` is NULL or the set holds a NULL; otherwise FALSE. An
+//!   empty set gives FALSE, even for a NULL `x`. `NOT IN` is `NOT (x IN (set))`. List
+//!   values are evaluated left to right until one matches.
 //!
 //! The binder guarantees operand types. If one is wrong anyway (a bug), evaluation
 //! returns an "internal error" instead of panicking.
@@ -22,6 +26,8 @@ use std::cmp::Ordering;
 use rustdb_catalog::{Database, Value};
 use rustdb_common::{Error, Result};
 use rustdb_sql::BinaryOp;
+
+use crate::binder::BoundSelect;
 
 /// An expression whose names are resolved and whose types are checked.
 #[derive(Debug, Clone, PartialEq)]
@@ -42,6 +48,78 @@ pub enum BoundExpr {
         expr: Box<BoundExpr>,
         negated: bool,
     },
+    /// `x [NOT] IN (v, ...)`.
+    InList {
+        expr: Box<BoundExpr>,
+        list: Vec<BoundExpr>,
+        negated: bool,
+    },
+    /// Column `column` of the row of a query around this one (Phase 4b part 3 §6):
+    /// `level` 1 is the query directly around, 2 the one around that, and so on.
+    Outer {
+        level: usize,
+        column: usize,
+    },
+    /// A subquery, used as a value, with EXISTS or with IN.
+    Subquery(Box<BoundSubquery>),
+}
+
+/// A subquery and how its result is used (Phase 4b part 3 design note §5, §6).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundSubquery {
+    /// `$1`, `$2`, ... in plans: numbered in the order they are written, outermost
+    /// first, across the whole statement.
+    pub id: usize,
+    pub kind: SubqueryKind,
+    pub select: BoundSelect,
+    /// Whether it uses a column of a query around it (also through a subquery inside
+    /// it). A correlated subquery runs again for each row; any other runs once.
+    pub correlated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SubqueryKind {
+    /// `(SELECT ...)`: the value of its one column, NULL for no rows.
+    Scalar,
+    /// `EXISTS (SELECT ...)`.
+    Exists,
+    /// `expr [NOT] IN (SELECT ...)`: `expr` reads the row around the subquery.
+    In { expr: Box<BoundExpr>, negated: bool },
+}
+
+impl BoundExpr {
+    /// The subqueries in this expression, in the order written; not those inside
+    /// them.
+    pub fn subqueries(&self) -> Vec<&BoundSubquery> {
+        let mut out = Vec::new();
+        self.collect_subqueries(&mut out);
+        out
+    }
+
+    fn collect_subqueries<'e>(&'e self, out: &mut Vec<&'e BoundSubquery>) {
+        match self {
+            BoundExpr::Literal(_) | BoundExpr::Column(_) | BoundExpr::Outer { .. } => {}
+            BoundExpr::Not(e) | BoundExpr::Neg(e) | BoundExpr::IsNull { expr: e, .. } => {
+                e.collect_subqueries(out)
+            }
+            BoundExpr::Binary { left, right, .. } => {
+                left.collect_subqueries(out);
+                right.collect_subqueries(out);
+            }
+            BoundExpr::InList { expr, list, .. } => {
+                expr.collect_subqueries(out);
+                for e in list {
+                    e.collect_subqueries(out);
+                }
+            }
+            BoundExpr::Subquery(sub) => {
+                if let SubqueryKind::In { expr, .. } = &sub.kind {
+                    expr.collect_subqueries(out);
+                }
+                out.push(sub);
+            }
+        }
+    }
 }
 
 /// What evaluation needs besides the row (Phase 4b part 3 design note §6): the
@@ -102,7 +180,73 @@ impl BoundExpr {
                 BinaryOp::Or => or(left, right, row, env),
                 _ => apply(*op, left.eval(row, env)?, right.eval(row, env)?),
             },
+            BoundExpr::InList {
+                expr,
+                list,
+                negated,
+            } => in_list(expr, list, *negated, row, env),
+            BoundExpr::Outer { .. } | BoundExpr::Subquery(_) => Err(Error::NotImplemented(
+                "running subqueries (Phase 4b part 3, step 4)",
+            )),
         }
+    }
+}
+
+/// `x [NOT] IN (v, ...)`, apart from [`BoundExpr::eval`] so that its stack frame, used
+/// once per level of a deep expression, stays small.
+#[inline(never)]
+fn in_list(
+    expr: &BoundExpr,
+    list: &[BoundExpr],
+    negated: bool,
+    row: &[Value],
+    env: &mut Env,
+) -> Result<Value> {
+    let x = expr.eval(row, env)?;
+    let mut found = false;
+    let mut has_null = false;
+    if !x.is_null() {
+        for e in list {
+            let v = e.eval(row, env)?;
+            if v.is_null() {
+                has_null = true;
+            } else if compare(&x, &v)? == Ordering::Equal {
+                found = true;
+                break;
+            }
+        }
+    }
+    Ok(in_result(
+        found,
+        x.is_null(),
+        has_null,
+        list.is_empty(),
+        negated,
+    ))
+}
+
+/// The value of `x [NOT] IN (set)` (decision D5), given whether a value equal to `x`
+/// was found, whether `x` is NULL, whether the set holds a NULL, and whether it is
+/// empty.
+pub(crate) fn in_result(
+    found: bool,
+    x_null: bool,
+    set_has_null: bool,
+    set_empty: bool,
+    negated: bool,
+) -> Value {
+    let result = if found {
+        Some(true)
+    } else if set_empty {
+        Some(false)
+    } else if x_null || set_has_null {
+        None
+    } else {
+        Some(false)
+    };
+    match result {
+        None => Value::Null,
+        Some(b) => Value::Boolean(b != negated),
     }
 }
 
@@ -122,6 +266,30 @@ impl std::fmt::Display for BoundExpr {
                 let not = if *negated { " NOT" } else { "" };
                 write!(f, "({expr} IS{not} NULL)")
             }
+            BoundExpr::InList {
+                expr,
+                list,
+                negated,
+            } => {
+                let not = if *negated { " NOT" } else { "" };
+                write!(f, "({expr}{not} IN (")?;
+                for (i, e) in list.iter().enumerate() {
+                    let sep = if i == 0 { "" } else { ", " };
+                    write!(f, "{sep}{e}")?;
+                }
+                f.write_str("))")
+            }
+            // `outer #0`: column 0 of the row around; `outer(2) #0`: two levels out.
+            BoundExpr::Outer { level: 1, column } => write!(f, "outer #{column}"),
+            BoundExpr::Outer { level, column } => write!(f, "outer({level}) #{column}"),
+            BoundExpr::Subquery(sub) => match &sub.kind {
+                SubqueryKind::Scalar => write!(f, "${}", sub.id),
+                SubqueryKind::Exists => write!(f, "(EXISTS ${})", sub.id),
+                SubqueryKind::In { expr, negated } => {
+                    let not = if *negated { " NOT" } else { "" };
+                    write!(f, "({expr}{not} IN ${})", sub.id)
+                }
+            },
         }
     }
 }
@@ -480,6 +648,42 @@ mod tests {
         }
         // The left side always runs.
         assert!(eval(&bin(BinaryOp::And, div_zero.clone(), lit(false))).is_err());
+    }
+
+    #[test]
+    fn in_follows_decision_d5() {
+        // (found, x NULL, set has NULL, set empty) → x IN (set).
+        for (found, x_null, has_null, empty, want) in [
+            (true, false, false, false, Some(true)),
+            (true, false, true, false, Some(true)),
+            (false, false, false, false, Some(false)),
+            (false, false, true, false, None),
+            (false, true, false, false, None),
+            (false, true, true, false, None),
+            // An empty set: FALSE, even for a NULL x.
+            (false, false, false, true, Some(false)),
+            (false, true, false, true, Some(false)),
+        ] {
+            let args = (found, x_null, has_null, empty);
+            assert_eq!(
+                in_result(found, x_null, has_null, empty, false),
+                value(want),
+                "{args:?}"
+            );
+            assert_eq!(
+                in_result(found, x_null, has_null, empty, true),
+                value(want.map(|b| !b)),
+                "NOT {args:?}"
+            );
+        }
+        // A list, evaluated: 1 IN (2, NULL) is NULL; 2 IN (2, NULL) is TRUE.
+        let list = |x: i64| BoundExpr::InList {
+            expr: Box::new(lit(x)),
+            list: vec![lit(2), NULL],
+            negated: false,
+        };
+        assert_eq!(eval(&list(1)).unwrap(), Value::Null);
+        assert_eq!(eval(&list(2)).unwrap(), true.into());
     }
 
     #[test]

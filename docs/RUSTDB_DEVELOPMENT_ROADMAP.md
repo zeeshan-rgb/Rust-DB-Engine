@@ -154,7 +154,8 @@ subqueries.
 - [x] Part 3 decisions D1–D8 (owner), 2026-12-06: all as recommended
 - [x] Part 3 step 1: parser (subqueries, EXISTS, IN, INSERT ... SELECT)
 - [x] Part 3 step 2: evaluation context (`Env`), no change in behaviour
-- [ ] Part 3 steps 3–5: binder, executor, tests and docs
+- [x] Part 3 step 3: binder (outer scopes, correlation), IN lists run
+- [ ] Part 3 steps 4–5: executor, tests and docs
 - [ ] Part 3 approval (owner)
 
 ## First real milestone

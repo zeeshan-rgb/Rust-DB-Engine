@@ -781,32 +781,30 @@ fn aliases_and_qualified_names_on_one_table() {
     }
 }
 
-/// Phase 4b part 3, step 1: the new syntax parses, and the binder answers
-/// "not implemented yet" with the step that brings it, without changing anything.
+/// Phase 4b part 3, steps 1-3: subqueries bind, but are not run until step 4; the
+/// answer names the step and changes nothing.
 #[test]
-fn subqueries_parse_but_are_not_run_yet() {
+fn subqueries_bind_but_are_not_run_yet() {
     let (_dir, mut s) = people();
     let before = snapshot(&mut s);
+    let running = "running subqueries (Phase 4b part 3, step 4)";
     for (sql, step) in [
-        (
-            "SELECT (SELECT age FROM people) FROM people",
-            "subqueries (Phase 4b part 3, step 3)",
-        ),
+        ("SELECT (SELECT age FROM people) FROM people", running),
         (
             "SELECT * FROM people WHERE EXISTS (SELECT * FROM people)",
-            "subqueries (Phase 4b part 3, step 3)",
+            running,
         ),
         (
             "SELECT * FROM people WHERE id IN (SELECT id FROM people)",
-            "subqueries (Phase 4b part 3, step 3)",
-        ),
-        (
-            "DELETE FROM people WHERE id NOT IN (1, 2)",
-            "IN (...) lists (Phase 4b part 3, step 3)",
+            running,
         ),
         (
             "UPDATE people SET age = (SELECT age FROM people) WHERE id = 1",
-            "subqueries (Phase 4b part 3, step 3)",
+            running,
+        ),
+        (
+            "DELETE FROM people WHERE id IN (SELECT id FROM people)",
+            running,
         ),
         (
             "INSERT INTO people SELECT * FROM people",
