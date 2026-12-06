@@ -761,18 +761,22 @@ fn aliases_and_qualified_names_on_one_table() {
         e.to_string(),
         "invalid input: no table named people in FROM (it is called p here)"
     );
-    // Joins bind, then wait for step 3 to run.
+    // Joins run since step 3 (tests/joins.rs has the details); teams is empty here.
     ok(
         &mut s,
         "CREATE TABLE teams (name TEXT PRIMARY KEY, city TEXT)",
     );
-    for sql in [
-        "SELECT * FROM people JOIN teams ON people.team = teams.name",
-        "SELECT p.name, t.city FROM people p LEFT JOIN teams t ON t.name = p.team",
-        "SELECT * FROM people CROSS JOIN teams",
+    for (sql, n) in [
+        (
+            "SELECT * FROM people JOIN teams ON people.team = teams.name",
+            0,
+        ),
+        (
+            "SELECT p.name, t.city FROM people p LEFT JOIN teams t ON t.name = p.team",
+            5,
+        ),
+        ("SELECT * FROM people CROSS JOIN teams", 0),
     ] {
-        let e = fails(&mut s, sql);
-        assert!(matches!(e, Error::NotImplemented(_)), "{sql}: {e}");
-        assert!(e.to_string().contains("step 3"), "{sql}: {e}");
+        assert_eq!(rows(&mut s, sql).len(), n, "{sql}");
     }
 }

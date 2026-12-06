@@ -5,7 +5,7 @@
 //! stream one at a time; only Sort holds them all. Limit stops asking once it has
 //! enough, so `LIMIT 10` reads only as much of the table as it takes to find ten rows.
 //! Every table row travels with the row id it came from, which UPDATE and DELETE
-//! need. Rows Aggregate makes (group rows) have no row id.
+//! need. Rows Aggregate makes (group rows) and joined rows have no row id.
 //!
 //! **Check first, then write (decision D1).** INSERT, UPDATE and DELETE work out every
 //! new row and check it (types, NOT NULL, primary keys, also against each other)
@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use rustdb_catalog::{Database, Row, RowId, TableScan, TableSchema, Value};
 use rustdb_common::{Error, Result};
 
-use crate::binder::{Aggregate, AggregateFunction, BoundStatement, SortKey};
+use crate::binder::{Aggregate, AggregateFunction, BoundStatement, JoinKind, SortKey};
 use crate::expr::{compare, BoundExpr};
 use crate::planner::{plan_select, rows, Plan};
 
@@ -78,6 +78,20 @@ pub fn start(plan: &Plan, db: &Database) -> Result<Box<dyn Operator>> {
             input: start(input, db)?,
             columns: columns.clone(),
         }),
+        Plan::NestedLoopJoin {
+            left,
+            table,
+            kind,
+            on,
+        } => Box::new(NestedLoopJoin {
+            left: start(left, db)?,
+            table: table.clone(),
+            width: db.table(table)?.columns.len(),
+            kind: *kind,
+            on: on.clone(),
+            right: None,
+            current: None,
+        }),
     })
 }
 
@@ -86,6 +100,72 @@ struct Scan(TableScan);
 impl Operator for Scan {
     fn next(&mut self, db: &mut Database) -> Result<Option<Tuple>> {
         Ok(self.0.next(db)?.map(|(rid, row)| (Some(rid), row)))
+    }
+}
+
+/// The NestedLoopJoin step (Phase 4b part 2 design note §6). Reads the joined table
+/// into memory on the first `next`, then streams the left rows: for each, it walks
+/// the table's rows in scan order and hands out every pair that ON keeps, one at a
+/// time.
+struct NestedLoopJoin {
+    left: Box<dyn Operator>,
+    table: String,
+    /// Columns of `table`: how many NULLs pad an unmatched left row.
+    width: usize,
+    kind: JoinKind,
+    on: Option<BoundExpr>,
+    /// The table's rows, read on the first `next`.
+    right: Option<Vec<Row>>,
+    /// The left row being joined: the row, the next right row to try, and whether
+    /// any right row has matched it yet.
+    current: Option<(Row, usize, bool)>,
+}
+
+impl Operator for NestedLoopJoin {
+    fn next(&mut self, db: &mut Database) -> Result<Option<Tuple>> {
+        if self.right.is_none() {
+            // Read before the first left row, so no two scans are open at once.
+            let mut scan = db.scan(&self.table)?;
+            let mut rows = Vec::new();
+            while let Some((_, row)) = scan.next(db)? {
+                rows.push(row);
+            }
+            self.right = Some(rows);
+        }
+        let right = self.right.as_deref().unwrap_or(&[]);
+        loop {
+            if self.current.is_none() {
+                match self.left.next(db)? {
+                    None => return Ok(None),
+                    Some((_, row)) => self.current = Some((row, 0, false)),
+                }
+            }
+            let Some((left, at, matched)) = self.current.as_mut() else {
+                continue;
+            };
+            while *at < right.len() {
+                let mut joined = Vec::with_capacity(left.len() + self.width);
+                joined.extend(left.iter().cloned());
+                joined.extend(right[*at].iter().cloned());
+                *at += 1;
+                // Only TRUE keeps a pair, as in WHERE; CROSS keeps every pair.
+                let keep = match &self.on {
+                    None => true,
+                    Some(on) => on.eval(&joined)? == Value::Boolean(true),
+                };
+                if keep {
+                    *matched = true;
+                    return Ok(Some((None, joined)));
+                }
+            }
+            // Every right row tried. LEFT keeps an unmatched left row, padded.
+            if let Some((mut left, _, matched)) = self.current.take() {
+                if self.kind == JoinKind::Left && !matched {
+                    left.extend(std::iter::repeat_n(Value::Null, self.width));
+                    return Ok(Some((None, left)));
+                }
+            }
+        }
     }
 }
 
@@ -379,11 +459,6 @@ pub fn execute(statement: &BoundStatement, db: &mut Database) -> Result<Statemen
             })
         }
         BoundStatement::Select(select) => {
-            if !select.from.joins.is_empty() {
-                return Err(Error::NotImplemented(
-                    "running joins (Phase 4b part 2, step 3)",
-                ));
-            }
             let plan = plan_select(select);
             let rows = collect(&plan, db)?
                 .into_iter()

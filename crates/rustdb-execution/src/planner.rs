@@ -8,13 +8,23 @@
 //! UPDATE, DELETE:                            Filter ← Scan   (collect, then change)
 //! ```
 //!
+//! With joins (Phase 4b part 2), `Scan` above stands for a left-deep chain, one join
+//! step per joined table, in the order written:
+//!
+//! ```text
+//! NestedLoopJoin ← (NestedLoopJoin ← ... ← Scan first) , Scan joined
+//! ```
+//!
+//! Join order is never changed and WHERE stays above the joins: choosing otherwise is
+//! the cost-based optimizer's job (Phase 8).
+//!
 //! Steps a statement does not need are left out: no WHERE, no Filter. Project comes
 //! last, so ORDER BY can sort on a column that is not selected. In a grouped SELECT,
 //! everything above Aggregate reads group rows (design note §6).
 
 use std::fmt;
 
-use crate::binder::{Aggregate, BoundSelect, SortKey};
+use crate::binder::{Aggregate, BoundFrom, BoundSelect, JoinKind, SortKey};
 use crate::expr::BoundExpr;
 
 /// One step of a plan, and the steps below it that feed it rows.
@@ -22,6 +32,16 @@ use crate::expr::BoundExpr;
 pub enum Plan {
     /// Every row of a table, in storage order.
     Scan { table: String },
+    /// Joins the rows of `left` with those of `table`: for each left row, every row
+    /// of `table` for which `on` is TRUE (CROSS: every row), as one row side by side.
+    /// LEFT keeps a left row that nothing matches once, with NULLs for `table`. The
+    /// table's rows are read once, into memory, before the first left row.
+    NestedLoopJoin {
+        left: Box<Plan>,
+        table: String,
+        kind: JoinKind,
+        on: Option<BoundExpr>,
+    },
     /// Only rows for which `predicate` is TRUE (not FALSE, not NULL).
     Filter {
         input: Box<Plan>,
@@ -51,7 +71,13 @@ pub enum Plan {
 
 /// The plan for a SELECT.
 pub fn plan_select(select: &BoundSelect) -> Plan {
-    let mut plan = rows(&select.from.table, select.filter.as_ref());
+    let mut plan = joined(&select.from);
+    if let Some(predicate) = &select.filter {
+        plan = Plan::Filter {
+            input: Box::new(plan),
+            predicate: predicate.clone(),
+        };
+    }
     if let Some(grouping) = &select.grouping {
         plan = Plan::Aggregate {
             input: Box::new(plan),
@@ -83,6 +109,23 @@ pub fn plan_select(select: &BoundSelect) -> Plan {
     }
 }
 
+/// The joined rows of FROM: a scan of the first table, then one join step per joined
+/// table, left-deep, in the order written.
+fn joined(from: &BoundFrom) -> Plan {
+    let mut plan = Plan::Scan {
+        table: from.table.clone(),
+    };
+    for join in &from.joins {
+        plan = Plan::NestedLoopJoin {
+            left: Box::new(plan),
+            table: join.table.clone(),
+            kind: join.kind,
+            on: join.on.clone(),
+        };
+    }
+    plan
+}
+
 /// The rows of `table` that match `filter` (all rows without one). UPDATE and DELETE
 /// use this to collect the rows they change.
 pub fn rows(table: &str, filter: Option<&BoundExpr>) -> Plan {
@@ -103,6 +146,21 @@ impl Plan {
         write!(f, "{:width$}", "", width = indent * 2)?;
         let input = match self {
             Plan::Scan { table } => return writeln!(f, "Scan {table}"),
+            Plan::NestedLoopJoin {
+                left,
+                table,
+                kind,
+                on,
+            } => {
+                // Both inputs, one indent deeper: the left side, then the table.
+                write!(f, "NestedLoopJoin {}", kind.as_str())?;
+                if let Some(on) = on {
+                    write!(f, " {on}")?;
+                }
+                writeln!(f)?;
+                left.write(f, indent + 1)?;
+                return writeln!(f, "{:width$}Scan {table}", "", width = (indent + 1) * 2);
+            }
             Plan::Filter { input, predicate } => {
                 writeln!(f, "Filter {predicate}")?;
                 input
@@ -181,6 +239,18 @@ mod tests {
                 Column::new("city", DataType::Text),
             ],
         }];
+        let schemas = {
+            let mut s = schemas;
+            s.push(TableSchema {
+                id: 2,
+                name: "cities".into(),
+                columns: vec![
+                    Column::new("name", DataType::Text).primary_key(),
+                    Column::new("country", DataType::Text),
+                ],
+            });
+            s
+        };
         let statement = &rustdb_sql::parse(sql).unwrap()[0];
         match bind(statement, &schemas).unwrap() {
             BoundStatement::Select(s) => plan_select(&s),
@@ -246,6 +316,52 @@ mod tests {
         assert_eq!(
             plan("SELECT city, name FROM users GROUP BY city, name").to_string(),
             "Project #0, #1\n  Aggregate group #3, #1\n    Scan users\n"
+        );
+    }
+
+    #[test]
+    fn joins_are_left_deep_in_the_order_written() {
+        // users is #0-#3, cities #4-#5. WHERE stays above the join.
+        assert_eq!(
+            plan(
+                "SELECT u.name, c.country FROM users u JOIN cities c ON c.name = u.city \
+                 WHERE u.age > 18"
+            )
+            .to_string(),
+            "Project #1, #5\n\
+             \x20 Filter (#2 > 18)\n\
+             \x20   NestedLoopJoin INNER (#4 = #3)\n\
+             \x20     Scan users\n\
+             \x20     Scan cities\n"
+        );
+        // Three tables: the second join's left input is the first join.
+        assert_eq!(
+            plan(
+                "SELECT a.id, b.id FROM users a LEFT JOIN cities c ON c.name = a.city \
+                 CROSS JOIN users b ORDER BY b.id LIMIT 1"
+            )
+            .to_string(),
+            "Project #0, #6\n\
+             \x20 Limit 1\n\
+             \x20   Sort #6\n\
+             \x20     NestedLoopJoin CROSS\n\
+             \x20       NestedLoopJoin LEFT (#4 = #3)\n\
+             \x20         Scan users\n\
+             \x20         Scan cities\n\
+             \x20       Scan users\n"
+        );
+        // Grouping over a join.
+        assert_eq!(
+            plan(
+                "SELECT c.country, COUNT(u.id) FROM cities c LEFT JOIN users u \
+                 ON u.city = c.name GROUP BY c.country"
+            )
+            .to_string(),
+            "Project #0, #1\n\
+             \x20 Aggregate group #1; COUNT(#2)\n\
+             \x20   NestedLoopJoin LEFT (#5 = #0)\n\
+             \x20     Scan cities\n\
+             \x20     Scan users\n"
         );
     }
 }

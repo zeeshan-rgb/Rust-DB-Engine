@@ -149,9 +149,29 @@ col_ref   := name | name.name
   - "aggregates are not allowed in ON: COUNT(*)";
   - "SELECT c.* cannot be used with GROUP BY or aggregates: name the columns".
 - One-table SELECTs with aliases, `t.c` and `t.*` run already. A SELECT with joins
-  binds, then the executor answers "not implemented yet" until step 3 runs it.
+  binds, then the executor answers "not implemented yet" until step 3 runs it (done).
 - Tests: `tests/join_binding.rs` (9 tests, every rule above with its message, and the
   joined-row positions), and a session test for one-table aliases.
+
+**As built (step 3):**
+
+- `Plan::NestedLoopJoin { left, table, kind, on }` (`on` is `None` for CROSS). The
+  planner builds the chain left-deep from `BoundFrom`, in the order written, and puts
+  the WHERE Filter above it. Display prints `NestedLoopJoin LEFT (#4 = #3)` with the
+  left input and `Scan table` one indent deeper.
+- The operator reads the right table into memory on its first `next`, before asking
+  for the first left row, so no two scans are open at once. It then hands out joined
+  rows one at a time (it does not build all pairs first), so LIMIT stops it early.
+- Only TRUE in ON keeps a pair; LEFT pads an unmatched left row with one NULL per
+  right column. Joined rows carry no row id.
+- An error in ON (such as division by zero) stops the query with that error; tables
+  are unchanged and later statements run normally.
+- Tests: a planner test (three plans: INNER with WHERE, LEFT then CROSS with Sort and
+  Limit, grouping over a LEFT join) and `tests/joins.rs` (7 tests on a real file):
+  INNER, LEFT, CROSS; NULL keys, no matches, many matches, empty tables on either
+  side, ON that is never TRUE; self-join; three tables, with the second ON using all
+  three; GROUP BY, HAVING, ORDER BY, LIMIT; WHERE versus ON in a LEFT join; NULL
+  padding of a NOT NULL column; `*` naming repeated columns; row order; an error in ON.
 
 ## 5. Values
 

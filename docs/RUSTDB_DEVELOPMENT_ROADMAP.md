@@ -140,8 +140,10 @@ subqueries.
 - [x] Part 2 step 2: binder: FROM scope over all tables, alias rules (D4), unqualified
   and qualified names (D5), ON scope and type, `*` and `t.*` (D7), qualified GROUP BY
   and ORDER BY; `BoundSelect.from`. Until step 3 the executor answers "not implemented
-  yet" for joins.
-- [ ] Part 2 steps 3–5: nested-loop join, hash join, tests and docs
+  yet" for joins (until step 3).
+- [x] Part 2 step 3: planner and executor: left-deep `NestedLoopJoin` for INNER, LEFT
+  and CROSS, plan Display, end-to-end join tests. All joins run.
+- [ ] Part 2 steps 4–5: hash join, script/model/acceptance tests and docs
 - [ ] Part 2 approval (owner)
 - [ ] Part 3: subqueries
 
