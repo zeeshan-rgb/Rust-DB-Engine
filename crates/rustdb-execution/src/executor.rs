@@ -83,12 +83,34 @@ pub fn start(plan: &Plan, db: &Database) -> Result<Box<dyn Operator>> {
             table,
             kind,
             on,
-        } => Box::new(NestedLoopJoin {
+        } => Box::new(Join {
             left: start(left, db)?,
             table: table.clone(),
             width: db.table(table)?.columns.len(),
             kind: *kind,
             on: on.clone(),
+            keys: None,
+            right: None,
+            current: None,
+        }),
+        Plan::HashJoin {
+            left,
+            table,
+            kind,
+            on,
+            keys,
+            offset,
+        } => Box::new(Join {
+            left: start(left, db)?,
+            table: table.clone(),
+            width: db.table(table)?.columns.len(),
+            kind: *kind,
+            on: Some(on.clone()),
+            keys: Some(HashKeys {
+                left: keys.iter().map(|&(l, _)| l).collect(),
+                right: keys.iter().map(|&(_, r)| r - offset).collect(),
+                map: HashMap::new(),
+            }),
             right: None,
             current: None,
         }),
@@ -103,66 +125,136 @@ impl Operator for Scan {
     }
 }
 
-/// The NestedLoopJoin step (Phase 4b part 2 design note §6). Reads the joined table
-/// into memory on the first `next`, then streams the left rows: for each, it walks
-/// the table's rows in scan order and hands out every pair that ON keeps, one at a
-/// time.
-struct NestedLoopJoin {
+/// The NestedLoopJoin and HashJoin steps (Phase 4b part 2 design note §6). Reads the
+/// joined table into memory on the first `next`, then streams the left rows: for
+/// each, it walks the table rows it has to try, in scan order, and hands out every
+/// pair that ON keeps, one at a time.
+///
+/// The two algorithms differ only in which table rows are tried for a left row:
+/// nested loops try all of them; a hash join only those with the left row's key
+/// values, found in a hash map. Everything else (ON, padding, order) is shared, so
+/// both give the same rows in the same order.
+struct Join {
     left: Box<dyn Operator>,
     table: String,
     /// Columns of `table`: how many NULLs pad an unmatched left row.
     width: usize,
     kind: JoinKind,
     on: Option<BoundExpr>,
+    /// Hash join only.
+    keys: Option<HashKeys>,
     /// The table's rows, read on the first `next`.
     right: Option<Vec<Row>>,
-    /// The left row being joined: the row, the next right row to try, and whether
-    /// any right row has matched it yet.
-    current: Option<(Row, usize, bool)>,
+    current: Option<Current>,
 }
 
-impl Operator for NestedLoopJoin {
+/// A hash join's key columns and its map from key values to table rows.
+struct HashKeys {
+    /// Positions in the left row.
+    left: Vec<usize>,
+    /// Positions in the table's row, paired with `left`.
+    right: Vec<usize>,
+    /// Key values → the table rows that have them, as positions in `Join::right`,
+    /// in scan order. Rows with a NULL in a key column are not in it.
+    map: HashMap<Vec<String>, Vec<usize>>,
+}
+
+/// The key values of `row` at `columns`, or `None` if one is NULL (`=` with NULL is
+/// never TRUE, so such a row matches nothing). The same text key as GROUP BY and the
+/// primary key check, so `1` and `'1'` never meet.
+fn hash_key(row: &[Value], columns: &[usize]) -> Option<Vec<String>> {
+    columns
+        .iter()
+        .map(|&c| match &row[c] {
+            Value::Null => None,
+            value => Some(key_of(value)),
+        })
+        .collect()
+}
+
+/// The left row being joined, the table rows to try for it, and how far along.
+struct Current {
+    row: Row,
+    /// `None`: every table row (nested loops). `Some`: these, in scan order.
+    tries: Option<Vec<usize>>,
+    /// The next entry of `tries` (or the next table row) to try.
+    at: usize,
+    /// Whether any table row has matched it yet.
+    matched: bool,
+}
+
+impl Join {
+    fn read_table(&mut self, db: &mut Database) -> Result<()> {
+        // Read before the first left row, so no two scans are open at once.
+        let mut scan = db.scan(&self.table)?;
+        let mut rows = Vec::new();
+        while let Some((_, row)) = scan.next(db)? {
+            if let Some(keys) = &mut self.keys {
+                if let Some(key) = hash_key(&row, &keys.right) {
+                    keys.map.entry(key).or_default().push(rows.len());
+                }
+            }
+            rows.push(row);
+        }
+        self.right = Some(rows);
+        Ok(())
+    }
+}
+
+impl Operator for Join {
     fn next(&mut self, db: &mut Database) -> Result<Option<Tuple>> {
         if self.right.is_none() {
-            // Read before the first left row, so no two scans are open at once.
-            let mut scan = db.scan(&self.table)?;
-            let mut rows = Vec::new();
-            while let Some((_, row)) = scan.next(db)? {
-                rows.push(row);
-            }
-            self.right = Some(rows);
+            self.read_table(db)?;
         }
         let right = self.right.as_deref().unwrap_or(&[]);
         loop {
             if self.current.is_none() {
-                match self.left.next(db)? {
-                    None => return Ok(None),
-                    Some((_, row)) => self.current = Some((row, 0, false)),
-                }
+                let Some((_, row)) = self.left.next(db)? else {
+                    return Ok(None);
+                };
+                let tries = self.keys.as_ref().map(|keys| {
+                    hash_key(&row, &keys.left)
+                        .and_then(|key| keys.map.get(&key).cloned())
+                        .unwrap_or_default()
+                });
+                self.current = Some(Current {
+                    row,
+                    tries,
+                    at: 0,
+                    matched: false,
+                });
             }
-            let Some((left, at, matched)) = self.current.as_mut() else {
+            let Some(current) = self.current.as_mut() else {
                 continue;
             };
-            while *at < right.len() {
-                let mut joined = Vec::with_capacity(left.len() + self.width);
-                joined.extend(left.iter().cloned());
-                joined.extend(right[*at].iter().cloned());
-                *at += 1;
+            loop {
+                let next = match &current.tries {
+                    None => Some(current.at).filter(|&i| i < right.len()),
+                    Some(tries) => tries.get(current.at).copied(),
+                };
+                let Some(i) = next else { break };
+                current.at += 1;
+                let mut joined = Vec::with_capacity(current.row.len() + self.width);
+                joined.extend(current.row.iter().cloned());
+                joined.extend(right[i].iter().cloned());
                 // Only TRUE keeps a pair, as in WHERE; CROSS keeps every pair.
                 let keep = match &self.on {
                     None => true,
                     Some(on) => on.eval(&joined)? == Value::Boolean(true),
                 };
                 if keep {
-                    *matched = true;
+                    current.matched = true;
                     return Ok(Some((None, joined)));
                 }
             }
-            // Every right row tried. LEFT keeps an unmatched left row, padded.
-            if let Some((mut left, _, matched)) = self.current.take() {
+            // Every candidate tried. LEFT keeps an unmatched left row, padded.
+            if let Some(Current {
+                mut row, matched, ..
+            }) = self.current.take()
+            {
                 if self.kind == JoinKind::Left && !matched {
-                    left.extend(std::iter::repeat_n(Value::Null, self.width));
-                    return Ok(Some((None, left)));
+                    row.extend(std::iter::repeat_n(Value::Null, self.width));
+                    return Ok(Some((None, row)));
                 }
             }
         }

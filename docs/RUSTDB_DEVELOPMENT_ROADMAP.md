@@ -143,7 +143,10 @@ subqueries.
   yet" for joins (until step 3).
 - [x] Part 2 step 3: planner and executor: left-deep `NestedLoopJoin` for INNER, LEFT
   and CROSS, plan Display, end-to-end join tests. All joins run.
-- [ ] Part 2 steps 4–5: hash join, script/model/acceptance tests and docs
+- [x] Part 2 step 4: hash join (D6) for ON conditions with column = column equalities
+  between the two sides; one operator for both algorithms; tests that both give the
+  same rows in the same order.
+- [ ] Part 2 step 5: script/model/acceptance tests, specification and docs
 - [ ] Part 2 approval (owner)
 - [ ] Part 3: subqueries
 

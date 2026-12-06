@@ -15,6 +15,10 @@
 //! NestedLoopJoin ← (NestedLoopJoin ← ... ← Scan first) , Scan joined
 //! ```
 //!
+//! A join step is a HashJoin instead when its ON has, joined by AND, at least one
+//! equality between a column of the left side and a column of the joined table
+//! (decision D6). Both give the same rows in the same order.
+//!
 //! Join order is never changed and WHERE stays above the joins: choosing otherwise is
 //! the cost-based optimizer's job (Phase 8).
 //!
@@ -26,6 +30,7 @@ use std::fmt;
 
 use crate::binder::{Aggregate, BoundFrom, BoundSelect, JoinKind, SortKey};
 use crate::expr::BoundExpr;
+use rustdb_sql::BinaryOp;
 
 /// One step of a plan, and the steps below it that feed it rows.
 #[derive(Debug, Clone, PartialEq)]
@@ -41,6 +46,22 @@ pub enum Plan {
         table: String,
         kind: JoinKind,
         on: Option<BoundExpr>,
+    },
+    /// The same rows as NestedLoopJoin, in the same order, for an ON that has
+    /// equalities `left column = table column` joined by AND. The table's rows are
+    /// read once into a hash map keyed by their `right_keys` values (rows with a NULL
+    /// key are left out: they can never match). For each left row, only the rows under
+    /// its `left_keys` values are tested against the whole of `on`.
+    HashJoin {
+        left: Box<Plan>,
+        table: String,
+        kind: JoinKind,
+        on: BoundExpr,
+        /// The equalities, as pairs of positions in the joined row: a column of the
+        /// left side, then one of the table.
+        keys: Vec<(usize, usize)>,
+        /// Where the table's columns start in the joined row (the left row's width).
+        offset: usize,
     },
     /// Only rows for which `predicate` is TRUE (not FALSE, not NULL).
     Filter {
@@ -116,14 +137,64 @@ fn joined(from: &BoundFrom) -> Plan {
         table: from.table.clone(),
     };
     for join in &from.joins {
-        plan = Plan::NestedLoopJoin {
-            left: Box::new(plan),
-            table: join.table.clone(),
-            kind: join.kind,
-            on: join.on.clone(),
+        let left = Box::new(plan);
+        let keys = join
+            .on
+            .as_ref()
+            .map(|on| equalities(on, join.offset))
+            .unwrap_or_default();
+        plan = match (&join.on, keys.is_empty()) {
+            (Some(on), false) => Plan::HashJoin {
+                left,
+                table: join.table.clone(),
+                kind: join.kind,
+                on: on.clone(),
+                keys,
+                offset: join.offset,
+            },
+            _ => Plan::NestedLoopJoin {
+                left,
+                table: join.table.clone(),
+                kind: join.kind,
+                on: join.on.clone(),
+            },
         };
     }
     plan
+}
+
+/// The equalities `left column = table column` (either way round) that `on` has at
+/// its top level, joined by AND, as (left column, table column), both positions in
+/// the joined row. `offset` is where the table's columns start in the joined row.
+///
+/// Only conditions that must be TRUE for ON to be TRUE count: one under OR or NOT
+/// does not, so `a = b OR ...` falls back to nested loops.
+fn equalities(on: &BoundExpr, offset: usize) -> Vec<(usize, usize)> {
+    match on {
+        BoundExpr::Binary {
+            op: BinaryOp::And,
+            left,
+            right,
+        } => {
+            let mut keys = equalities(left, offset);
+            keys.extend(equalities(right, offset));
+            keys
+        }
+        BoundExpr::Binary {
+            op: BinaryOp::Eq,
+            left,
+            right,
+        } => match (left.as_ref(), right.as_ref()) {
+            (BoundExpr::Column(a), BoundExpr::Column(b)) if *a < offset && *b >= offset => {
+                vec![(*a, *b)]
+            }
+            (BoundExpr::Column(a), BoundExpr::Column(b)) if *b < offset && *a >= offset => {
+                vec![(*b, *a)]
+            }
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
 }
 
 /// The rows of `table` that match `filter` (all rows without one). UPDATE and DELETE
@@ -158,6 +229,24 @@ impl Plan {
                     write!(f, " {on}")?;
                 }
                 writeln!(f)?;
+                left.write(f, indent + 1)?;
+                return writeln!(f, "{:width$}Scan {table}", "", width = (indent + 1) * 2);
+            }
+            Plan::HashJoin {
+                left,
+                table,
+                kind,
+                on,
+                keys,
+                offset: _,
+            } => {
+                // The key pairs (left = table), then the whole ON.
+                write!(f, "HashJoin {} keys", kind.as_str())?;
+                for (i, (l, r)) in keys.iter().enumerate() {
+                    let sep = if i == 0 { " " } else { ", " };
+                    write!(f, "{sep}#{l} = #{r}")?;
+                }
+                writeln!(f, " on {on}")?;
                 left.write(f, indent + 1)?;
                 return writeln!(f, "{:width$}Scan {table}", "", width = (indent + 1) * 2);
             }
@@ -330,7 +419,7 @@ mod tests {
             .to_string(),
             "Project #1, #5\n\
              \x20 Filter (#2 > 18)\n\
-             \x20   NestedLoopJoin INNER (#4 = #3)\n\
+             \x20   HashJoin INNER keys #3 = #4 on (#4 = #3)\n\
              \x20     Scan users\n\
              \x20     Scan cities\n"
         );
@@ -345,7 +434,7 @@ mod tests {
              \x20 Limit 1\n\
              \x20   Sort #6\n\
              \x20     NestedLoopJoin CROSS\n\
-             \x20       NestedLoopJoin LEFT (#4 = #3)\n\
+             \x20       HashJoin LEFT keys #3 = #4 on (#4 = #3)\n\
              \x20         Scan users\n\
              \x20         Scan cities\n\
              \x20       Scan users\n"
@@ -359,9 +448,62 @@ mod tests {
             .to_string(),
             "Project #0, #1\n\
              \x20 Aggregate group #1; COUNT(#2)\n\
-             \x20   NestedLoopJoin LEFT (#5 = #0)\n\
+             \x20   HashJoin LEFT keys #0 = #5 on (#5 = #0)\n\
              \x20     Scan cities\n\
              \x20     Scan users\n"
+        );
+    }
+
+    /// The join step of a plan for `SELECT * FROM users u JOIN cities c ON <on>`.
+    fn join_step(on: &str) -> String {
+        let text = plan(&format!("SELECT * FROM users u JOIN cities c ON {on}")).to_string();
+        text.lines().nth(1).unwrap().trim().to_string()
+    }
+
+    #[test]
+    fn hash_join_needs_a_column_equality_between_the_sides() {
+        // users is #0-#3, cities #4-#5. Either way round; more keys, joined by AND,
+        // at any depth; other conditions stay in ON.
+        assert_eq!(
+            join_step("u.city = c.name"),
+            "HashJoin INNER keys #3 = #4 on (#3 = #4)"
+        );
+        assert_eq!(
+            join_step("c.name = u.city AND u.age > 1 AND c.country = u.name"),
+            "HashJoin INNER keys #3 = #4, #1 = #5 on \
+             (((#4 = #3) AND (#2 > 1)) AND (#5 = #1))"
+        );
+        assert_eq!(
+            join_step("u.age > 1 AND (c.name = u.city AND TRUE)"),
+            "HashJoin INNER keys #3 = #4 on ((#2 > 1) AND ((#4 = #3) AND TRUE))"
+        );
+        // Otherwise nested loops: no equality, one side not a bare column, both
+        // columns of one side, or the equality under OR or NOT.
+        for on in [
+            "u.city <> c.name",
+            "u.id + 0 = u.age",
+            "u.city = u.name",
+            "c.name = c.country",
+            "c.name = 'oslo'",
+            "u.city = c.name OR u.age > 1",
+            "NOT (u.city <> c.name)",
+            "(u.city = c.name) = TRUE",
+        ] {
+            assert!(
+                join_step(on).starts_with("NestedLoopJoin INNER"),
+                "{on}: {}",
+                join_step(on)
+            );
+        }
+        // The second join's left side is both earlier tables.
+        let text = plan(
+            "SELECT * FROM users a JOIN cities c ON c.name = a.city \
+             LEFT JOIN users b ON b.city = c.name AND b.id = a.id",
+        )
+        .to_string();
+        assert!(
+            text.contains("HashJoin LEFT keys #4 = #9, #0 = #6 on"),
+            "{text}"
         );
     }
 }

@@ -120,6 +120,9 @@ pub struct BoundJoin {
     pub kind: JoinKind,
     pub table: String,
     pub on: Option<BoundExpr>,
+    /// Where the table's columns start in the joined row: ON's columns below this
+    /// belong to the tables joined so far, the others to this table.
+    pub offset: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -537,7 +540,7 @@ fn bind_from<'a>(
     }
     let mut joins = Vec::with_capacity(from.joins.len());
     for (k, join) in from.joins.iter().enumerate() {
-        let schema = scope.tables[k + 1].schema;
+        let (schema, offset) = (scope.tables[k + 1].schema, scope.tables[k + 1].offset);
         // ON sees the tables so far and this one, not those joined later.
         scope.visible = k + 2;
         let (kind, on) = match &join.kind {
@@ -565,6 +568,7 @@ fn bind_from<'a>(
             kind,
             table: schema.name.clone(),
             on,
+            offset,
         });
     }
     scope.visible = scope.tables.len();

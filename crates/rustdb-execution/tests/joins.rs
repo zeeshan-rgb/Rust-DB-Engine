@@ -301,6 +301,166 @@ fn row_order_star_names_and_limit() {
     );
 }
 
+/// `sql` with each `EQ(x, y)` written as `x = y`, which the planner runs as a hash
+/// join, or as `NOT (x <> y)`, which means the same but the planner cannot hash, so
+/// it runs as nested loops. `x` and `y` hold no brackets or commas.
+fn expand(sql: &str, hash: bool) -> String {
+    let mut out = String::new();
+    let mut rest = sql;
+    while let Some(at) = rest.find("EQ(") {
+        out.push_str(&rest[..at]);
+        let inner = &rest[at + 3..];
+        let close = inner.find(')').unwrap();
+        let (x, y) = inner[..close].split_once(", ").unwrap();
+        out.push_str(&if hash {
+            format!("{x} = {y}")
+        } else {
+            format!("NOT ({x} <> {y})")
+        });
+        rest = &inner[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Runs `sql` both ways and checks the rows and their order are the same.
+fn same_both_ways(db: &mut Db, sql: &str) -> Vec<String> {
+    let hashed = rows(db, &expand(sql, true));
+    let looped = rows(db, &expand(sql, false));
+    assert_eq!(hashed, looped, "{sql}");
+    hashed
+}
+
+#[test]
+fn hash_join_and_nested_loops_agree() {
+    let mut db = db();
+    // Without ORDER BY too: the order must match, not only the set of rows.
+    for sql in [
+        "SELECT o.id, c.name FROM orders o JOIN customers c ON EQ(c.id, o.customer)",
+        "SELECT o.id, c.name FROM orders o LEFT JOIN customers c ON EQ(c.id, o.customer)",
+        "SELECT c.name, o.id FROM customers c LEFT JOIN orders o ON EQ(o.customer, c.id)",
+        "SELECT c.name, o.id FROM customers c LEFT JOIN orders o \
+         ON EQ(o.customer, c.id) AND o.amount > 25",
+        "SELECT a.id, b.id FROM orders a JOIN orders b ON EQ(a.customer, b.customer)",
+        "SELECT e.name, m.name FROM staff e LEFT JOIN staff m ON EQ(m.id, e.boss)",
+        "SELECT a.id, b.id FROM customers a JOIN customers b \
+         ON EQ(a.city, b.city) AND a.id <> b.id",
+        "SELECT o.id, s.name FROM orders o LEFT JOIN customers c ON EQ(c.id, o.customer) \
+         LEFT JOIN staff s ON EQ(s.id, c.id) AND c.city = 'oslo'",
+        "SELECT c.id, e.x FROM customers c LEFT JOIN empty e ON EQ(e.x, c.id)",
+        "SELECT c.id FROM empty e JOIN customers c ON EQ(e.x, c.id)",
+        "SELECT c.city, COUNT(o.id), SUM(o.amount) FROM customers c \
+         LEFT JOIN orders o ON EQ(o.customer, c.id) GROUP BY c.city",
+        "SELECT o.id FROM orders o JOIN customers c ON EQ(c.id, o.customer) \
+         ORDER BY c.name DESC LIMIT 2",
+    ] {
+        same_both_ways(&mut db, sql);
+    }
+    // Two keys at once.
+    assert_eq!(
+        same_both_ways(
+            &mut db,
+            "SELECT a.id, b.id FROM customers a JOIN customers b \
+             ON EQ(a.city, b.city) AND EQ(b.name, a.name)"
+        ),
+        ["1, 1", "2, 2", "4, 4"]
+    );
+}
+
+#[test]
+fn hash_join_keys_compare_like_equals() {
+    // NULL keys never match (not even each other) and TEXT is case-sensitive.
+    let mut db = db();
+    ok(
+        &mut db,
+        "CREATE TABLE l (k TEXT, n INTEGER); CREATE TABLE r (k TEXT, n INTEGER);
+         INSERT INTO l VALUES ('a', 1), ('A', 2), (NULL, 3), ('1', 4), ('', 5);
+         INSERT INTO r VALUES (NULL, 10), ('a', 11), ('1', 12), ('a', 13), ('', 14);",
+    );
+    assert_eq!(
+        same_both_ways(
+            &mut db,
+            "SELECT l.n, r.n FROM l LEFT JOIN r ON EQ(r.k, l.k)"
+        ),
+        ["1, 11", "1, 13", "2, NULL", "3, NULL", "4, 12", "5, 14"]
+    );
+    // TEXT = INTEGER never reaches the hash map: the binder refuses it.
+    let e = fails(&mut db, "SELECT * FROM l JOIN r ON l.k = r.n");
+    assert!(e.to_string().contains("type error"), "{e}");
+}
+
+/// A small random number generator (xorshift), so the test needs no extra crate and
+/// a failure can be repeated from its seed.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+
+    fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+        items[self.below(items.len() as u64) as usize]
+    }
+}
+
+#[test]
+fn hash_join_and_nested_loops_agree_on_random_data() {
+    let cols = ["a", "b", "c"];
+    for seed in [1u64, 7, 42, 2026] {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut db = db();
+        // Small values, so keys repeat; NULL in about one value of five.
+        let value = |rng: &mut Rng| match rng.below(5) {
+            0 => "NULL".to_string(),
+            _ => rng.below(4).to_string(),
+        };
+        for t in ["p", "q", "s"] {
+            let mut sql = format!("CREATE TABLE {t} (a INTEGER, b INTEGER, c INTEGER);");
+            for _ in 0..rng.below(12) {
+                let (a, b, c) = (value(&mut rng), value(&mut rng), value(&mut rng));
+                sql.push_str(&format!("INSERT INTO {t} VALUES ({a}, {b}, {c});"));
+            }
+            ok(&mut db, &sql);
+        }
+        let kind = |rng: &mut Rng| rng.pick(&["JOIN", "LEFT JOIN"]);
+        let eq = |rng: &mut Rng, l: &str, r: &str| {
+            format!("EQ({l}.{}, {r}.{})", rng.pick(&cols), rng.pick(&cols))
+        };
+        let extra = |rng: &mut Rng, t: &str| match rng.below(3) {
+            0 => String::new(),
+            1 => format!(" AND {t}.{} > 1", rng.pick(&cols)),
+            _ => format!(" AND {t}.{} IS NOT NULL", rng.pick(&cols)),
+        };
+        for _ in 0..40 {
+            let mut sql = format!(
+                "SELECT * FROM p {} q ON {}{}",
+                kind(&mut rng),
+                eq(&mut rng, "p", "q"),
+                extra(&mut rng, "q")
+            );
+            if rng.below(2) == 0 {
+                sql.push_str(&format!(" AND {}", eq(&mut rng, "q", "p")));
+            }
+            if rng.below(2) == 0 {
+                let left = rng.pick(&["p", "q"]);
+                sql.push_str(&format!(
+                    " {} s ON {}{}",
+                    kind(&mut rng),
+                    eq(&mut rng, "s", left),
+                    extra(&mut rng, "p")
+                ));
+            }
+            if rng.below(3) == 0 {
+                sql.push_str(" WHERE p.a IS NOT NULL");
+            }
+            same_both_ways(&mut db, &sql);
+        }
+    }
+}
+
 #[test]
 fn errors_while_joining_stop_the_query() {
     let mut db = db();

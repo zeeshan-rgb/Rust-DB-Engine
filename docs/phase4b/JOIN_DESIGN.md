@@ -173,6 +173,37 @@ col_ref   := name | name.name
   three; GROUP BY, HAVING, ORDER BY, LIMIT; WHERE versus ON in a LEFT join; NULL
   padding of a NOT NULL column; `*` naming repeated columns; row order; an error in ON.
 
+**As built (step 4):**
+
+- The planner makes a join step a `HashJoin` when its ON has, at the top level and
+  joined only by AND, at least one `column = column` with one column from the left
+  side and the other from the joined table (either way round). An equality under OR
+  or NOT, between two columns of one side, or with anything other than a bare column
+  (`a.x + 0 = b.y`) does not count, and the step stays a NestedLoopJoin. CROSS JOIN is
+  always nested loops.
+- `BoundJoin` gained `offset` (where the table's columns start in the joined row), so
+  the planner can tell which side a column belongs to.
+- One operator runs both. It reads the table once; for a hash join it also builds a
+  map from key values to the table's rows (in scan order), leaving out rows with a
+  NULL key. For each left row a hash join tries only the rows under its key values (a
+  NULL in the left key: none); nested loops try every row. The tried rows are then
+  tested against the **whole** ON and padded for LEFT exactly as before, so both give
+  the same rows in the same order.
+- Display: `HashJoin INNER keys #3 = #4 on (#4 = #3)`: the key pairs (left = table),
+  then the whole ON.
+- **One difference, on purpose:** an error in ON (such as division by zero) can only
+  happen for pairs that are tested. A hash join tests fewer pairs, so a query whose
+  ON fails for a pair with different keys fails under nested loops but can succeed
+  under a hash join. SQL does not fix the order in which conditions are evaluated, and
+  other databases behave this way too; queries that do not fail give the same rows.
+- Tests: a planner test (which ON conditions give a hash join and which do not, two
+  keys, a second join keyed on both earlier tables); in `tests/joins.rs`, the same
+  queries run both ways (each `a = b` written once as `a = b`, hashed, and once as
+  `NOT (a <> b)`, the same meaning but not hashable) must give the same rows in the
+  same order: 13 fixed queries, NULL/case/empty-text keys, and 160 random queries on
+  random tables with repeated keys and NULLs (4 seeds). Reversing the hash join's row
+  order made all three of these tests fail (checked, then put back).
+
 ## 5. Values
 
 - **The joined row** is the rows of all tables side by side, in FROM order:
