@@ -137,7 +137,11 @@ subqueries.
   `FromClause`/`TableRef`/`Join`, `ColumnRef` (qualified names) in expressions,
   GROUP BY and ORDER BY, `t.*`, 16-table limit; RIGHT/FULL/NATURAL/USING refused by
   name. Until step 2 the binder answers "not implemented yet" for join syntax.
-- [ ] Part 2 steps 2–5: binder, nested-loop join, hash join, tests and docs
+- [x] Part 2 step 2: binder: FROM scope over all tables, alias rules (D4), unqualified
+  and qualified names (D5), ON scope and type, `*` and `t.*` (D7), qualified GROUP BY
+  and ORDER BY; `BoundSelect.from`. Until step 3 the executor answers "not implemented
+  yet" for joins.
+- [ ] Part 2 steps 3–5: nested-loop join, hash join, tests and docs
 - [ ] Part 2 approval (owner)
 - [ ] Part 3: subqueries
 

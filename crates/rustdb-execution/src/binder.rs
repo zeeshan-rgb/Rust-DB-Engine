@@ -2,7 +2,9 @@
 //!
 //! The parser only knows that text is well-formed SQL. The binder checks it against
 //! the database:
-//! - every table and column named exists; column names become row positions;
+//! - every table and column named exists; column names become row positions. In a
+//!   SELECT with joins the row is the FROM tables' rows side by side, and names are
+//!   resolved over all of them (Phase 4b part 2, design note §4);
 //! - every expression is well-typed: arithmetic on INTEGER, `AND OR NOT` on BOOLEAN,
 //!   comparisons between values of the same type, WHERE is BOOLEAN, INSERT and SET
 //!   values match their column. NULL fits anywhere. There are no implicit conversions;
@@ -79,12 +81,13 @@ pub enum BoundStatement {
 
 /// A SELECT ready to plan.
 ///
-/// Without `grouping`, `columns` and `order_by` read table rows. With it, they read
-/// *group rows*: the GROUP BY values, then one value per aggregate (Phase 4b design
-/// note §6). `filter` (WHERE) always reads table rows.
+/// Without `grouping`, `columns` and `order_by` read joined rows (with one table in
+/// FROM, simply its rows). With it, they read *group rows*: the GROUP BY values, then
+/// one value per aggregate (Phase 4b design note §6). `filter` (WHERE) always reads
+/// joined rows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoundSelect {
-    pub table: String,
+    pub from: BoundFrom,
     pub columns: Vec<OutputColumn>,
     pub filter: Option<BoundExpr>,
     pub grouping: Option<Grouping>,
@@ -92,11 +95,55 @@ pub struct BoundSelect {
     pub limit: Option<u64>,
 }
 
+/// The tables of a SELECT: the first, then each joined one, left to right. The joined
+/// row is their rows side by side, in this order (Phase 4b part 2 design note §5).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundFrom {
+    pub table: String,
+    pub joins: Vec<BoundJoin>,
+}
+
+impl BoundFrom {
+    /// One table, no joins.
+    pub fn table(name: &str) -> BoundFrom {
+        BoundFrom {
+            table: name.into(),
+            joins: Vec::new(),
+        }
+    }
+}
+
+/// One join: its kind, the table it adds and, except for CROSS JOIN, the ON condition.
+/// ON reads the joined row so far, the new table's columns included.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundJoin {
+    pub kind: JoinKind,
+    pub table: String,
+    pub on: Option<BoundExpr>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinKind {
+    Inner,
+    Left,
+    Cross,
+}
+
+impl JoinKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JoinKind::Inner => "INNER",
+            JoinKind::Left => "LEFT",
+            JoinKind::Cross => "CROSS",
+        }
+    }
+}
+
 /// What a grouped SELECT (GROUP BY, or any aggregate) adds.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Grouping {
-    /// GROUP BY columns, as table column positions; empty without GROUP BY (then the
-    /// whole table is one group). The group row starts with their values.
+    /// GROUP BY columns, as positions in the joined row; empty without GROUP BY (then
+    /// the whole input is one group). The group row starts with their values.
     pub keys: Vec<usize>,
     /// Each distinct aggregate call once, in order of first use. The group row goes
     /// on with their values.
@@ -154,7 +201,8 @@ pub struct OutputColumn {
     pub data_type: Option<DataType>,
 }
 
-/// One ORDER BY key: a table column (which need not be selected), a GROUP BY column,
+/// One ORDER BY key: a column of a FROM table (which need not be selected), a GROUP BY
+/// column,
 /// or the expression behind a select-list alias (Phase 4b decision D4). It reads the
 /// same rows as the select list.
 #[derive(Debug, Clone, PartialEq)]
@@ -181,19 +229,14 @@ pub fn bind(statement: &Statement, schemas: &dyn Schemas) -> Result<BoundStateme
             columns,
             rows,
         } => bind_insert(table(schemas, name)?, columns.as_deref(), rows),
-        Statement::Select(select) => {
-            if !select.from.joins.is_empty() || select.from.table.alias.is_some() {
-                return Err(Error::NotImplemented(JOINS_LATER));
-            }
-            bind_select(table(schemas, &select.from.table.name)?, select)
-                .map(BoundStatement::Select)
-        }
+        Statement::Select(select) => bind_select(schemas, select).map(BoundStatement::Select),
         Statement::Update {
             table: name,
             assignments,
             filter,
         } => {
             let schema = table(schemas, name)?;
+            let scope = Scope::single(schema);
             let mut seen = HashSet::new();
             let mut bound = Vec::with_capacity(assignments.len());
             for (name, value) in assignments {
@@ -202,7 +245,7 @@ pub fn bind(statement: &Statement, schemas: &dyn Schemas) -> Result<BoundStateme
                     return Err(Error::InvalidInput(format!("column {name} is set twice")));
                 }
                 let mut ctx = Ctx::Row {
-                    schema,
+                    scope: &scope,
                     clause: "UPDATE SET",
                 };
                 let expr = bind_value(&schema.columns[i], schema, value, &mut ctx)?;
@@ -211,7 +254,7 @@ pub fn bind(statement: &Statement, schemas: &dyn Schemas) -> Result<BoundStateme
             Ok(BoundStatement::Update {
                 table: schema.name.clone(),
                 assignments: bound,
-                filter: bind_filter(schema, filter.as_ref())?,
+                filter: bind_filter(&scope, filter.as_ref())?,
             })
         }
         Statement::Delete {
@@ -221,7 +264,7 @@ pub fn bind(statement: &Statement, schemas: &dyn Schemas) -> Result<BoundStateme
             let schema = table(schemas, name)?;
             Ok(BoundStatement::Delete {
                 table: schema.name.clone(),
-                filter: bind_filter(schema, filter.as_ref())?,
+                filter: bind_filter(&Scope::single(schema), filter.as_ref())?,
             })
         }
     }
@@ -326,12 +369,12 @@ fn bind_value(
     Ok(expr)
 }
 
-fn bind_filter(schema: &TableSchema, filter: Option<&ast::Expr>) -> Result<Option<BoundExpr>> {
+fn bind_filter(scope: &Scope, filter: Option<&ast::Expr>) -> Result<Option<BoundExpr>> {
     let Some(filter) = filter else {
         return Ok(None);
     };
     let mut ctx = Ctx::Row {
-        schema,
+        scope,
         clause: "WHERE (use HAVING to filter groups)",
     };
     let (expr, ty) = bind_in(filter, &mut ctx)?;
@@ -343,15 +386,195 @@ fn bind_filter(schema: &TableSchema, filter: Option<&ast::Expr>) -> Result<Optio
     }
 }
 
-/// What the binder answers for join syntax until Phase 4b part 2 step 2 binds it.
-const JOINS_LATER: &str = "JOIN, table aliases, table.column and table.* (Phase 4b part 2, step 2)";
+/// The tables a statement reads, side by side: what the names in it can mean (Phase
+/// 4b part 2 design note §4). UPDATE, DELETE and single-table SELECTs have one table.
+struct Scope<'a> {
+    tables: Vec<ScopeTable<'a>>,
+    /// How many tables, from the left, names may use. All of them, except while an
+    /// ON condition is bound: it sees the tables joined so far and the new one.
+    visible: usize,
+}
 
-/// The name of an unqualified column; qualified ones (`t.c`) wait for step 2.
-fn unqualified(column: &ast::ColumnRef) -> Result<&str> {
-    match column.table {
-        None => Ok(&column.column),
-        Some(_) => Err(Error::NotImplemented(JOINS_LATER)),
+struct ScopeTable<'a> {
+    /// The alias, if the table has one, else the table's name (decision D4).
+    name: String,
+    schema: &'a TableSchema,
+    /// Where its columns start in the joined row.
+    offset: usize,
+}
+
+impl<'a> Scope<'a> {
+    fn single(schema: &'a TableSchema) -> Scope<'a> {
+        Scope {
+            tables: vec![ScopeTable {
+                name: schema.name.clone(),
+                schema,
+                offset: 0,
+            }],
+            visible: 1,
+        }
     }
+
+    /// Adds a table on the right; it becomes visible. Two tables may not share a name.
+    fn push(&mut self, schema: &'a TableSchema, alias: Option<&String>) -> Result<()> {
+        let name = alias.cloned().unwrap_or_else(|| schema.name.clone());
+        if let Some(other) = self.tables.iter().find(|t| t.name == name) {
+            return Err(Error::InvalidInput(
+                if alias.is_none() && other.name == other.schema.name {
+                    format!("table {name} appears twice in FROM: give each an alias")
+                } else {
+                    format!("two tables in FROM are called {name}: give each its own alias")
+                },
+            ));
+        }
+        let offset = self
+            .tables
+            .last()
+            .map_or(0, |t| t.offset + t.schema.columns.len());
+        self.tables.push(ScopeTable {
+            name,
+            schema,
+            offset,
+        });
+        self.visible = self.tables.len();
+        Ok(())
+    }
+
+    /// The table called `name` here, and its place from the left.
+    fn find(&self, name: &str) -> Option<(usize, &ScopeTable<'a>)> {
+        self.tables.iter().enumerate().find(|(_, t)| t.name == name)
+    }
+
+    /// A table named in `t.c` or `t.*`.
+    fn table_named(&self, name: &str) -> Result<&ScopeTable<'a>> {
+        match self.find(name) {
+            Some((k, _)) if k >= self.visible => Err(Error::InvalidInput(format!(
+                "table {name} is joined after this ON condition, so the condition cannot use it"
+            ))),
+            Some((_, table)) => Ok(table),
+            None => Err(Error::InvalidInput(
+                // A table with an alias is known only by its alias (decision D4).
+                match self.tables.iter().find(|t| t.schema.name == name) {
+                    Some(aliased) => format!(
+                        "no table named {name} in FROM (it is called {} here)",
+                        aliased.name
+                    ),
+                    None => format!("no table named {name} in FROM"),
+                },
+            )),
+        }
+    }
+
+    /// Where a column is in the joined row, and its type (rules §4.2 and §4.3).
+    fn resolve(&self, column: &ast::ColumnRef) -> Result<(usize, DataType)> {
+        let name = &column.column;
+        if let Some(t) = &column.table {
+            let table = self.table_named(t)?;
+            let i = table.schema.column_index(name).ok_or_else(|| {
+                Error::InvalidInput(format!("table {t} has no column named {name}"))
+            })?;
+            return Ok((table.offset + i, table.schema.columns[i].data_type));
+        }
+        // Unqualified: exactly one visible table must have the column (decision D5).
+        let has: Vec<(usize, &ScopeTable, usize)> = self
+            .tables
+            .iter()
+            .enumerate()
+            .filter_map(|(k, t)| t.schema.column_index(name).map(|i| (k, t, i)))
+            .collect();
+        let visible: Vec<_> = has.iter().filter(|(k, _, _)| *k < self.visible).collect();
+        match visible.as_slice() {
+            [(_, table, i)] => Ok((table.offset + i, table.schema.columns[*i].data_type)),
+            [] => Err(Error::InvalidInput(match has.first() {
+                Some((_, later, _)) => format!(
+                    "column {name} belongs to table {}, which is joined after this ON \
+                     condition",
+                    later.name
+                ),
+                None if self.tables.len() == 1 => {
+                    format!("table {} has no column named {name}", self.tables[0].name)
+                }
+                None => format!("no table in FROM has a column named {name}"),
+            })),
+            several => Err(Error::InvalidInput(format!(
+                "column {name} is ambiguous: {}",
+                several
+                    .iter()
+                    .map(|(_, t, _)| format!("{}.{name}", t.name))
+                    .collect::<Vec<_>>()
+                    .join(" or ")
+            ))),
+        }
+    }
+
+    /// Every column of `table`, as output columns named after themselves.
+    fn columns_of(table: &ScopeTable, out: &mut Vec<OutputColumn>) {
+        for (i, c) in table.schema.columns.iter().enumerate() {
+            out.push(OutputColumn {
+                name: c.name.clone(),
+                expr: BoundExpr::Column(table.offset + i),
+                data_type: Some(c.data_type),
+            });
+        }
+    }
+}
+
+/// The FROM clause: its scope, and the bound tables and ON conditions.
+fn bind_from<'a>(
+    schemas: &'a dyn Schemas,
+    from: &ast::FromClause,
+) -> Result<(Scope<'a>, BoundFrom)> {
+    let mut scope = Scope {
+        tables: Vec::new(),
+        visible: 0,
+    };
+    // Every table first, so that an ON naming a later table is told so (rule §4.4),
+    // rather than that no such table exists.
+    let first = table(schemas, &from.table.name)?;
+    scope.push(first, from.table.alias.as_ref())?;
+    for join in &from.joins {
+        scope.push(table(schemas, &join.table.name)?, join.table.alias.as_ref())?;
+    }
+    let mut joins = Vec::with_capacity(from.joins.len());
+    for (k, join) in from.joins.iter().enumerate() {
+        let schema = scope.tables[k + 1].schema;
+        // ON sees the tables so far and this one, not those joined later.
+        scope.visible = k + 2;
+        let (kind, on) = match &join.kind {
+            ast::JoinKind::Inner(on) => (JoinKind::Inner, Some(on)),
+            ast::JoinKind::Left(on) => (JoinKind::Left, Some(on)),
+            ast::JoinKind::Cross => (JoinKind::Cross, None),
+        };
+        let on = match on {
+            None => None,
+            Some(on) => {
+                let mut ctx = Ctx::Row {
+                    scope: &scope,
+                    clause: "ON",
+                };
+                let (expr, ty) = bind_in(on, &mut ctx)?;
+                if let Some(t) = ty.filter(|t| *t != DataType::Boolean) {
+                    return Err(Error::InvalidInput(format!(
+                        "type error: ON needs a BOOLEAN, but {on} is {t}"
+                    )));
+                }
+                Some(expr)
+            }
+        };
+        joins.push(BoundJoin {
+            kind,
+            table: schema.name.clone(),
+            on,
+        });
+    }
+    scope.visible = scope.tables.len();
+    Ok((
+        scope,
+        BoundFrom {
+            table: first.name.clone(),
+            joins,
+        },
+    ))
 }
 
 /// Whether `expr` contains a function call. Every function is an aggregate for now,
@@ -365,7 +588,8 @@ fn has_call(expr: &ast::Expr) -> bool {
     }
 }
 
-fn bind_select(schema: &TableSchema, select: &ast::Select) -> Result<BoundSelect> {
+fn bind_select(schemas: &dyn Schemas, select: &ast::Select) -> Result<BoundSelect> {
+    let (scope, from) = bind_from(schemas, &select.from)?;
     // Grouped: GROUP BY, or an aggregate in the select list or HAVING (rule §4.2).
     let grouped = !select.group_by.is_empty()
         || select.items.iter().any(|item| match item {
@@ -378,15 +602,14 @@ fn bind_select(schema: &TableSchema, select: &ast::Select) -> Result<BoundSelect
             "HAVING needs GROUP BY or an aggregate (use WHERE to filter rows)".into(),
         ));
     }
-    let filter = bind_filter(schema, select.filter.as_ref())?;
+    let filter = bind_filter(&scope, select.filter.as_ref())?;
 
     let mut keys = Vec::new();
     for column in &select.group_by {
-        let name = unqualified(column)?;
-        let i = column_index(schema, name)?;
+        let (i, _) = scope.resolve(column)?;
         if keys.contains(&i) {
             return Err(Error::InvalidInput(format!(
-                "column {name} is listed twice in GROUP BY"
+                "column {column} is listed twice in GROUP BY"
             )));
         }
         keys.push(i);
@@ -394,13 +617,13 @@ fn bind_select(schema: &TableSchema, select: &ast::Select) -> Result<BoundSelect
     let mut aggregates = Vec::new();
     let mut ctx = if grouped {
         Ctx::Group {
-            schema,
+            scope: &scope,
             keys: &keys,
             aggregates: &mut aggregates,
         }
     } else {
         Ctx::Row {
-            schema,
+            scope: &scope,
             clause: "the select list",
         }
     };
@@ -416,15 +639,20 @@ fn bind_select(schema: &TableSchema, select: &ast::Select) -> Result<BoundSelect
                             .into(),
                     ));
                 }
-                for (i, c) in schema.columns.iter().enumerate() {
-                    columns.push(OutputColumn {
-                        name: c.name.clone(),
-                        expr: BoundExpr::Column(i),
-                        data_type: Some(c.data_type),
-                    });
+                // Every column of every table, in FROM order (decision D7).
+                for table in &scope.tables {
+                    Scope::columns_of(table, &mut columns);
                 }
             }
-            SelectItem::TableWildcard(_) => return Err(Error::NotImplemented(JOINS_LATER)),
+            SelectItem::TableWildcard(name) => {
+                if grouped {
+                    return Err(Error::InvalidInput(format!(
+                        "SELECT {name}.* cannot be used with GROUP BY or aggregates: name the \
+                         columns"
+                    )));
+                }
+                Scope::columns_of(scope.table_named(name)?, &mut columns);
+            }
             SelectItem::Expr { expr, alias } => {
                 let (bound, data_type) = bind_in(expr, &mut ctx)?;
                 let name = match (alias, expr) {
@@ -458,18 +686,18 @@ fn bind_select(schema: &TableSchema, select: &ast::Select) -> Result<BoundSelect
     for o in &select.order_by {
         order_by.push(SortKey {
             expr: sort_key(
-                schema,
+                &scope,
                 select,
                 &columns,
                 grouped.then_some(&keys),
-                unqualified(&o.column)?,
+                &o.column,
             )?,
             descending: o.descending,
         });
     }
 
     Ok(BoundSelect {
-        table: schema.name.clone(),
+        from,
         columns,
         filter,
         grouping: grouped.then_some(Grouping {
@@ -483,42 +711,60 @@ fn bind_select(schema: &TableSchema, select: &ast::Select) -> Result<BoundSelect
 }
 
 /// What `ORDER BY name` sorts on (decision D4): a select-list alias first, as in
-/// standard SQL; else a table column, which in a grouped SELECT (`keys` given) must be
-/// a GROUP BY column.
+/// standard SQL (only for an unqualified name); else a column of a FROM table, which
+/// in a grouped SELECT (`keys` given) must be a GROUP BY column.
 fn sort_key(
-    schema: &TableSchema,
+    scope: &Scope,
     select: &ast::Select,
     columns: &[OutputColumn],
     keys: Option<&Vec<usize>>,
-    name: &str,
+    column: &ast::ColumnRef,
 ) -> Result<BoundExpr> {
-    // Only `AS` aliases count. With `*` there are none; then `columns` and
-    // `select.items` differ in length, but no alias is found either way.
-    let aliased: Vec<usize> = select
-        .items
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| matches!(item, SelectItem::Expr { alias: Some(a), .. } if a == name))
-        .map(|(i, _)| i)
-        .collect();
-    match aliased.as_slice() {
-        [i] => return Ok(columns[*i].expr.clone()),
-        [_, _, ..] => {
-            return Err(Error::InvalidInput(format!(
-                "ORDER BY {name} is ambiguous: more than one select-list column is named \
-                 {name}"
-            )))
+    if column.table.is_none() {
+        let name = &column.column;
+        // Only `AS` aliases count. Items and output columns line up one to one only
+        // when no item is `*` or `t.*`, so the alias's output column is counted.
+        let mut aliased = Vec::new();
+        let mut at = 0;
+        for item in &select.items {
+            match item {
+                SelectItem::Expr { alias, .. } => {
+                    if alias.as_ref() == Some(name) {
+                        aliased.push(at);
+                    }
+                    at += 1;
+                }
+                SelectItem::Wildcard => {
+                    at += scope
+                        .tables
+                        .iter()
+                        .map(|t| t.schema.columns.len())
+                        .sum::<usize>()
+                }
+                SelectItem::TableWildcard(t) => {
+                    at += scope.table_named(t).map_or(0, |t| t.schema.columns.len())
+                }
+            }
         }
-        [] => {}
+        match aliased.as_slice() {
+            [i] => return Ok(columns[*i].expr.clone()),
+            [_, _, ..] => {
+                return Err(Error::InvalidInput(format!(
+                    "ORDER BY {name} is ambiguous: more than one select-list column is \
+                     named {name}"
+                )))
+            }
+            [] => {}
+        }
     }
-    let i = column_index(schema, name)?;
+    let (i, _) = scope.resolve(column)?;
     match keys {
         None => Ok(BoundExpr::Column(i)),
         Some(keys) => match keys.iter().position(|&k| k == i) {
             Some(p) => Ok(BoundExpr::Column(p)),
             None => Err(Error::InvalidInput(format!(
-                "ORDER BY {name}: in a grouped SELECT, ORDER BY names a GROUP BY column or \
-                 a select-list alias"
+                "ORDER BY {column}: in a grouped SELECT, ORDER BY names a GROUP BY column \
+                 or a select-list alias"
             ))),
         },
     }
@@ -529,15 +775,15 @@ fn sort_key(
 enum Ctx<'a> {
     /// No row to read: INSERT VALUES.
     Values,
-    /// One table row. `clause` names the place, for the error about aggregates.
+    /// One (joined) row. `clause` names the place, for the error about aggregates.
     Row {
-        schema: &'a TableSchema,
+        scope: &'a Scope<'a>,
         clause: &'static str,
     },
     /// A group row of a grouped SELECT: the select list and HAVING. A column must be a
     /// GROUP BY column; each new aggregate call is added to `aggregates`.
     Group {
-        schema: &'a TableSchema,
+        scope: &'a Scope<'a>,
         keys: &'a [usize],
         aggregates: &'a mut Vec<Aggregate>,
     },
@@ -551,10 +797,11 @@ pub fn bind_expression(
     expr: &ast::Expr,
     scope: Option<&TableSchema>,
 ) -> Result<(BoundExpr, Option<DataType>)> {
-    let mut ctx = match scope {
+    let single = scope.map(Scope::single);
+    let mut ctx = match &single {
         None => Ctx::Values,
-        Some(schema) => Ctx::Row {
-            schema,
+        Some(scope) => Ctx::Row {
+            scope,
             clause: "this expression",
         },
     };
@@ -588,12 +835,12 @@ fn bind_call(
     ctx: &mut Ctx,
 ) -> Result<(BoundExpr, Option<DataType>)> {
     let function = aggregate_function(name)?;
-    let (schema, keys, aggregates) = match ctx {
+    let (scope, keys, aggregates) = match ctx {
         Ctx::Group {
-            schema,
+            scope,
             keys,
             aggregates,
-        } => (*schema, *keys, &mut **aggregates),
+        } => (*scope, *keys, &mut **aggregates),
         Ctx::Values => {
             return Err(Error::InvalidInput(format!(
                 "aggregates are not allowed in VALUES: {expr}"
@@ -622,7 +869,7 @@ fn bind_call(
         ast::CallArgs::List(list) => {
             // The argument reads table rows, and holds no aggregate of its own.
             let mut inner = Ctx::Row {
-                schema,
+                scope,
                 clause: "an aggregate's argument",
             };
             let (arg, ty) = bind_in(&list[0], &mut inner)?;
@@ -681,27 +928,24 @@ fn bind_in(expr: &ast::Expr, ctx: &mut Ctx) -> Result<(BoundExpr, Option<DataTyp
             ),
             Literal::Null => (BoundExpr::Literal(Value::Null), None),
         }),
-        ast::Expr::Column(column) => {
-            let name = unqualified(column)?;
-            match ctx {
-                Ctx::Values => Err(Error::InvalidInput(format!(
-                    "column {name} cannot be used here: VALUES has no row to read it from"
-                ))),
-                Ctx::Row { schema, .. } => {
-                    let i = column_index(schema, name)?;
-                    Ok((BoundExpr::Column(i), Some(schema.columns[i].data_type)))
-                }
-                Ctx::Group { schema, keys, .. } => {
-                    let i = column_index(schema, name)?;
-                    match keys.iter().position(|&k| k == i) {
-                        Some(p) => Ok((BoundExpr::Column(p), Some(schema.columns[i].data_type))),
-                        None => Err(Error::InvalidInput(format!(
-                            "column {name} must be in GROUP BY or inside an aggregate"
-                        ))),
-                    }
+        ast::Expr::Column(column) => match ctx {
+            Ctx::Values => Err(Error::InvalidInput(format!(
+                "column {column} cannot be used here: VALUES has no row to read it from"
+            ))),
+            Ctx::Row { scope, .. } => {
+                let (i, ty) = scope.resolve(column)?;
+                Ok((BoundExpr::Column(i), Some(ty)))
+            }
+            Ctx::Group { scope, keys, .. } => {
+                let (i, ty) = scope.resolve(column)?;
+                match keys.iter().position(|&k| k == i) {
+                    Some(p) => Ok((BoundExpr::Column(p), Some(ty))),
+                    None => Err(Error::InvalidInput(format!(
+                        "column {column} must be in GROUP BY or inside an aggregate"
+                    ))),
                 }
             }
-        }
+        },
         ast::Expr::Unary { op, expr: operand } => {
             let (inner, ty) = bind_in(operand, ctx)?;
             let (want, bound) = match op {
@@ -1038,7 +1282,7 @@ mod tests {
             ]
         );
         assert_eq!(s.limit, Some(3));
-        assert_eq!(s.table, "users");
+        assert_eq!(s.from, BoundFrom::table("users"));
         // ORDER BY may name an alias (Phase 4b decision D4; Phase 4 refused it).
         let s = select("SELECT age + 1 AS years FROM users ORDER BY years DESC");
         assert_eq!(

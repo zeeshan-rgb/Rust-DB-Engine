@@ -51,7 +51,7 @@ pub enum Plan {
 
 /// The plan for a SELECT.
 pub fn plan_select(select: &BoundSelect) -> Plan {
-    let mut plan = rows(&select.table, select.filter.as_ref());
+    let mut plan = rows(&select.from.table, select.filter.as_ref());
     if let Some(grouping) = &select.grouping {
         plan = Plan::Aggregate {
             input: Box::new(plan),

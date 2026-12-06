@@ -379,6 +379,11 @@ pub fn execute(statement: &BoundStatement, db: &mut Database) -> Result<Statemen
             })
         }
         BoundStatement::Select(select) => {
+            if !select.from.joins.is_empty() {
+                return Err(Error::NotImplemented(
+                    "running joins (Phase 4b part 2, step 3)",
+                ));
+            }
             let plan = plan_select(select);
             let rows = collect(&plan, db)?
                 .into_iter()

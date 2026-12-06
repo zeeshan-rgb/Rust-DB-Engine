@@ -724,29 +724,55 @@ fn aggregate_errors() {
 }
 
 #[test]
-fn join_syntax_waits_for_step_2() {
-    // Phase 4b part 2 step 1 parses joins, aliases and qualified names; the binder
-    // binds them in step 2. Until then each answers "not implemented yet", cleanly.
+fn aliases_and_qualified_names_on_one_table() {
+    // Phase 4b part 2 step 2: the binder resolves aliases, t.c and t.*. On one table
+    // they run already; joins run from step 3 on.
     let (_dir, mut s) = people();
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT p.name, p.age + 1 AS next FROM people p WHERE p.age > 20 ORDER BY p.age"
+        ),
+        ["'ada', 37", "'di', 53"]
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT people.team, COUNT(*) FROM people GROUP BY people.team \
+             ORDER BY people.team"
+        ),
+        ["NULL, 1", "'blue', 2", "'red', 2"]
+    );
+    match ok(
+        &mut s,
+        "SELECT p.*, id AS again FROM people AS p WHERE id = 1",
+    )
+    .pop()
+    {
+        Some(StatementResult::Rows { columns, rows }) => {
+            assert_eq!(columns, ["id", "name", "age", "team", "again"]);
+            assert_eq!(rows.len(), 1);
+        }
+        other => panic!("{other:?}"),
+    }
+    // Once aliased, the table's own name no longer works (decision D4).
+    let e = fails(&mut s, "SELECT people.id FROM people p");
+    assert_eq!(
+        e.to_string(),
+        "invalid input: no table named people in FROM (it is called p here)"
+    );
+    // Joins bind, then wait for step 3 to run.
     ok(
         &mut s,
         "CREATE TABLE teams (name TEXT PRIMARY KEY, city TEXT)",
     );
     for sql in [
-        "SELECT * FROM people p",
         "SELECT * FROM people JOIN teams ON people.team = teams.name",
-        "SELECT * FROM people LEFT JOIN teams ON team = name",
+        "SELECT p.name, t.city FROM people p LEFT JOIN teams t ON t.name = p.team",
         "SELECT * FROM people CROSS JOIN teams",
-        "SELECT people.name FROM people",
-        "SELECT people.* FROM people",
-        "SELECT name FROM people WHERE people.age > 1",
-        "SELECT team, COUNT(*) FROM people GROUP BY people.team",
-        "SELECT name FROM people ORDER BY people.name",
     ] {
         let e = fails(&mut s, sql);
         assert!(matches!(e, Error::NotImplemented(_)), "{sql}: {e}");
-        assert!(e.to_string().contains("step 2"), "{sql}: {e}");
+        assert!(e.to_string().contains("step 3"), "{sql}: {e}");
     }
-    // Plain single-table SQL is unchanged.
-    assert_eq!(rows(&mut s, "SELECT COUNT(*) FROM people"), ["5"]);
 }

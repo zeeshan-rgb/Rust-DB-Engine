@@ -125,6 +125,34 @@ col_ref   := name | name.name
    `ORDER BY o.amount`). ORDER BY on a select-list alias keeps the part 1 rules: an
    unqualified name that is an alias means the alias.
 
+**As built (step 2):**
+
+- A `Scope` lists the FROM tables with their names (alias or table name) and where
+  their columns start in the joined row; every name in a SELECT is resolved through
+  it. UPDATE, DELETE and one-table SELECTs use a scope of one table, so their messages
+  are unchanged (`table p has no column named nope`), and `UPDATE t SET a = t.a + 1`
+  works.
+- `BoundSelect.table` became `from: BoundFrom { table, joins }`, each
+  `BoundJoin { kind, table, on }`. ON reads the joined row so far.
+- Every table in FROM is registered before any ON is bound, so an ON that names a
+  later table gets rule 4's message instead of "no table named s".
+- Messages, one per rule:
+  - "column id is ambiguous: o.id or c.id";
+  - "no table in FROM has a column named nope" (several tables) and
+    "table c has no column named nope";
+  - "no table named customers in FROM (it is called c here)";
+  - "table staff appears twice in FROM: give each an alias" and
+    "two tables in FROM are called s: give each its own alias";
+  - "table s is joined after this ON condition, so the condition cannot use it" and
+    "column boss belongs to table s, which is joined after this ON condition";
+  - "type error: ON needs a BOOLEAN, but c.name is TEXT";
+  - "aggregates are not allowed in ON: COUNT(*)";
+  - "SELECT c.* cannot be used with GROUP BY or aggregates: name the columns".
+- One-table SELECTs with aliases, `t.c` and `t.*` run already. A SELECT with joins
+  binds, then the executor answers "not implemented yet" until step 3 runs it.
+- Tests: `tests/join_binding.rs` (9 tests, every rule above with its message, and the
+  joined-row positions), and a session test for one-table aliases.
+
 ## 5. Values
 
 - **The joined row** is the rows of all tables side by side, in FROM order:

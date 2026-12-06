@@ -19,8 +19,8 @@ pub mod planner;
 pub mod session;
 
 pub use binder::{
-    bind, bind_expression, Aggregate, AggregateFunction, BoundSelect, BoundStatement, Grouping,
-    OutputColumn, Schemas, SortKey,
+    bind, bind_expression, Aggregate, AggregateFunction, BoundFrom, BoundJoin, BoundSelect,
+    BoundStatement, Grouping, JoinKind, OutputColumn, Schemas, SortKey,
 };
 pub use executor::{execute, Operator, StatementResult};
 pub use expr::{compare, BoundExpr};
