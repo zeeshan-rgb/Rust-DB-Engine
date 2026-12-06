@@ -1,6 +1,6 @@
 # Phase 5 — Indexes: Design Note
 
-Status: **draft**, waiting for the owner's decisions in §12. No index code exists yet.
+Status: **approved** by the owner on 2026-12-06: all eleven recommendations in §12.
 
 Phase 5 adds B+Tree indexes, our own implementation on top of the Phase 2 storage
 engine. It keeps every earlier rule: each page change goes through the BufferPool,
@@ -301,7 +301,7 @@ The subquery list under the plan, `$N (correlated: runs per row)`, stays as it i
 
   The numbers are recorded for this machine. Nothing is claimed beyond them.
 
-## 12. Decisions
+## 12. Decisions (approved 2026-12-06: all eleven, as recommended)
 
 | # | Question | Options | Recommendation |
 |---|----------|---------|----------------|

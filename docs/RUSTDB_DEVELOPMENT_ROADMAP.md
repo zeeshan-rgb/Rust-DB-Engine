@@ -166,7 +166,7 @@ Phase 4b complete on 2026-12-06.
 Design: [phase5/INDEX_DESIGN.md](phase5/INDEX_DESIGN.md). New crate: `rustdb-index`.
 
 - [x] Design note drafted
-- [ ] Decisions D1–D11 (owner)
+- [x] Decisions D1–D11 approved (owner), 2026-12-06: all as recommended
 - [ ] Step 1: `rustdb-index`: key encoding, node pages, B+Tree (search, insert,
   delete, range cursor, bulk build, check)
 - [ ] Step 2: page type 5, format version 2, index catalog records, `rustdb upgrade`;
