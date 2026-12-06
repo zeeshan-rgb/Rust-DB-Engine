@@ -1,11 +1,12 @@
 //! Model test: random INSERT, UPDATE, DELETE and SELECT statements (also grouped:
-//! GROUP BY, aggregates, HAVING) run against the
-//! engine and against a plain in-memory model of the same table, which must agree
-//! after every statement: same success or failure, same rows. The database is closed
-//! and reopened every few statements.
+//! GROUP BY, aggregates, HAVING; and joined: INNER and LEFT joins of `t` with a second
+//! table `u`) run against the engine and against a plain in-memory model of the same
+//! tables, which must agree after every statement: same success or failure, same
+//! rows. The database is closed and reopened every few statements.
 //!
 //! The model is small and written separately from the engine: its own WHERE
-//! evaluation (three-valued), its own sort, its own key checks, its own grouping.
+//! evaluation (three-valued), its own sort, its own key checks, its own grouping, its
+//! own nested-loop join.
 
 use std::cmp::Ordering;
 use std::path::PathBuf;
@@ -114,16 +115,21 @@ impl Pred {
     }
 
     fn sql(&self) -> String {
+        self.sql_in("")
+    }
+
+    /// The SQL with every column name preceded by `table` (such as `t.`).
+    fn sql_in(&self, t: &str) -> String {
         match self {
-            Pred::ALess(k) => format!("a < {k}"),
-            Pred::AIsNull => "a IS NULL".into(),
-            Pred::BEquals(s) => format!("b = '{s}'"),
-            Pred::BLess(s) => format!("b < '{s}'"),
-            Pred::C => "c".into(),
-            Pred::NotC => "NOT c".into(),
-            Pred::IdIn(lo, hi) => format!("id >= {lo} AND id <= {hi}"),
-            Pred::And(l, r) => format!("({}) AND ({})", l.sql(), r.sql()),
-            Pred::Or(l, r) => format!("({}) OR ({})", l.sql(), r.sql()),
+            Pred::ALess(k) => format!("{t}a < {k}"),
+            Pred::AIsNull => format!("{t}a IS NULL"),
+            Pred::BEquals(s) => format!("{t}b = '{s}'"),
+            Pred::BLess(s) => format!("{t}b < '{s}'"),
+            Pred::C => format!("{t}c"),
+            Pred::NotC => format!("NOT {t}c"),
+            Pred::IdIn(lo, hi) => format!("{t}id >= {lo} AND {t}id <= {hi}"),
+            Pred::And(l, r) => format!("({}) AND ({})", l.sql_in(t), r.sql_in(t)),
+            Pred::Or(l, r) => format!("({}) OR ({})", l.sql_in(t), r.sql_in(t)),
         }
     }
 
@@ -191,8 +197,73 @@ type Change = Box<dyn Fn(&Row) -> Row>;
 
 struct Model {
     rows: Vec<Row>,
+    /// The rows of `u (id INTEGER PRIMARY KEY, k INTEGER, v TEXT)`.
+    u: Vec<URow>,
+    /// The next id for a new row of `u` (never reused, so inserts never clash).
+    next_u: i64,
     /// How often each interesting case came up, to show the test reaches them.
-    seen: [u32; 6],
+    seen: [u32; 8],
+}
+
+/// One row of `u`. `k` takes values like `t.a`, `v` like `t.b`, so they match often.
+#[derive(Clone, Debug)]
+struct URow {
+    id: i64,
+    k: Option<i64>,
+    v: Option<String>,
+}
+
+/// A join condition between `t` and `u`, from a small family: the first, second,
+/// fourth and sixth are run as hash joins, the others as nested loops.
+#[derive(Clone, Copy, Debug)]
+enum On {
+    KEqualsA,
+    KEqualsAAndVEqualsB,
+    ALessK,
+    KEqualsAOrVEqualsB,
+    KEqualsAAndUIdAbove(i64),
+    VEqualsBAndC,
+}
+
+impl On {
+    fn sql(self) -> String {
+        match self {
+            On::KEqualsA => "u.k = t.a".into(),
+            On::KEqualsAAndVEqualsB => "u.k = t.a AND t.b = u.v".into(),
+            On::ALessK => "t.a < u.k".into(),
+            On::KEqualsAOrVEqualsB => "u.k = t.a OR u.v = t.b".into(),
+            On::KEqualsAAndUIdAbove(n) => format!("t.a = u.k AND u.id > {n}"),
+            On::VEqualsBAndC => "u.v = t.b AND t.c".into(),
+        }
+    }
+
+    /// SQL's three-valued result: None is NULL.
+    fn eval(self, t: &Row, u: &URow) -> Option<bool> {
+        let k_eq_a = t.a.zip(u.k).map(|(a, k)| a == k);
+        let v_eq_b = t.b.as_ref().zip(u.v.as_ref()).map(|(b, v)| b == v);
+        let and = |x: Option<bool>, y: Option<bool>| match (x, y) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => Some(true),
+            _ => None,
+        };
+        match self {
+            On::KEqualsA => k_eq_a,
+            On::KEqualsAAndVEqualsB => and(k_eq_a, v_eq_b),
+            On::ALessK => t.a.zip(u.k).map(|(a, k)| a < k),
+            On::KEqualsAOrVEqualsB => match (k_eq_a, v_eq_b) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            },
+            On::KEqualsAAndUIdAbove(n) => and(k_eq_a, Some(u.id > n)),
+            On::VEqualsBAndC => and(v_eq_b, t.c),
+        }
+    }
+}
+
+fn text_or_null(v: &Option<String>) -> String {
+    v.as_ref()
+        .map_or("NULL".into(), |v| format!("'{}'", v.replace('\'', "''")))
 }
 
 const REFUSED_INSERT: usize = 0;
@@ -201,6 +272,8 @@ const MOVED_KEY: usize = 2;
 const SELECTED_ROWS: usize = 3;
 const DELETED_ROWS: usize = 4;
 const GROUPED_ROWS: usize = 5;
+const JOINED_ROWS: usize = 6;
+const PADDED_ROWS: usize = 7;
 
 /// How the engine's result compares with what the model expects.
 fn check_ok(result: &Result<StatementResult, Error>, sql: &str) -> StatementResult {
@@ -224,7 +297,11 @@ fn run(s: &mut Session, sql: &str) -> Result<StatementResult, Error> {
 }
 
 fn select_all(s: &mut Session) -> Vec<Vec<String>> {
-    match run(s, "SELECT * FROM t ORDER BY id").unwrap() {
+    select_rows(s, "SELECT * FROM t ORDER BY id")
+}
+
+fn select_rows(s: &mut Session, sql: &str) -> Vec<Vec<String>> {
+    match run(s, sql).unwrap() {
         StatementResult::Rows { rows, .. } => rows
             .iter()
             .map(|r| r.iter().map(|v| v.to_string()).collect())
@@ -234,6 +311,118 @@ fn select_all(s: &mut Session) -> Vec<Vec<String>> {
 }
 
 impl Model {
+    /// `u`'s rows, by id, as `SELECT * FROM u ORDER BY id` prints them.
+    fn u_by_id(&self) -> Vec<Vec<String>> {
+        let mut rows = self.u.clone();
+        rows.sort_by_key(|r| r.id);
+        rows.iter()
+            .map(|r| vec![r.id.to_string(), int_or_null(r.k), text_or_null(&r.v)])
+            .collect()
+    }
+
+    /// Adds a few rows to `u`, or deletes some.
+    fn change_u(&mut self, rng: &mut Rng, s: &mut Session) {
+        if rng.chance(70) {
+            let count = 1 + rng.below(3);
+            let rows: Vec<URow> = (0..count)
+                .map(|_| {
+                    self.next_u += 1;
+                    URow {
+                        id: self.next_u,
+                        k: (!rng.chance(20)).then(|| rng.below(40) as i64 - 20),
+                        v: (!rng.chance(20)).then(|| unescape(&random_text(rng))),
+                    }
+                })
+                .collect();
+            let values: Vec<String> = rows
+                .iter()
+                .map(|r| format!("({}, {}, {})", r.id, int_or_null(r.k), text_or_null(&r.v)))
+                .collect();
+            let sql = format!("INSERT INTO u VALUES {}", values.join(", "));
+            let r = check_ok(&run(s, &sql), &sql);
+            assert_eq!(r, StatementResult::Affected { count }, "{sql}");
+            self.u.extend(rows);
+        } else {
+            let k = rng.below(40) as i64 - 20;
+            let sql = format!("DELETE FROM u WHERE k < {k}");
+            let r = check_ok(&run(s, &sql), &sql);
+            let before = self.u.len();
+            self.u.retain(|r| !r.k.is_some_and(|rk| rk < k));
+            let count = (before - self.u.len()) as u64;
+            assert_eq!(r, StatementResult::Affected { count }, "{sql}");
+        }
+    }
+
+    /// `t` joined with `u` (INNER or LEFT) on a random condition, with a random WHERE
+    /// on `t`'s columns. ORDER BY t.id, u.id fixes the order: a padded row has a NULL
+    /// u.id and is the only row of its t.id.
+    fn join_select(&mut self, rng: &mut Rng, s: &mut Session) {
+        let on = match rng.below(6) {
+            0 => On::KEqualsA,
+            1 => On::KEqualsAAndVEqualsB,
+            2 => On::ALessK,
+            3 => On::KEqualsAOrVEqualsB,
+            4 => On::KEqualsAAndUIdAbove(rng.below(self.next_u.max(1) as u64) as i64),
+            _ => On::VEqualsBAndC,
+        };
+        let left = rng.chance(50);
+        let pred = rng.chance(60).then(|| Pred::random(rng, 1));
+        let limit = rng.chance(25).then(|| rng.below(10));
+        let mut sql = format!(
+            "SELECT t.id, t.a, t.b, u.id, u.k, u.v FROM t {} u ON {}",
+            if left { "LEFT JOIN" } else { "JOIN" },
+            on.sql()
+        );
+        if let Some(pred) = &pred {
+            sql.push_str(&format!(" WHERE {}", pred.sql_in("t.")));
+        }
+        sql.push_str(" ORDER BY t.id, u.id");
+        if let Some(limit) = limit {
+            sql.push_str(&format!(" LIMIT {limit}"));
+        }
+
+        // The model's nested loops; WHERE reads only t's columns, so it can run first.
+        let mut t_rows: Vec<&Row> = self
+            .rows
+            .iter()
+            .filter(|r| pred.as_ref().is_none_or(|p| p.keeps(r)))
+            .collect();
+        t_rows.sort_by_key(|r| r.id);
+        let mut u_rows: Vec<&URow> = self.u.iter().collect();
+        u_rows.sort_by_key(|r| r.id);
+        let mut expected: Vec<Vec<String>> = Vec::new();
+        let mut padded = false;
+        for t in t_rows {
+            let left_part = vec![t.id.to_string(), int_or_null(t.a), text_or_null(&t.b)];
+            let mut matched = false;
+            for u in &u_rows {
+                if on.eval(t, u) == Some(true) {
+                    matched = true;
+                    let mut row = left_part.clone();
+                    row.extend([u.id.to_string(), int_or_null(u.k), text_or_null(&u.v)]);
+                    expected.push(row);
+                }
+            }
+            if left && !matched {
+                padded = true;
+                let mut row = left_part;
+                row.extend(["NULL".to_string(), "NULL".into(), "NULL".into()]);
+                expected.push(row);
+            }
+        }
+        if let Some(limit) = limit {
+            expected.truncate(limit as usize);
+        }
+        let actual = select_rows(s, &sql);
+        assert_eq!(actual, expected, "{sql}");
+        if !actual.is_empty() {
+            self.seen[JOINED_ROWS] += 1;
+        }
+        if padded && !actual.is_empty() {
+            self.seen[PADDED_ROWS] += 1;
+        }
+    }
+
     fn sorted_by_id(&self) -> Vec<Vec<String>> {
         let mut rows = self.rows.clone();
         rows.sort_by_key(|r| r.id);
@@ -562,7 +751,7 @@ fn int_or_null(v: Option<i64>) -> String {
     v.map_or("NULL".into(), |v| v.to_string())
 }
 
-fn model_run(seed: u64, steps: usize) -> [u32; 6] {
+fn model_run(seed: u64, steps: usize) -> [u32; 8] {
     let dir = std::env::temp_dir().join(format!("rustdb-model-{}-{seed}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -574,18 +763,27 @@ fn model_run(seed: u64, steps: usize) -> [u32; 6] {
         "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT, c BOOLEAN)",
     )
     .unwrap();
+    run(
+        &mut s,
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, v TEXT)",
+    )
+    .unwrap();
     let mut rng = Rng(seed);
     let mut model = Model {
         rows: Vec::new(),
-        seen: [0; 6],
+        u: Vec::new(),
+        next_u: 0,
+        seen: [0; 8],
     };
     for step in 0..steps {
-        match rng.below(10) {
+        match rng.below(12) {
             0..=3 => model.insert(&mut rng, &mut s),
             4..=5 => model.update(&mut rng, &mut s),
             6 => model.delete(&mut rng, &mut s),
             7..=8 => model.select(&mut rng, &mut s),
-            _ => model.group_select(&mut rng, &mut s),
+            9 => model.group_select(&mut rng, &mut s),
+            10 => model.change_u(&mut rng, &mut s),
+            _ => model.join_select(&mut rng, &mut s),
         }
         if step % 50 == 49 {
             // Restart: everything must come back from the file.
@@ -596,6 +794,11 @@ fn model_run(seed: u64, steps: usize) -> [u32; 6] {
             assert_eq!(
                 select_all(&mut s),
                 model.sorted_by_id(),
+                "seed {seed}, step {step}"
+            );
+            assert_eq!(
+                select_rows(&mut s, "SELECT * FROM u ORDER BY id"),
+                model.u_by_id(),
                 "seed {seed}, step {step}"
             );
         }
@@ -613,7 +816,8 @@ fn engine_agrees_with_the_model() {
         assert!(
             seen.iter().all(|&n| n >= 3),
             "seed {seed} rarely reached some cases (refused insert, refused update, \
-             moved key, selected rows, deleted rows, grouped rows): {seen:?}"
+             moved key, selected rows, deleted rows, grouped rows, joined rows, padded \
+             rows): {seen:?}"
         );
     }
 }

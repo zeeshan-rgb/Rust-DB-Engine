@@ -448,37 +448,23 @@ impl Parser {
     /// `name`, `name alias` or `name AS alias`.
     fn table_ref(&mut self) -> Result<TableRef> {
         let name = self.name("table name")?;
+        // Join kinds RustDB does not have would otherwise read as an alias and then a
+        // plain JOIN: `a RIGHT JOIN b` as `a AS right JOIN b`, silently an INNER JOIN.
+        // They are refused by name instead (the words stay usable as names, so they
+        // are not reserved), with or without an alias before them.
         let alias = if self.eat_keyword(Keyword::As) {
             Some(self.name("a table alias after AS")?)
-        } else if let TokenKind::Ident(alias) = &self.peek().kind {
+        } else if let (TokenKind::Ident(alias), None) =
+            (&self.peek().kind, self.unsupported_join(0))
+        {
             // A name right after the alias is never valid. Most likely the "alias"
             // is a misspelled keyword (`FROM p WHER id = 1`): say so at that word,
             // not at the name after it.
-            // Join kinds RustDB does not have would otherwise read as an alias and
-            // then a plain JOIN: `a RIGHT JOIN b` as `a AS right JOIN b`, silently an
-            // INNER JOIN. Refuse them by name instead (the words stay usable as
-            // names, so they are not reserved).
-            let next_is_join = self.next_is(&TokenKind::Keyword(Keyword::Join))
-                || self.next_is(&TokenKind::Keyword(Keyword::Outer));
-            let unsupported = match alias.as_str() {
-                "right" if next_is_join => Some(
-                    "RIGHT JOIN is not supported: put the two tables the other way round and \
-                     use LEFT JOIN",
-                ),
-                "full" if next_is_join => Some("FULL JOIN is not supported yet"),
-                "natural" if next_is_join => {
-                    Some("NATURAL JOIN is not supported: use JOIN ... ON with the columns")
-                }
-                "using" if self.next_is(&TokenKind::LParen) => {
-                    Some("USING (...) is not supported yet: use ON a.x = b.x")
-                }
-                _ => None,
-            };
-            if let Some(message) = unsupported {
-                return Err(Error::Syntax(format!("{}: {message}", self.pos())));
-            }
-            if matches!(self.tokens.get(self.at + 1), Some(t) if matches!(t.kind, TokenKind::Ident(_)))
-            {
+            let name_follows = matches!(
+                self.tokens.get(self.at + 1),
+                Some(t) if matches!(t.kind, TokenKind::Ident(_))
+            );
+            if name_follows && self.unsupported_join(1).is_none() {
                 return Err(Error::Syntax(format!(
                     "{}: unexpected name {alias} after table {name} (a misspelled keyword?)",
                     self.pos()
@@ -490,7 +476,34 @@ impl Parser {
         } else {
             None
         };
+        if let Some(message) = self.unsupported_join(0) {
+            return Err(Error::Syntax(format!("{}: {message}", self.pos())));
+        }
         Ok(TableRef { name, alias })
+    }
+
+    /// If the token `n` places ahead is a join form RustDB does not have (RIGHT, FULL
+    /// or NATURAL before JOIN or OUTER, or USING before `(`), the message refusing it.
+    fn unsupported_join(&self, n: usize) -> Option<&'static str> {
+        let Some(TokenKind::Ident(word)) = self.tokens.get(self.at + n).map(|t| &t.kind) else {
+            return None;
+        };
+        let join_follows = self.nth_is(n + 1, &TokenKind::Keyword(Keyword::Join))
+            || self.nth_is(n + 1, &TokenKind::Keyword(Keyword::Outer));
+        match word.as_str() {
+            "right" if join_follows => Some(
+                "RIGHT JOIN is not supported: put the two tables the other way round and \
+                 use LEFT JOIN",
+            ),
+            "full" if join_follows => Some("FULL JOIN is not supported yet"),
+            "natural" if join_follows => {
+                Some("NATURAL JOIN is not supported: use JOIN ... ON with the columns")
+            }
+            "using" if self.nth_is(n + 1, &TokenKind::LParen) => {
+                Some("USING (...) is not supported yet: use ON a.x = b.x")
+            }
+            _ => None,
+        }
     }
 
     /// `name` or `table.name`, in GROUP BY and ORDER BY.

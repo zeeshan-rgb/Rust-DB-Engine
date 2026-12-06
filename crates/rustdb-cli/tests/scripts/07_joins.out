@@ -1,0 +1,85 @@
+created table customers
+4 rows affected
+created table orders
+5 rows affected
+created table staff
+3 rows affected
+id | name | amount
+---+------+-------
+10 | ada  |     50
+11 | bob  |     20
+12 | ada  |     30
+(3 rows)
+id | name
+---+-----
+10 | ada
+11 | bob
+12 | ada
+13 | NULL
+14 | NULL
+(5 rows)
+name | id
+-----+-----
+ada  |   10
+ada  |   12
+bob  | NULL
+cy   | NULL
+di   | NULL
+(5 rows)
+name | id
+-----+---
+ada  | 10
+ada  | 12
+(2 rows)
+COUNT(*)
+--------
+      20
+(1 row)
+name | boss
+-----+-----
+kim  | NULL
+lee  | kim
+max  | lee
+(3 rows)
+id | name | boss | id | name | boss
+---+------+------+----+------+-----
+ 2 | lee  |    1 |  1 | kim  | NULL
+ 3 | max  |    2 |  2 | lee  |    1
+(2 rows)
+id | id | name | city | name
+---+----+------+------+-----
+10 |  1 | ada  | oslo | kim
+11 |  2 | bob  | lima | lee
+12 |  1 | ada  | oslo | kim
+(3 rows)
+amount | city
+-------+-----
+    20 | lima
+    30 | oslo
+    50 | oslo
+(3 rows)
+name | n | total
+-----+---+------
+ada  | 2 |    80
+bob  | 1 |    20
+cy   | 0 | NULL
+di   | 0 | NULL
+(4 rows)
+city | total
+-----+------
+oslo |    80
+(1 row)
+name | name
+-----+-----
+ada  | di
+(1 row)
+error: invalid input: column id is ambiguous: o.id or c.id (line 40)
+error: invalid input: no table named orders in FROM (it is called o here) (line 41)
+error: invalid input: table staff appears twice in FROM: give each an alias (line 42)
+error: invalid input: type error: ON needs a BOOLEAN, but c.name is TEXT (line 43)
+error: invalid input: type error: cannot compare TEXT with INTEGER (c.name = o.amount), in c.name = o.amount (line 44)
+error: invalid input: table s is joined after this ON condition, so the condition cannot use it (line 45)
+error: syntax error at 46:21: tables in FROM cannot be separated by ','; write CROSS JOIN, or JOIN ... ON
+error: syntax error at 47:24: RIGHT JOIN is not supported: put the two tables the other way round and use LEFT JOIN
+error: syntax error at 48:43: CROSS JOIN takes no ON condition; use JOIN ... ON
+error: invalid input: division by zero: 100 / 0 (line 49)

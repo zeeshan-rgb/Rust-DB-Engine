@@ -204,6 +204,31 @@ col_ref   := name | name.name
   random tables with repeated keys and NULLs (4 seeds). Reversing the hash join's row
   order made all three of these tests fail (checked, then put back).
 
+**As built (step 5):**
+
+- Script test `07_joins.sql` (output read line by line against hand-worked results
+  before it was blessed): INNER, LEFT OUTER with NULL padding of a NOT NULL column, ON
+  versus WHERE, CROSS, self-join, `*` with repeated names, three tables with `c.*`,
+  unqualified names, grouping over a LEFT join, HAVING/ORDER BY/LIMIT, a TEXT key, and
+  ten errors.
+- The script found a parser gap from step 1: `orders o RIGHT JOIN customers c` (an
+  alias, then RIGHT) said "unexpected name o after table orders (a misspelled
+  keyword?)" instead of refusing RIGHT JOIN. Fixed: after the optional alias, the next
+  word is checked for RIGHT/FULL/NATURAL JOIN and USING `(`; four parser cases added
+  (alias without AS, with AS, USING after an alias, NATURAL).
+- Model test: a second table `u (id, k, v)` that the model keeps too (inserts and
+  deletes), and a random `t [LEFT] JOIN u ON ...` with a random WHERE, LIMIT and
+  restarts, checked against the model's own nested loops with three-valued ON. Six ON
+  forms: four run as hash joins (one key, two keys, key plus a condition on either
+  side), two as nested loops (`<`, OR). Every seed must reach joins with rows and LEFT
+  joins with padded rows. Making the hash join skip the rest of ON made it fail
+  (checked, then put back).
+- Acceptance: a third `rustdb` process runs three joins over the CLI data (3,000
+  customers × about 5,800 orders: per-city LEFT JOIN with GROUP BY, an INNER join with
+  WHERE and ORDER BY, customers without orders), with results computed in Rust. The
+  whole test took 20.5 s, as before, so the hash joins add little.
+- SQL specification: grammar, a Joins section, ON's type rule; README status.
+
 ## 5. Values
 
 - **The joined row** is the rows of all tables side by side, in FROM order:

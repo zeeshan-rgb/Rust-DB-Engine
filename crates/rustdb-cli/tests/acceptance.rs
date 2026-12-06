@@ -1,7 +1,7 @@
 //! Phase 4 acceptance test, through the real `rustdb` program: one run pipes a script
 //! that creates tables, inserts thousands of rows, selects, updates and deletes; a
 //! second run (a new process on the same file) checks everything again, and runs
-//! grouped queries (Phase 4b); then
+//! grouped queries (Phase 4b); a third runs joins (Phase 4b part 2); then
 //! `rustdb check` checks the file. The expected results are computed here, in Rust,
 //! from a plain model of the data.
 //!
@@ -279,6 +279,72 @@ fn thousands_of_rows_survive_a_new_process() {
         ]],
     );
     assert!(run.stdout.ends_with(&grouped), "{}", run.stdout);
+
+    // Phase 4b part 2: joins of the two tables (3,000 x about 5,800 rows; each runs
+    // as a hash join), in a third process, computed here from the model.
+    let script = "SELECT c.city, COUNT(o.id) AS n, SUM(o.amount) AS total FROM customers c \
+                  LEFT JOIN orders o ON o.customer = c.id GROUP BY c.city ORDER BY c.city;\n\
+                  SELECT c.id, c.name, o.id, o.amount FROM orders o JOIN customers c \
+                  ON c.id = o.customer WHERE c.vip AND o.amount > 990 ORDER BY o.id;\n\
+                  SELECT COUNT(*) FROM customers c LEFT JOIN orders o ON o.customer = c.id \
+                  WHERE o.id IS NULL;\n";
+    let by_id: BTreeMap<i64, &Customer> = cs.iter().map(|c| (c.id, c)).collect();
+    // city -> (orders, sum); every customer's city is listed, with or without orders.
+    let mut per_city: BTreeMap<&str, (i64, i64)> =
+        cs.iter().map(|c| (c.city.as_str(), (0, 0))).collect();
+    for o in &os {
+        let e = per_city.get_mut(by_id[&o.customer].city.as_str()).unwrap();
+        *e = (e.0 + 1, e.1 + o.amount);
+    }
+    let mut joined = rows_result(
+        &["city", "n", "total"],
+        per_city
+            .iter()
+            .map(|(city, (n, sum))| {
+                vec![
+                    Value::Text(city.to_string()),
+                    Value::Integer(*n),
+                    if *n == 0 {
+                        Value::Null
+                    } else {
+                        Value::Integer(*sum)
+                    },
+                ]
+            })
+            .collect(),
+    );
+    let mut big: Vec<&Order> = os
+        .iter()
+        .filter(|o| by_id[&o.customer].vip && o.amount > 990)
+        .collect();
+    big.sort_by_key(|o| o.id);
+    joined += &rows_result(
+        &["id", "name", "id", "amount"],
+        big.iter()
+            .map(|o| {
+                let c = by_id[&o.customer];
+                vec![
+                    Value::Integer(c.id),
+                    Value::Text(c.name.clone()),
+                    Value::Integer(o.id),
+                    Value::Integer(o.amount),
+                ]
+            })
+            .collect(),
+    );
+    let without = cs
+        .iter()
+        .filter(|c| !os.iter().any(|o| o.customer == c.id))
+        .count();
+    joined += &rows_result(&["COUNT(*)"], vec![vec![Value::Integer(without as i64)]]);
+    assert!(
+        !big.is_empty() && without > 0,
+        "the data reaches every case"
+    );
+    let run = rustdb(&["sql", "shop.rdb"], &dir, script.as_bytes());
+    assert_eq!(run.stderr, "");
+    assert!(run.ok);
+    assert_eq!(run.stdout, joined);
 
     // The file is sound.
     let run = rustdb(&["check", "shop.rdb"], &dir, b"");

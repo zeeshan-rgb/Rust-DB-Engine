@@ -146,7 +146,9 @@ subqueries.
 - [x] Part 2 step 4: hash join (D6) for ON conditions with column = column equalities
   between the two sides; one operator for both algorithms; tests that both give the
   same rows in the same order.
-- [ ] Part 2 step 5: script/model/acceptance tests, specification and docs
+- [x] Part 2 step 5: script test 07_joins, model test with a second table and random
+  joins, acceptance joins in a third process, SQL specification and README; parser
+  fix for RIGHT/FULL/NATURAL/USING after an alias.
 - [ ] Part 2 approval (owner)
 - [ ] Part 3: subqueries
 

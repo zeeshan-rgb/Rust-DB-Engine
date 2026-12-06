@@ -280,6 +280,23 @@ fn join_errors_with_positions() {
             "SELECT * FROM a JOIN b USING (x)",
             "1:24: USING (...) is not supported yet: use ON a.x = b.x",
         ),
+        // The same after an alias, with or without AS (found by the step 5 script).
+        (
+            "SELECT * FROM a x RIGHT JOIN b ON x",
+            "1:19: RIGHT JOIN is not supported",
+        ),
+        (
+            "SELECT * FROM a AS x full outer JOIN b ON x",
+            "1:22: FULL JOIN is not supported yet",
+        ),
+        (
+            "SELECT * FROM a JOIN b AS y USING (x)",
+            "1:29: USING (...) is not supported yet",
+        ),
+        (
+            "SELECT * FROM a x NATURAL JOIN b",
+            "1:19: NATURAL JOIN is not supported",
+        ),
         (
             "SELECT * FROM a JOIN ON x",
             "1:22: expected table name, found ON (ON is a reserved word)",

@@ -3,7 +3,9 @@
 Status: **approved** (2026-12-06) with the Phase 4 design
 ([phase4/SQL_ENGINE_DESIGN.md](phase4/SQL_ENGINE_DESIGN.md)). GROUP BY and aggregates
 follow the Phase 4b design ([phase4b/GROUP_BY_DESIGN.md](phase4b/GROUP_BY_DESIGN.md)),
-whose decisions were approved 2026-12-06.
+whose decisions were approved 2026-12-06. Joins follow the Phase 4b part 2 design
+([phase4b/JOIN_DESIGN.md](phase4b/JOIN_DESIGN.md)), decisions approved 2026-12-06;
+the built part awaits the owner's approval.
 
 ## Lexical rules
 
@@ -25,9 +27,16 @@ No implicit conversions: `'5' = 5` is a type error.
     CREATE TABLE name (col type [NOT NULL] [PRIMARY KEY], ...);
     DROP TABLE name;
     INSERT INTO name [(col, ...)] VALUES (expr, ...), ...;
-    SELECT * | expr [AS alias], ... FROM name [WHERE expr]
+    SELECT * | t.* | expr [AS alias], ... FROM from [WHERE expr]
         [GROUP BY col, ...] [HAVING expr]
         [ORDER BY col [ASC|DESC], ...] [LIMIT n];
+
+    from:   table [join ...]
+    table:  name [[AS] alias]
+    join:   [INNER] JOIN table ON expr
+          | LEFT [OUTER] JOIN table ON expr
+          | CROSS JOIN table
+    col:    name | t.name
     UPDATE name SET col = expr, ... [WHERE expr];
     DELETE FROM name [WHERE expr];
 
@@ -36,7 +45,8 @@ No implicit conversions: `'5' = 5` is a type error.
   is named after itself and any other expression after its SQL text.
 - ORDER BY may name any column of the table, including one not selected, or an `AS`
   alias from the select list (Phase 4b). If a name is both, the alias wins, as in
-  standard SQL. NULL sorts first in ASC and last in DESC. The sort is stable.
+  standard SQL; a qualified name (`t.x`) is always a column. NULL sorts first in ASC
+  and last in DESC. The sort is stable.
 - LIMIT takes an integer literal ≥ 0.
 - UPDATE expressions see the row's values before the update.
 
@@ -67,9 +77,40 @@ Function names are not reserved words.
 - **Order of groups:** without ORDER BY the order of result rows is unspecified, as for
   any SELECT.
 
+## Joins
+
+    SELECT o.id, c.name FROM orders o LEFT JOIN customers c ON c.id = o.customer;
+
+- **Kinds:** `JOIN` (or `INNER JOIN`) keeps each pair of rows for which ON is TRUE (not
+  FALSE, not NULL). `LEFT [OUTER] JOIN` also keeps, once, every left row that no right
+  row matches, with NULL in all of the right table's columns (even NOT NULL ones).
+  `CROSS JOIN` pairs every row with every row and takes no ON. Joins run left to
+  right: each joins everything before it with one more table. At most 16 tables.
+- **Not supported:** `FROM a, b` (write `CROSS JOIN`, or `JOIN ... ON`), RIGHT and FULL
+  joins (for RIGHT, swap the tables and use LEFT), NATURAL joins and `USING (...)`.
+  Each is refused with a message saying so. UPDATE and DELETE take one table.
+- **Names:** an alias replaces the table's name in that SELECT (`FROM orders o` is then
+  `o`, not `orders`). Two tables in one FROM need different names: a table joined with
+  itself needs an alias. A column may be written `t.name`; without a table it must
+  belong to exactly one table in FROM, else it is ambiguous. `t.*` selects one table's
+  columns; `*` selects every table's, in FROM order, so names can repeat.
+- **ON** must be BOOLEAN, cannot hold aggregates, and can use the tables joined so far
+  and the one it joins, not later ones.
+- **WHERE runs after the joins.** So with `LEFT JOIN orders o ON ... WHERE o.amount >
+  25` the rows padded with NULL are dropped (`NULL > 25` is not TRUE); the same
+  condition in ON only chooses which orders match, and keeps every left row.
+- **Order:** without ORDER BY the order of result rows is unspecified, as for any
+  SELECT.
+- **How it runs:** each joined table is read into memory once. When ON has, joined by
+  AND, a `column = column` with one column from each side, matching rows are found
+  through a hash table; otherwise every pair is tested. Both give the same rows. An
+  error in ON (such as division by zero) is raised only for pairs that are tested, so
+  it may depend on this choice. Without indexes (Phase 5) a joined table must fit in
+  memory.
+
 ## Expressions
 
-Literals, column names, `= <> != < <= > >=`, `AND OR NOT`, `IS NULL`, `IS NOT NULL`,
+Literals, column names (`name` or `t.name`), `= <> != < <= > >=`, `AND OR NOT`, `IS NULL`, `IS NOT NULL`,
 `+ - * /` on integers, unary `-`, parentheses.
 
 Precedence, lowest first: `OR`; `AND`; `NOT`; comparisons and `IS [NOT] NULL` (not
@@ -87,7 +128,7 @@ Types are checked before a statement runs:
 - arithmetic needs INTEGER;
 - comparisons need equal types;
 - `AND OR NOT` need BOOLEAN;
-- WHERE must be BOOLEAN;
+- WHERE, HAVING and ON must be BOOLEAN;
 - NULL fits any type.
 
 **Values:**
@@ -128,5 +169,5 @@ that file already exists. It does not switch to the new database; the shell comm
 
 ## Later additions
 
-Phase 4b, each designed and approved separately: GROUP BY and aggregates (above), then
-JOIN, then subqueries.
+Phase 4b, each designed and approved separately: GROUP BY and aggregates (above),
+joins (above), then subqueries.
