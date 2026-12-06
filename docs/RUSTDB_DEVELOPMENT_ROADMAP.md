@@ -131,7 +131,10 @@ subqueries.
 - [x] Part 1 step 4: script test 06_group_by, grouped model test, acceptance queries,
   SQL specification section, README
 - [x] Part 1 approval (owner), 2026-12-06 (built in a4177041 and earlier steps, CI green)
-- [ ] Part 2: JOIN
+- [x] Part 2 design note: [phase4b/JOIN_DESIGN.md](phase4b/JOIN_DESIGN.md)
+- [ ] Part 2 decisions D1–D8 (owner)
+- [ ] Part 2 steps 1–5: parser, binder, nested-loop join, hash join, tests and docs
+- [ ] Part 2 approval (owner)
 - [ ] Part 3: subqueries
 
 ## First real milestone
