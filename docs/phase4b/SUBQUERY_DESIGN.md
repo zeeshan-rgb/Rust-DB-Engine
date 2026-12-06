@@ -244,6 +244,13 @@ Each step is tested, pushed and CI-checked before the next, as in parts 1 and 2:
 2. Evaluation context: `eval(row, env)` and operators taking `env`, with no change in
    behaviour (all existing tests pass unchanged). Done on its own so the refactor can
    be reviewed apart from new features.
+
+   **As built (step 2):** `expr::Env` holds the database (`Env::new(db)`), or none
+   (`Env::detached()`) for expressions that read no table, such as constant values and
+   unit tests. `BoundExpr::eval(row, env)`, `Operator::next(env)` and
+   `executor::collect(plan, env)` take it; `execute` makes one per statement. Only
+   call sites changed: every existing test passes as before (325 in the workspace).
+   The outer-row stack and the subquery results join `Env` in step 4.
 3. Binder: outer scopes (§4), subquery shapes and types, where subqueries may appear,
    correlation detection; IN lists bound and evaluated end to end.
 4. Executor: uncorrelated subqueries run once, correlated per row, IN sets with the

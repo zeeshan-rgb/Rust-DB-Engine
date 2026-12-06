@@ -23,6 +23,6 @@ pub use binder::{
     BoundStatement, Grouping, JoinKind, OutputColumn, Schemas, SortKey,
 };
 pub use executor::{execute, Operator, StatementResult};
-pub use expr::{compare, BoundExpr};
+pub use expr::{compare, BoundExpr, Env};
 pub use planner::{plan_select, Plan};
 pub use session::Session;

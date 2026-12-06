@@ -2,7 +2,7 @@
 //!
 //! A [`BoundExpr`] is what the binder makes of a parsed expression: column names are
 //! now positions in the row, and the types have been checked. Evaluating it against
-//! one row gives a [`Value`].
+//! one row, in an [`Env`], gives a [`Value`].
 //!
 //! Rules:
 //! - **NULL:** arithmetic, comparisons, `NOT` and unary minus with a NULL operand give
@@ -19,7 +19,7 @@
 
 use std::cmp::Ordering;
 
-use rustdb_catalog::Value;
+use rustdb_catalog::{Database, Value};
 use rustdb_common::{Error, Result};
 use rustdb_sql::BinaryOp;
 
@@ -44,20 +44,49 @@ pub enum BoundExpr {
     },
 }
 
+/// What evaluation needs besides the row (Phase 4b part 3 design note §6): the
+/// database a statement runs against. Operators get it in `next`, and pass it to the
+/// expressions they evaluate.
+///
+/// An environment without a database ([`Env::detached`]) is enough for an expression
+/// that reads no table, such as `1 + 2`, and for tests.
+pub struct Env<'a> {
+    db: Option<&'a mut Database>,
+}
+
+impl<'a> Env<'a> {
+    /// The environment of a statement running against `db`.
+    pub fn new(db: &'a mut Database) -> Env<'a> {
+        Env { db: Some(db) }
+    }
+
+    /// An environment with no database.
+    pub fn detached() -> Env<'static> {
+        Env { db: None }
+    }
+
+    /// The database; an internal error when there is none.
+    pub fn db(&mut self) -> Result<&mut Database> {
+        self.db
+            .as_deref_mut()
+            .ok_or_else(|| internal("a table was read without a database".into()))
+    }
+}
+
 impl BoundExpr {
     /// Evaluates the expression for one row (`row[i]` is column `i`). Expressions
     /// without columns, such as INSERT values, are evaluated with an empty row.
-    pub fn eval(&self, row: &[Value]) -> Result<Value> {
+    pub fn eval(&self, row: &[Value], env: &mut Env) -> Result<Value> {
         match self {
             BoundExpr::Literal(v) => Ok(v.clone()),
             BoundExpr::Column(i) => row.get(*i).cloned().ok_or_else(|| {
                 internal(format!("column {i} asked of a row of {} values", row.len()))
             }),
-            BoundExpr::Not(e) => Ok(match truth(e.eval(row)?, "NOT")? {
+            BoundExpr::Not(e) => Ok(match truth(e.eval(row, env)?, "NOT")? {
                 None => Value::Null,
                 Some(b) => Value::Boolean(!b),
             }),
-            BoundExpr::Neg(e) => match e.eval(row)? {
+            BoundExpr::Neg(e) => match e.eval(row, env)? {
                 Value::Null => Ok(Value::Null),
                 Value::Integer(n) => n
                     .checked_neg()
@@ -66,12 +95,12 @@ impl BoundExpr {
                 other => Err(internal(format!("minus applied to {other}"))),
             },
             BoundExpr::IsNull { expr, negated } => {
-                Ok(Value::Boolean(expr.eval(row)?.is_null() != *negated))
+                Ok(Value::Boolean(expr.eval(row, env)?.is_null() != *negated))
             }
             BoundExpr::Binary { op, left, right } => match op {
-                BinaryOp::And => and(left, right, row),
-                BinaryOp::Or => or(left, right, row),
-                _ => apply(*op, left.eval(row)?, right.eval(row)?),
+                BinaryOp::And => and(left, right, row, env),
+                BinaryOp::Or => or(left, right, row, env),
+                _ => apply(*op, left.eval(row, env)?, right.eval(row, env)?),
             },
         }
     }
@@ -108,12 +137,12 @@ fn truth(value: Value, op: &str) -> Result<Option<bool>> {
 
 /// `left AND right`: FALSE if either side is FALSE, else NULL if either is NULL,
 /// else TRUE. The right side is not evaluated when the left is FALSE.
-fn and(left: &BoundExpr, right: &BoundExpr, row: &[Value]) -> Result<Value> {
-    let l = truth(left.eval(row)?, "AND")?;
+fn and(left: &BoundExpr, right: &BoundExpr, row: &[Value], env: &mut Env) -> Result<Value> {
+    let l = truth(left.eval(row, env)?, "AND")?;
     if l == Some(false) {
         return Ok(Value::Boolean(false));
     }
-    let r = truth(right.eval(row)?, "AND")?;
+    let r = truth(right.eval(row, env)?, "AND")?;
     Ok(match (l, r) {
         (_, Some(false)) => Value::Boolean(false),
         (Some(true), Some(true)) => Value::Boolean(true),
@@ -123,12 +152,12 @@ fn and(left: &BoundExpr, right: &BoundExpr, row: &[Value]) -> Result<Value> {
 
 /// `left OR right`: TRUE if either side is TRUE, else NULL if either is NULL, else
 /// FALSE. The right side is not evaluated when the left is TRUE.
-fn or(left: &BoundExpr, right: &BoundExpr, row: &[Value]) -> Result<Value> {
-    let l = truth(left.eval(row)?, "OR")?;
+fn or(left: &BoundExpr, right: &BoundExpr, row: &[Value], env: &mut Env) -> Result<Value> {
+    let l = truth(left.eval(row, env)?, "OR")?;
     if l == Some(true) {
         return Ok(Value::Boolean(true));
     }
-    let r = truth(right.eval(row)?, "OR")?;
+    let r = truth(right.eval(row, env)?, "OR")?;
     Ok(match (l, r) {
         (_, Some(true)) => Value::Boolean(true),
         (Some(false), Some(false)) => Value::Boolean(false),
@@ -236,7 +265,11 @@ mod tests {
     }
 
     fn eval(e: &BoundExpr) -> Result<Value> {
-        e.eval(&[])
+        e.eval(&[], &mut Env::detached())
+    }
+
+    fn eval_row(e: &BoundExpr, row: &[Value]) -> Result<Value> {
+        e.eval(row, &mut Env::detached())
     }
 
     /// TRUE, FALSE, NULL as expressions, and the same as Option<bool>.
@@ -453,9 +486,9 @@ mod tests {
     fn columns_come_from_the_row() {
         let row: Vec<Value> = vec![7.into(), "x".into(), Value::Null];
         let sum = bin(BinaryOp::Add, BoundExpr::Column(0), lit(1));
-        assert_eq!(sum.eval(&row).unwrap(), 8.into());
-        assert_eq!(BoundExpr::Column(1).eval(&row).unwrap(), "x".into());
-        assert_eq!(BoundExpr::Column(2).eval(&row).unwrap(), Value::Null);
+        assert_eq!(eval_row(&sum, &row).unwrap(), 8.into());
+        assert_eq!(eval_row(&BoundExpr::Column(1), &row).unwrap(), "x".into());
+        assert_eq!(eval_row(&BoundExpr::Column(2), &row).unwrap(), Value::Null);
     }
 
     #[test]
@@ -470,7 +503,7 @@ mod tests {
             BoundExpr::Neg(Box::new(lit(true))),
             BoundExpr::Column(9),
         ] {
-            let err = e.eval(&[1.into()]).unwrap_err().to_string();
+            let err = eval_row(&e, &[1.into()]).unwrap_err().to_string();
             assert!(err.contains("internal error"), "{e:?}: {err}");
         }
     }

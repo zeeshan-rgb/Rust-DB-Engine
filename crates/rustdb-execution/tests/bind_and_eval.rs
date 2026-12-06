@@ -6,14 +6,14 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use rustdb_catalog::{Column, DataType, Database, Value};
 use rustdb_common::Error;
-use rustdb_execution::{bind, bind_expression, BoundStatement};
+use rustdb_execution::{bind, bind_expression, BoundStatement, Env};
 use rustdb_sql::{parse, parse_expression};
 
 /// Evaluates an expression that names no columns.
 fn eval(sql: &str) -> Result<Value, Error> {
     let expr = parse_expression(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
     let (bound, _) = bind_expression(&expr, None)?;
-    bound.eval(&[])
+    bound.eval(&[], &mut Env::detached())
 }
 
 fn value(sql: &str) -> Value {
@@ -164,11 +164,18 @@ fn binds_against_a_real_database() {
     let mut scan = db.scan("users").unwrap();
     let mut out = Vec::new();
     while let Some((_, row)) = scan.next(&mut db).unwrap() {
-        if select.filter.as_ref().unwrap().eval(&row).unwrap() == Value::Boolean(true) {
+        if select
+            .filter
+            .as_ref()
+            .unwrap()
+            .eval(&row, &mut Env::detached())
+            .unwrap()
+            == Value::Boolean(true)
+        {
             let projected: Vec<Value> = select
                 .columns
                 .iter()
-                .map(|c| c.expr.eval(&row).unwrap())
+                .map(|c| c.expr.eval(&row, &mut Env::detached()).unwrap())
                 .collect();
             out.push(projected);
         }

@@ -1431,7 +1431,12 @@ mod tests {
         assert_eq!(rows[0][1], BoundExpr::Literal("a".into()));
         assert_eq!(rows[0][2], BoundExpr::Literal(Value::Null));
         assert_eq!(rows[0][3], BoundExpr::Literal(Value::Null));
-        assert_eq!(rows[1][0].eval(&[]).unwrap(), 5.into());
+        assert_eq!(
+            rows[1][0]
+                .eval(&[], &mut crate::expr::Env::detached())
+                .unwrap(),
+            5.into()
+        );
         // Without a list: every column, in order. NULL is accepted for any type here;
         // NOT NULL is checked when the row is stored.
         assert!(bind_sql("INSERT INTO users VALUES (1, 'a', TRUE, 30)").is_ok());
@@ -1490,8 +1495,20 @@ mod tests {
         assert!(filter.is_some());
         // The new value is computed from the old row.
         let row: Vec<Value> = vec![1.into(), "a".into(), true.into(), 41.into()];
-        assert_eq!(assignments[0].1.eval(&row).unwrap(), 42.into());
-        assert_eq!(assignments[1].1.eval(&row).unwrap(), false.into());
+        assert_eq!(
+            assignments[0]
+                .1
+                .eval(&row, &mut crate::expr::Env::detached())
+                .unwrap(),
+            42.into()
+        );
+        assert_eq!(
+            assignments[1]
+                .1
+                .eval(&row, &mut crate::expr::Env::detached())
+                .unwrap(),
+            false.into()
+        );
 
         assert!(invalid("UPDATE users SET age = 1, age = 2").contains("column age is set twice"));
         assert!(invalid("UPDATE users SET age = 'x'")

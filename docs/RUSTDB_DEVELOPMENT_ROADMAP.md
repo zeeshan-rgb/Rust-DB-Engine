@@ -153,7 +153,8 @@ subqueries.
 - [x] Part 3 design note: [phase4b/SUBQUERY_DESIGN.md](phase4b/SUBQUERY_DESIGN.md)
 - [x] Part 3 decisions D1–D8 (owner), 2026-12-06: all as recommended
 - [x] Part 3 step 1: parser (subqueries, EXISTS, IN, INSERT ... SELECT)
-- [ ] Part 3 steps 2–5: evaluation context, binder, executor, tests and docs
+- [x] Part 3 step 2: evaluation context (`Env`), no change in behaviour
+- [ ] Part 3 steps 3–5: binder, executor, tests and docs
 - [ ] Part 3 approval (owner)
 
 ## First real milestone

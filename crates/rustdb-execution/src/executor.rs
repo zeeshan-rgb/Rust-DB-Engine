@@ -20,7 +20,7 @@ use rustdb_catalog::{Database, Row, RowId, TableScan, TableSchema, Value};
 use rustdb_common::{Error, Result};
 
 use crate::binder::{Aggregate, AggregateFunction, BoundStatement, JoinKind, SortKey};
-use crate::expr::{compare, BoundExpr};
+use crate::expr::{compare, BoundExpr, Env};
 use crate::planner::{plan_select, rows, Plan};
 
 /// What a statement produced.
@@ -43,8 +43,9 @@ pub type Tuple = (Option<RowId>, Row);
 
 /// One running plan step.
 pub trait Operator {
-    /// The next row, or `None` when there are no more.
-    fn next(&mut self, db: &mut Database) -> Result<Option<Tuple>>;
+    /// The next row, or `None` when there are no more. `env` holds the database, and
+    /// is passed on to every expression the step evaluates.
+    fn next(&mut self, env: &mut Env) -> Result<Option<Tuple>>;
 }
 
 /// Builds the operators for `plan`. Nothing is read until the first `next`.
@@ -120,8 +121,8 @@ pub fn start(plan: &Plan, db: &Database) -> Result<Box<dyn Operator>> {
 struct Scan(TableScan);
 
 impl Operator for Scan {
-    fn next(&mut self, db: &mut Database) -> Result<Option<Tuple>> {
-        Ok(self.0.next(db)?.map(|(rid, row)| (Some(rid), row)))
+    fn next(&mut self, env: &mut Env) -> Result<Option<Tuple>> {
+        Ok(self.0.next(env.db()?)?.map(|(rid, row)| (Some(rid), row)))
     }
 }
 
@@ -184,8 +185,9 @@ struct Current {
 }
 
 impl Join {
-    fn read_table(&mut self, db: &mut Database) -> Result<()> {
+    fn read_table(&mut self, env: &mut Env) -> Result<()> {
         // Read before the first left row, so no two scans are open at once.
+        let db = env.db()?;
         let mut scan = db.scan(&self.table)?;
         let mut rows = Vec::new();
         while let Some((_, row)) = scan.next(db)? {
@@ -202,14 +204,14 @@ impl Join {
 }
 
 impl Operator for Join {
-    fn next(&mut self, db: &mut Database) -> Result<Option<Tuple>> {
+    fn next(&mut self, env: &mut Env) -> Result<Option<Tuple>> {
         if self.right.is_none() {
-            self.read_table(db)?;
+            self.read_table(env)?;
         }
         let right = self.right.as_deref().unwrap_or(&[]);
         loop {
             if self.current.is_none() {
-                let Some((_, row)) = self.left.next(db)? else {
+                let Some((_, row)) = self.left.next(env)? else {
                     return Ok(None);
                 };
                 let tries = self.keys.as_ref().map(|keys| {
@@ -240,7 +242,7 @@ impl Operator for Join {
                 // Only TRUE keeps a pair, as in WHERE; CROSS keeps every pair.
                 let keep = match &self.on {
                     None => true,
-                    Some(on) => on.eval(&joined)? == Value::Boolean(true),
+                    Some(on) => on.eval(&joined, env)? == Value::Boolean(true),
                 };
                 if keep {
                     current.matched = true;
@@ -267,10 +269,10 @@ struct Filter {
 }
 
 impl Operator for Filter {
-    fn next(&mut self, db: &mut Database) -> Result<Option<Tuple>> {
-        while let Some((rid, row)) = self.input.next(db)? {
+    fn next(&mut self, env: &mut Env) -> Result<Option<Tuple>> {
+        while let Some((rid, row)) = self.input.next(env)? {
             // Only TRUE keeps the row; FALSE and NULL do not.
-            if self.predicate.eval(&row)? == Value::Boolean(true) {
+            if self.predicate.eval(&row, env)? == Value::Boolean(true) {
                 return Ok(Some((rid, row)));
             }
         }
@@ -290,7 +292,7 @@ struct Grouper {
 }
 
 impl Grouper {
-    fn group_all(&mut self, db: &mut Database) -> Result<Vec<Row>> {
+    fn group_all(&mut self, env: &mut Env) -> Result<Vec<Row>> {
         // Each group: its key values and one running value per aggregate. `index`
         // finds a group by its key; NULL keys are all one group.
         let mut groups: Vec<(Row, Vec<Running>)> = Vec::new();
@@ -298,7 +300,7 @@ impl Grouper {
         let fresh = |aggregates: &[Aggregate]| -> Vec<Running> {
             aggregates.iter().map(Running::new).collect()
         };
-        while let Some((_, row)) = self.input.next(db)? {
+        while let Some((_, row)) = self.input.next(env)? {
             let key: Vec<String> = self.keys.iter().map(|&k| key_of(&row[k])).collect();
             let g = match index.get(&key) {
                 Some(&g) => g,
@@ -312,7 +314,7 @@ impl Grouper {
             for (running, aggregate) in groups[g].1.iter_mut().zip(&self.aggregates) {
                 let value = match &aggregate.arg {
                     None => None, // COUNT(*): counts the row itself.
-                    Some(arg) => Some(arg.eval(&row)?),
+                    Some(arg) => Some(arg.eval(&row, env)?),
                 };
                 running.add(value, aggregate)?;
             }
@@ -332,9 +334,9 @@ impl Grouper {
 }
 
 impl Operator for Grouper {
-    fn next(&mut self, db: &mut Database) -> Result<Option<Tuple>> {
+    fn next(&mut self, env: &mut Env) -> Result<Option<Tuple>> {
         if self.groups.is_none() {
-            self.groups = Some(self.group_all(db)?.into_iter());
+            self.groups = Some(self.group_all(env)?.into_iter());
         }
         Ok(self
             .groups
@@ -426,16 +428,16 @@ struct Sort {
 }
 
 impl Operator for Sort {
-    fn next(&mut self, db: &mut Database) -> Result<Option<Tuple>> {
+    fn next(&mut self, env: &mut Env) -> Result<Option<Tuple>> {
         if self.sorted.is_none() {
             // Each row's key values are computed once (a key can be an expression,
             // through an alias), then the rows are sorted on them.
             let mut all = Vec::new();
-            while let Some(tuple) = self.input.next(db)? {
+            while let Some(tuple) = self.input.next(env)? {
                 let key = self
                     .keys
                     .iter()
-                    .map(|k| k.expr.eval(&tuple.1))
+                    .map(|k| k.expr.eval(&tuple.1, env))
                     .collect::<Result<Vec<Value>>>()?;
                 all.push((key, tuple));
             }
@@ -475,11 +477,11 @@ struct Limit {
 }
 
 impl Operator for Limit {
-    fn next(&mut self, db: &mut Database) -> Result<Option<Tuple>> {
+    fn next(&mut self, env: &mut Env) -> Result<Option<Tuple>> {
         if self.left == 0 {
             return Ok(None); // Enough: the input is not asked again.
         }
-        let next = self.input.next(db)?;
+        let next = self.input.next(env)?;
         if next.is_some() {
             self.left -= 1;
         }
@@ -493,24 +495,24 @@ struct Project {
 }
 
 impl Operator for Project {
-    fn next(&mut self, db: &mut Database) -> Result<Option<Tuple>> {
-        let Some((rid, row)) = self.input.next(db)? else {
+    fn next(&mut self, env: &mut Env) -> Result<Option<Tuple>> {
+        let Some((rid, row)) = self.input.next(env)? else {
             return Ok(None);
         };
         let out = self
             .columns
             .iter()
-            .map(|c| c.eval(&row))
+            .map(|c| c.eval(&row, env))
             .collect::<Result<Row>>()?;
         Ok(Some((rid, out)))
     }
 }
 
 /// Runs a plan to the end and returns every row.
-pub fn collect(plan: &Plan, db: &mut Database) -> Result<Vec<Tuple>> {
-    let mut op = start(plan, db)?;
+pub fn collect(plan: &Plan, env: &mut Env) -> Result<Vec<Tuple>> {
+    let mut op = start(plan, env.db()?)?;
     let mut out = Vec::new();
-    while let Some(tuple) = op.next(db)? {
+    while let Some(tuple) = op.next(env)? {
         out.push(tuple);
     }
     Ok(out)
@@ -519,8 +521,8 @@ pub fn collect(plan: &Plan, db: &mut Database) -> Result<Vec<Tuple>> {
 /// Runs a plan over stored rows to the end and returns every row with its row id.
 /// UPDATE, DELETE and the key checks use this; their plans never group, so every row
 /// has an id.
-fn collect_stored(plan: &Plan, db: &mut Database) -> Result<Vec<(RowId, Row)>> {
-    collect(plan, db)?
+fn collect_stored(plan: &Plan, env: &mut Env) -> Result<Vec<(RowId, Row)>> {
+    collect(plan, env)?
         .into_iter()
         .map(|(rid, row)| match rid {
             Some(rid) => Ok((rid, row)),
@@ -534,25 +536,26 @@ fn collect_stored(plan: &Plan, db: &mut Database) -> Result<Vec<(RowId, Row)>> {
 /// Runs a bound statement. CREATE DATABASE is not handled here: it makes a new file,
 /// which is the session's job.
 pub fn execute(statement: &BoundStatement, db: &mut Database) -> Result<StatementResult> {
+    let env = &mut Env::new(db);
     match statement {
         BoundStatement::CreateDatabase { .. } => Err(Error::InvalidInput(
             "CREATE DATABASE is run by the session, not the executor".into(),
         )),
         BoundStatement::CreateTable { name, columns } => {
-            db.create_table(name, columns.clone())?;
+            env.db()?.create_table(name, columns.clone())?;
             Ok(StatementResult::Done {
                 message: format!("created table {}", name.to_ascii_lowercase()),
             })
         }
         BoundStatement::DropTable { name } => {
-            db.drop_table(name)?;
+            env.db()?.drop_table(name)?;
             Ok(StatementResult::Done {
                 message: format!("dropped table {name}"),
             })
         }
         BoundStatement::Select(select) => {
             let plan = plan_select(select);
-            let rows = collect(&plan, db)?
+            let rows = collect(&plan, env)?
                 .into_iter()
                 .map(|(_, row)| row)
                 .collect();
@@ -561,17 +564,17 @@ pub fn execute(statement: &BoundStatement, db: &mut Database) -> Result<Statemen
                 rows,
             })
         }
-        BoundStatement::Insert { table, rows } => insert(db, table, rows),
+        BoundStatement::Insert { table, rows } => insert(env, table, rows),
         BoundStatement::Update {
             table,
             assignments,
             filter,
-        } => update(db, table, assignments, filter.as_ref()),
+        } => update(env, table, assignments, filter.as_ref()),
         BoundStatement::Delete { table, filter } => {
             // Collect first, then delete: never change a table while scanning it.
-            let doomed = collect_stored(&rows(table, filter.as_ref()), db)?;
+            let doomed = collect_stored(&rows(table, filter.as_ref()), env)?;
             for (rid, _) in &doomed {
-                db.delete(table, *rid)?;
+                env.db()?.delete(table, *rid)?;
             }
             Ok(StatementResult::Affected {
                 count: doomed.len() as u64,
@@ -587,9 +590,9 @@ fn key_of(value: &Value) -> String {
 }
 
 /// Every primary key in the table, and the row that has it.
-fn existing_keys(db: &mut Database, table: &str, pk: usize) -> Result<HashMap<String, RowId>> {
+fn existing_keys(env: &mut Env, table: &str, pk: usize) -> Result<HashMap<String, RowId>> {
     let mut keys = HashMap::new();
-    for (rid, row) in collect_stored(&rows(table, None), db)? {
+    for (rid, row) in collect_stored(&rows(table, None), env)? {
         keys.insert(key_of(&row[pk]), rid);
     }
     Ok(keys)
@@ -602,18 +605,21 @@ fn duplicate(schema: &TableSchema, pk: usize, value: &Value, why: String) -> Err
     ))
 }
 
-fn insert(db: &mut Database, table: &str, rows: &[Vec<BoundExpr>]) -> Result<StatementResult> {
-    let schema = db.table(table)?.clone();
+fn insert(env: &mut Env, table: &str, rows: &[Vec<BoundExpr>]) -> Result<StatementResult> {
+    let schema = env.db()?.table(table)?.clone();
     // 1. Work out and check every row.
     let mut new_rows = Vec::with_capacity(rows.len());
     for exprs in rows {
-        let row = exprs.iter().map(|e| e.eval(&[])).collect::<Result<Row>>()?;
+        let row = exprs
+            .iter()
+            .map(|e| e.eval(&[], env))
+            .collect::<Result<Row>>()?;
         schema.check_row(&row)?;
         new_rows.push(row);
     }
     // 2. Keys must be new, and not repeated within the statement.
     if let Some(pk) = schema.primary_key() {
-        let keys = existing_keys(db, table, pk)?;
+        let keys = existing_keys(env, table, pk)?;
         let mut mine = HashMap::new();
         for row in &new_rows {
             let key = key_of(&row[pk]);
@@ -637,7 +643,7 @@ fn insert(db: &mut Database, table: &str, rows: &[Vec<BoundExpr>]) -> Result<Sta
     }
     // 3. Write.
     for row in new_rows {
-        db.insert(table, row)?;
+        env.db()?.insert(table, row)?;
     }
     Ok(StatementResult::Affected {
         count: rows.len() as u64,
@@ -645,21 +651,21 @@ fn insert(db: &mut Database, table: &str, rows: &[Vec<BoundExpr>]) -> Result<Sta
 }
 
 fn update(
-    db: &mut Database,
+    env: &mut Env,
     table: &str,
     assignments: &[(usize, BoundExpr)],
     filter: Option<&BoundExpr>,
 ) -> Result<StatementResult> {
-    let schema = db.table(table)?.clone();
+    let schema = env.db()?.table(table)?.clone();
     // 1. Collect the rows to change, before changing any: an updated row can move,
     //    and a scan still running could meet it again (the "Halloween problem").
-    let matched = collect_stored(&rows(table, filter), db)?;
+    let matched = collect_stored(&rows(table, filter), env)?;
     // 2. Work out and check every new row. SET expressions read the old row.
     let mut changes = Vec::with_capacity(matched.len());
     for (rid, old) in &matched {
         let mut new = old.clone();
         for (i, expr) in assignments {
-            new[*i] = expr.eval(old)?;
+            new[*i] = expr.eval(old, env)?;
         }
         schema.check_row(&new)?;
         changes.push((*rid, old, new));
@@ -669,7 +675,7 @@ fn update(
         .primary_key()
         .filter(|pk| assignments.iter().any(|(i, _)| i == pk))
     {
-        let owners = existing_keys(db, table, pk)?;
+        let owners = existing_keys(env, table, pk)?;
         let changing: HashSet<RowId> = changes.iter().map(|(rid, _, _)| *rid).collect();
         let mut given = HashMap::new();
         for (rid, _, new) in &changes {
@@ -711,7 +717,7 @@ fn update(
     }
     // 4. Write.
     for (rid, _, new) in changes.iter() {
-        db.update(table, *rid, new.clone())?.ok_or_else(|| {
+        env.db()?.update(table, *rid, new.clone())?.ok_or_else(|| {
             Error::InvalidInput(format!("row {rid} disappeared during the UPDATE"))
         })?;
     }
@@ -734,9 +740,9 @@ mod tests {
     }
 
     impl Operator for Counting {
-        fn next(&mut self, db: &mut Database) -> Result<Option<Tuple>> {
+        fn next(&mut self, env: &mut Env) -> Result<Option<Tuple>> {
             self.asked.set(self.asked.get() + 1);
-            self.inner.next(db)
+            self.inner.next(env)
         }
     }
     #[test]
@@ -835,7 +841,7 @@ mod tests {
                 left: limit,
             };
             let mut got = 0;
-            while op.next(&mut db).unwrap().is_some() {
+            while op.next(&mut Env::new(&mut db)).unwrap().is_some() {
                 got += 1;
             }
             assert_eq!(got, want_rows, "limit {limit}");
