@@ -286,4 +286,34 @@ Each step is tested, pushed and CI-checked before the next, as in parts 1 and 2:
 4. Executor: uncorrelated subqueries run once, correlated per row, IN sets with the
    NULL rules, EXISTS stopping early, the scalar row check, plan Display; UPDATE /
    DELETE with subqueries; INSERT ... SELECT; end-to-end tests.
+
+   **As built (step 4):**
+
+   - `Env` gains the stack of outer rows and, per subquery number, its plan (made by
+     `plan_select` on first use) and, for one that is not correlated, its answer.
+     `executor::subquery` pushes the row being evaluated, runs the plan, pops it.
+   - What a run keeps: a scalar subquery reads at most two rows (the second only to
+     report "returned more than one row"); EXISTS reads one; an IN subquery that is
+     not correlated reads all its rows into a hash set of keys plus "has a NULL" and
+     "empty", looked up once per row; a correlated one runs for that row's `x` and
+     stops at a match.
+   - A subquery that is not correlated runs at most once per statement, and not at
+     all if never needed (`id > 100 AND id IN (...)` over no matching rows). A unit
+     test counts the runs, also for a non-correlated subquery inside a correlated one.
+   - `BoundStatement::InsertSelect { table, targets, select }`: checked when bound
+     (column count, types, NOT NULL columns left out), then every row of the SELECT
+     is read before any is written, and the rows go through the same checks as
+     INSERT ... VALUES (`another row already has it`, `the INSERT gives it twice`).
+     Errors: "the SELECT gives 2 columns, but 3 columns are being filled", "column
+     archive.customer is INTEGER, but the SELECT's column name is TEXT".
+   - A printed plan lists each subquery after the main plan, numbered, with
+     "(runs once)" or "(correlated: runs per row)".
+   - Tests: `tests/subqueries.rs` (scalar, IN / NOT IN with every NULL case,
+     correlated and not, EXISTS, early stops, nested, HAVING and grouped select
+     lists, joins inside subqueries and an ON reading the outer row, UPDATE and
+     DELETE that read the table they change, INSERT ... SELECT including from the
+     same table and refused rows, and 16 nested correlated subqueries on a 1 MiB
+     stack); the run counts in `executor.rs`; plan printing in `planner.rs`. Caching
+     a correlated answer, or marking only the innermost query as correlated, each
+     make these tests fail (checked by changing the code).
 5. Script, model and acceptance tests; specification and docs; owner approval.

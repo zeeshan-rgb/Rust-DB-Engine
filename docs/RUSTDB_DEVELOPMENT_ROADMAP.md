@@ -155,7 +155,8 @@ subqueries.
 - [x] Part 3 step 1: parser (subqueries, EXISTS, IN, INSERT ... SELECT)
 - [x] Part 3 step 2: evaluation context (`Env`), no change in behaviour
 - [x] Part 3 step 3: binder (outer scopes, correlation), IN lists run
-- [ ] Part 3 steps 4–5: executor, tests and docs
+- [x] Part 3 step 4: executor (subqueries run, INSERT ... SELECT)
+- [ ] Part 3 step 5: script, model and acceptance tests; docs
 - [ ] Part 3 approval (owner)
 
 ## First real milestone
