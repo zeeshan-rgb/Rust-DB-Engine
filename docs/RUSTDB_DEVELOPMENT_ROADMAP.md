@@ -150,7 +150,10 @@ subqueries.
   joins, acceptance joins in a third process, SQL specification and README; parser
   fix for RIGHT/FULL/NATURAL/USING after an alias.
 - [x] Part 2 approval (owner), 2026-12-06 (built in b4b8b50 and earlier steps, CI green)
-- [ ] Part 3: subqueries
+- [x] Part 3 design note: [phase4b/SUBQUERY_DESIGN.md](phase4b/SUBQUERY_DESIGN.md)
+- [ ] Part 3 decisions D1–D8 (owner)
+- [ ] Part 3 steps 1–5: parser, evaluation context, binder, executor, tests and docs
+- [ ] Part 3 approval (owner)
 
 ## First real milestone
 
