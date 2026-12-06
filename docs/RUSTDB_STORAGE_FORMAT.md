@@ -51,7 +51,8 @@ Page content starts at offset 24 and is 4072 bytes long.
 | 2 | Metadata | Catalog and other metadata (Phase 3) | Callers, after allocation |
 | 3 | Table | Table rows (Phase 3) | Callers, after allocation |
 | 4 | Free | Pages on the free list | Disk manager only |
-| 5–255 | — | Reserved for future versions; rejected by version 1 | — |
+| 5 | Index | B+Tree node of an index (Phase 5; layout in [phase5/INDEX_DESIGN.md §5](phase5/INDEX_DESIGN.md)). Known to the code since Phase 5 step 1; written to real files from format version 2 (Phase 5 step 2) | `rustdb-index` |
+| 6–255 | — | Reserved for future versions; rejected | — |
 
 These numbers are part of the format and must never change. Callers cannot write
 Header or Free pages or change a page to those types.

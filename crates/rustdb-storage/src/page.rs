@@ -64,6 +64,8 @@ pub enum PageType {
     Metadata = 2,
     Table = 3,
     Free = 4,
+    /// A B+Tree node of an index (Phase 5, crate `rustdb-index`).
+    Index = 5,
 }
 
 impl PageType {
@@ -73,6 +75,7 @@ impl PageType {
             2 => Some(PageType::Metadata),
             3 => Some(PageType::Table),
             4 => Some(PageType::Free),
+            5 => Some(PageType::Index),
             _ => None,
         }
     }
@@ -142,7 +145,7 @@ impl Page {
         PageType::from_byte(self.bytes[OFFSET_PAGE_TYPE]).expect("page type checked on load")
     }
 
-    /// Changes the type of a data page (`Metadata` or `Table`).
+    /// Changes the type of a data page (`Metadata`, `Table` or `Index`).
     ///
     /// `Header` and `Free` are refused: page 0 and the free list are managed only by
     /// the [`DiskManager`](crate::DiskManager), and setting them by hand would break
@@ -294,6 +297,7 @@ mod tests {
         assert_eq!(PageType::Metadata as u8, 2);
         assert_eq!(PageType::Table as u8, 3);
         assert_eq!(PageType::Free as u8, 4);
+        assert_eq!(PageType::Index as u8, 5);
         for b in 0..=255u8 {
             if let Some(t) = PageType::from_byte(b) {
                 assert_eq!(t as u8, b);

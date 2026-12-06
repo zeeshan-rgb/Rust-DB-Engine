@@ -1,6 +1,7 @@
 # Phase 5 — Indexes: Design Note
 
 Status: **approved** by the owner on 2026-12-06: all eleven recommendations in §12.
+Step 1 of §13 is built ("As built" there).
 
 Phase 5 adds B+Tree indexes, our own implementation on top of the Phase 2 storage
 engine. It keeps every earlier rule: each page change goes through the BufferPool,
@@ -325,6 +326,64 @@ go-ahead.
 1. `rustdb-index`: key encoding, node pages, B+Tree with search, insert, delete,
    range cursor, bulk build and check. Unit tests, the BTreeMap model test and damage
    tests. Nothing uses it yet.
+
+   **As built (step 1):**
+
+   - New crate `rustdb-index` with `node` (one node and its page layout, §5) and
+     `tree`: `BTree::{create, open, contains, insert, delete, range, build, check,
+     free_all}`, `RangeCursor`, `KeyBound` and `TreeStats`. Entries are 1 to 1000
+     bytes (`MAX_ENTRY_SIZE`: a 990-byte key and a 10-byte row id); trees are at most
+     32 levels deep (`MAX_LEVEL`). The tree stores byte strings only: a leaf entry is
+     `u16 length ‖ entry`, and the caller (step 2) puts the row id at the end of the
+     entry.
+   - **Moved from §2:** the key encoding is in `rustdb-catalog` (`key.rs`:
+     `encode_key`, `decode_key`, `check_key_size`, `MAX_KEY_SIZE` = 990), not in
+     `rustdb-index`. It works on `Value`, which the catalog defines, and the catalog
+     will depend on the index crate in step 2, so the index crate cannot depend on the
+     catalog. The tree stays free of types, as D3 intended.
+   - **Moved from step 2:** page type 5 `Index` is in the storage engine now, because
+     the tree allocates its pages. The format version stays 1 until step 2. Nothing
+     outside the tests creates index pages yet, so no real file holds one.
+   - **Cursor, changed from §6:** it reads one leaf at a time into a buffer and finds
+     its place again from the last entry it returned only when it moves to the next
+     leaf, not on every call. That is one descent per leaf instead of one per entry.
+     What it sees of changes is documented on `RangeCursor`: an entry deleted from a
+     leaf it has already read can still be returned (statements that write collect
+     their rows first, so they are not affected).
+   - Bulk build fills pages to 90%. An internal node's leftmost child is kept in the
+     node header, so packing does not count it against the page (the first build
+     counted it, and built trees then had more levels than trees made by inserts; a
+     test compares the two).
+   - Tests: 6 node tests (layout, round trip, splits of the largest entries, damage);
+     6 key tests in `rustdb-catalog`; `rustdb-execution/tests/key_order.rs`
+     (110,000 random comparisons of one- and two-column keys against
+     `expr::compare` with NULL first); 17 tree tests: basic operations, entry sizes,
+     a 400-entry tree of 4+ levels whose root never moves, prefix ranges, a cursor
+     that continues while the tree splits and loses entries, the `BTreeSet` model
+     test (4 seeds × 3,000 operations, a 6-page buffer pool, reopened half way, at
+     least 3 levels reached), emptying and refilling, bulk build against one insert
+     per row, refused builds, `free_all`, a restart, and damage (child at the wrong
+     level, leaf chain link, entry outside its parent's range, a page of another
+     index, a Table page, a free page, a page outside the file, a flipped level byte),
+     each `Corrupt`.
+   - Mutation checks: each change below was made on purpose, one at a time, and the
+     tests had to fail; the code was restored after each.
+
+     | Change made on purpose | Caught by |
+     |------------------------|-----------|
+     | insert goes down to the wrong child (`s < entry`) | model test, emptying and refilling |
+     | a split does not link the left leaf to the right one | cursor, emptying and refilling, bulk build |
+     | an `Included` upper bound stops one key late | prefix ranges, model test |
+     | the cursor returns its last entry again | model test and two others (each cursor loop now stops at 20,000 entries with "the cursor does not end"; before that guard this bug made the test process fail without naming a test) |
+     | `check` ignores the parents' ranges | entry outside its parent's range |
+     | bulk build fills pages past the page size | bulk build (node too large) |
+     | INTEGER sign bit not flipped | both key order tests |
+     | `00` in TEXT not escaped | two-column key order test |
+
+     The first mutant run also showed that `link` set the right leaf's `next`, which
+     `Node::split` had already set; that line was removed, and the mutant above
+     (left leaf not linked) replaced it.
+
 2. Storage and catalog: page type 5, format version 2, index catalog records,
    `rustdb upgrade`. `Database` creates and maintains indexes (the PRIMARY KEY index
    first), plus `find_by_primary_key`, `create_index`, `drop_index`, `reindex`,

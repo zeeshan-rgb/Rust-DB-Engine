@@ -4,6 +4,7 @@ members = [
     "crates/rustdb-common",
     "crates/rustdb-storage",
     "crates/rustdb-catalog",
+    "crates/rustdb-index",
     "crates/rustdb-sql",
     "crates/rustdb-execution",
     "crates/rustdb-cli",

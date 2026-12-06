@@ -1,0 +1,12 @@
+[package]
+name = "rustdb-index"
+description = "RustDB indexes: a B+Tree of byte entries on Index pages"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rustdb-common.workspace = true
+rustdb-storage.workspace = true
