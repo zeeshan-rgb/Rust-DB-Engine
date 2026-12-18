@@ -1,3 +1,4 @@
 /target
 *.rdb
 *.rdb-wal
+!crates/rustdb-catalog/tests/data/*.rdb
