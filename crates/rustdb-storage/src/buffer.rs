@@ -72,6 +72,19 @@ impl BufferPool {
         BufferPool::new(DiskManager::open(path)?, capacity)
     }
 
+    /// Opens a file of the current format or an older one that can be upgraded
+    /// (see [`DiskManager::open_for_upgrade`]).
+    pub fn open_for_upgrade(path: impl AsRef<Path>, capacity: usize) -> Result<BufferPool> {
+        BufferPool::new(DiskManager::open_for_upgrade(path)?, capacity)
+    }
+
+    /// The last step of an upgrade: writes every changed page, then the current
+    /// format version into page 0.
+    pub fn finish_upgrade(&mut self) -> Result<()> {
+        self.flush()?;
+        self.disk.set_current_format_version()
+    }
+
     /// Runs `f` with read access to a data page.
     ///
     /// Page 0 is refused (use [`BufferPool::header`]): the disk manager updates it on

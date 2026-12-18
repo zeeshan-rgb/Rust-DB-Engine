@@ -12,7 +12,7 @@
 //! | 24             | 48          | 4    | catalog root (0 = none)    |
 //! | 28..4072       | 52..4096    |      | reserved, must be zero     |
 
-use rustdb_common::{Error, Result, FORMAT_VERSION, PAGE_SIZE};
+use rustdb_common::{Error, Result, FORMAT_VERSION, OLDEST_UPGRADABLE_VERSION, PAGE_SIZE};
 
 use crate::bytes::{get_u32, put_u32};
 use crate::page::{Page, PageId, PageType};
@@ -32,6 +32,9 @@ const RESERVED_FROM: usize = 28;
 /// What page 0 says about the whole file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DatabaseHeader {
+    /// File format version. [`FORMAT_VERSION`] for every file this build writes; an
+    /// older one only while `rustdb upgrade` converts the file.
+    pub format_version: u32,
     /// Number of pages in the file, including page 0.
     pub page_count: u32,
     /// Head of the free-page list.
@@ -44,6 +47,7 @@ impl DatabaseHeader {
     /// Header of a brand-new file that only contains page 0.
     pub fn new() -> DatabaseHeader {
         DatabaseHeader {
+            format_version: FORMAT_VERSION,
             page_count: 1,
             first_free: None,
             catalog_root: None,
@@ -55,7 +59,7 @@ impl DatabaseHeader {
         let mut page = Page::new(PageId::HEADER, PageType::Header);
         let c = page.content_mut();
         c[MAGIC_AT..MAGIC_AT + 8].copy_from_slice(&MAGIC);
-        put_u32(c, VERSION_AT, FORMAT_VERSION);
+        put_u32(c, VERSION_AT, self.format_version);
         put_u32(c, PAGE_SIZE_AT, PAGE_SIZE as u32);
         put_u32(c, PAGE_COUNT_AT, self.page_count);
         put_u32(c, FIRST_FREE_AT, self.first_free.map_or(0, |p| p.0));
@@ -63,7 +67,9 @@ impl DatabaseHeader {
         page
     }
 
-    /// Reads and validates the header from page 0.
+    /// Reads and validates the header from page 0. Accepts the current format version
+    /// and the older ones `rustdb upgrade` converts; the disk manager decides whether
+    /// an older version may be opened.
     pub fn from_page(page: &Page) -> Result<DatabaseHeader> {
         if page.page_type() != PageType::Header {
             return Err(Error::Corrupt(format!(
@@ -78,9 +84,11 @@ impl DatabaseHeader {
             ));
         }
         let version = get_u32(c, VERSION_AT);
-        if version != FORMAT_VERSION {
+        if !(OLDEST_UPGRADABLE_VERSION..=FORMAT_VERSION).contains(&version) {
             return Err(Error::Corrupt(format!(
-                "unsupported file format version {version} (this build reads version {FORMAT_VERSION})"
+                "unsupported file format version {version} (this build reads version \
+                 {FORMAT_VERSION} and upgrades versions {OLDEST_UPGRADABLE_VERSION} to {})",
+                FORMAT_VERSION - 1
             )));
         }
         let page_size = get_u32(c, PAGE_SIZE_AT);
@@ -101,6 +109,7 @@ impl DatabaseHeader {
         let first_free = optional_page(c, FIRST_FREE_AT, page_count, "first free page")?;
         let catalog_root = optional_page(c, CATALOG_ROOT_AT, page_count, "catalog root")?;
         Ok(DatabaseHeader {
+            format_version: version,
             page_count,
             first_free,
             catalog_root,
@@ -132,6 +141,7 @@ mod tests {
     #[test]
     fn header_round_trips() {
         let header = DatabaseHeader {
+            format_version: FORMAT_VERSION,
             page_count: 10,
             first_free: Some(PageId(4)),
             catalog_root: Some(PageId(1)),
@@ -176,6 +186,15 @@ mod tests {
     }
 
     #[test]
+    fn upgradable_version_is_read_with_its_number() {
+        let mut header = DatabaseHeader::new();
+        header.format_version = OLDEST_UPGRADABLE_VERSION;
+        let read = DatabaseHeader::from_page(&header.to_page()).unwrap();
+        assert_eq!(read.format_version, 1);
+        assert_eq!(DatabaseHeader::new().format_version, 2);
+    }
+
+    #[test]
     fn wrong_page_size_is_rejected() {
         let mut page = DatabaseHeader::new().to_page();
         put_u32(page.content_mut(), PAGE_SIZE_AT, 8192);
@@ -193,6 +212,7 @@ mod tests {
     #[test]
     fn largest_page_count_is_accepted() {
         let header = DatabaseHeader {
+            format_version: FORMAT_VERSION,
             page_count: u32::MAX,
             first_free: Some(PageId(u32::MAX - 1)),
             catalog_root: None,

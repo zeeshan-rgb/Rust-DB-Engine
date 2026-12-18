@@ -11,17 +11,18 @@ use std::path::Path;
 use rustdb_common::{Error, Result};
 use rustdb_storage::{BufferPool, PageType, StorageReport};
 
-use crate::catalog::{Catalog, TableInfo};
+use crate::catalog::{primary_key_index_name, Catalog, IndexInfo, TableInfo};
 use crate::heap::{Chain, Cursor, RowId};
-use crate::row::{decode_column, decode_row, encode_row};
-use crate::types::{Column, DataType, Row, TableId, TableSchema, Value};
+use crate::key::encode_key;
+use crate::row::{decode_row, encode_row};
+use crate::types::{normalize_name, Column, DataType, Row, TableId, TableSchema, Value};
 
 /// Pages kept in memory when no size is given (256 × 4 KB = 1 MB).
 pub const DEFAULT_CACHE_PAGES: usize = 256;
 
 pub struct Database {
-    pool: BufferPool,
-    catalog: Catalog,
+    pub(crate) pool: BufferPool,
+    pub(crate) catalog: Catalog,
 }
 
 /// Space used by one table, counted by walking its pages (not stored anywhere).
@@ -42,10 +43,12 @@ pub struct TablesReport {
     pub rows: u64,
     /// Table and catalog pages reachable from the catalog.
     pub pages_in_use: u32,
-    /// Table or catalog pages that no chain reaches. An interrupted operation (or a
-    /// crash before Phase 6) can leave these behind; they do not damage the data that
-    /// is reachable, but their space is not reused.
+    /// Table, catalog or index pages that nothing reaches. An interrupted operation
+    /// (or a crash before Phase 6) can leave these behind; they do not damage the data
+    /// that is reachable, but their space is not reused.
     pub unreachable_pages: u32,
+    pub indexes: u32,
+    pub index_entries: u64,
 }
 
 impl Database {
@@ -60,6 +63,11 @@ impl Database {
         Ok(Database { pool, catalog })
     }
 
+    /// The file format version of the open file.
+    pub fn format_version(&self) -> u32 {
+        self.pool.header().format_version
+    }
+
     /// Opens an existing database file and reads its catalog.
     pub fn open(path: impl AsRef<Path>) -> Result<Database> {
         Database::open_with_cache(path, DEFAULT_CACHE_PAGES)
@@ -68,14 +76,45 @@ impl Database {
     pub fn open_with_cache(path: impl AsRef<Path>, cache_pages: usize) -> Result<Database> {
         let mut pool = BufferPool::open(path, cache_pages)?;
         let catalog = Catalog::load(&mut pool)?;
-        Ok(Database { pool, catalog })
+        let db = Database { pool, catalog };
+        db.check_primary_indexes()?;
+        Ok(db)
     }
 
+    /// Creates a table. A table with a PRIMARY KEY also gets its PRIMARY KEY index,
+    /// named `<table>_pkey`.
     pub fn create_table(&mut self, name: &str, columns: Vec<Column>) -> Result<TableId> {
-        self.catalog.create_table(&mut self.pool, name, columns)
+        let has_pk = columns.iter().any(|c| c.primary_key);
+        if let (true, Ok(table)) = (has_pk, normalize_name(name, "table")) {
+            let pk_name = primary_key_index_name(&table);
+            if self.catalog.index(&pk_name).is_ok() {
+                return Err(Error::InvalidInput(format!(
+                    "cannot create table {table}: its PRIMARY KEY index would be named \
+                     {pk_name}, and an index of that name exists"
+                )));
+            }
+        }
+        let id = self.catalog.create_table(&mut self.pool, name, columns)?;
+        let info = self
+            .catalog
+            .tables()
+            .find(|t| t.schema.id == id)
+            .cloned()
+            .expect("just created");
+        if let Some(pk) = info.schema.primary_key() {
+            let pk_name = primary_key_index_name(&info.schema.name);
+            if let Err(e) = self.add_index(pk_name, &info, vec![pk], true, true) {
+                self.catalog.drop_table(&mut self.pool, &info.schema.name)?;
+                return Err(e);
+            }
+        }
+        Ok(id)
     }
 
+    /// Drops a table with its indexes and frees all their pages.
     pub fn drop_table(&mut self, name: &str) -> Result<()> {
+        let id = self.catalog.get(name)?.schema.id;
+        self.drop_indexes_of(id)?;
         self.catalog.drop_table(&mut self.pool, name)
     }
 
@@ -95,18 +134,23 @@ impl Database {
         self.catalog.tables().map(|t| &t.schema).collect()
     }
 
-    /// Adds a row and returns its row id.
+    /// Adds a row and returns its row id. Every index of the table gets the row's
+    /// entry; a unique index (the PRIMARY KEY's among them) refuses a key another row
+    /// has, before anything is written.
     pub fn insert(&mut self, table: &str, values: Vec<Value>) -> Result<RowId> {
         let info = self.catalog.get(table)?.clone();
         info.schema.check_row(&values)?;
         let rec = encode_row(&values)?;
-        self.check_primary_key(&info, &values, None)?;
+        let indexes = self.catalog.table_indexes(info.schema.id);
+        let keys = self.keys_for(&indexes, &values, true)?;
+        self.check_unique(&info, &indexes, &keys, &values, None, None)?;
         let chain = Chain::table(info.schema.id);
         let (rid, new_last) = chain.insert(&mut self.pool, info.last_page, &rec)?;
         if new_last != info.last_page {
             self.catalog
                 .set_last_page(&mut self.pool, &info.schema.name, new_last)?;
         }
+        self.add_entries(&indexes, &keys, rid)?;
         Ok(rid)
     }
 
@@ -132,12 +176,18 @@ impl Database {
         let Some(old) = chain.get(&mut self.pool, rid)? else {
             return Ok(None);
         };
-        if let Some(pk) = info.schema.primary_key() {
-            let types = info.schema.column_types();
-            if decode_column(&old, &types, pk)? != values[pk] {
-                self.check_primary_key(&info, &values, Some(rid))?;
-            }
-        }
+        let old_row = decode_row(&old, &info.schema.column_types())?;
+        let indexes = self.catalog.table_indexes(info.schema.id);
+        let old_keys = self.keys_for(&indexes, &old_row, false)?;
+        let new_keys = self.keys_for(&indexes, &values, true)?;
+        self.check_unique(
+            &info,
+            &indexes,
+            &new_keys,
+            &values,
+            Some(rid),
+            Some(&old_keys),
+        )?;
         let Some((new_rid, new_last)) = chain.update(&mut self.pool, info.last_page, rid, &rec)?
         else {
             return Ok(None);
@@ -146,65 +196,59 @@ impl Database {
             self.catalog
                 .set_last_page(&mut self.pool, &info.schema.name, new_last)?;
         }
+        // An entry changes when the key changes, or when the row moved (new row id).
+        let changed: Vec<usize> = (0..indexes.len())
+            .filter(|&i| old_keys[i] != new_keys[i] || new_rid != rid)
+            .collect();
+        let pick = |all: &[IndexInfo]| changed.iter().map(|&i| all[i].clone()).collect::<Vec<_>>();
+        let pick_keys =
+            |all: &[Vec<u8>]| changed.iter().map(|&i| all[i].clone()).collect::<Vec<_>>();
+        let (ix, old_k, new_k) = (pick(&indexes), pick_keys(&old_keys), pick_keys(&new_keys));
+        self.remove_entries(&info, &ix, &old_k, rid)?;
+        self.add_entries(&ix, &new_k, new_rid)?;
         Ok(Some(new_rid))
     }
 
-    /// Deletes the row at `rid`. Returns `false` if there was no such row.
+    /// Deletes the row at `rid` and its index entries. Returns `false` if there was no
+    /// such row.
     pub fn delete(&mut self, table: &str, rid: RowId) -> Result<bool> {
-        let id = self.catalog.get(table)?.schema.id;
-        Chain::table(id).delete(&mut self.pool, rid)
+        let info = self.catalog.get(table)?.clone();
+        let chain = Chain::table(info.schema.id);
+        let Some(old) = chain.get(&mut self.pool, rid)? else {
+            return Ok(false);
+        };
+        let old_row = decode_row(&old, &info.schema.column_types())?;
+        let indexes = self.catalog.table_indexes(info.schema.id);
+        let keys = self.keys_for(&indexes, &old_row, false)?;
+        if !chain.delete(&mut self.pool, rid)? {
+            return Ok(false);
+        }
+        self.remove_entries(&info, &indexes, &keys, rid)?;
+        Ok(true)
     }
 
-    /// The row id of the row whose primary key is `key`, if any.
-    ///
-    /// Phase 3 scans the table (one read per page, decoding only the key column).
-    /// Phase 5 replaces the body with an index lookup; callers do not change.
+    /// The row id of the row whose primary key is `key`, if any: one lookup in the
+    /// PRIMARY KEY index.
     pub fn find_by_primary_key(&mut self, table: &str, key: &Value) -> Result<Option<RowId>> {
         let info = self.catalog.get(table)?.clone();
         let pk = info.schema.primary_key().ok_or_else(|| {
             Error::InvalidInput(format!("table {} has no PRIMARY KEY", info.schema.name))
         })?;
-        self.find_key(&info, pk, key, None)
-    }
-
-    /// Refuses `values` if another row (not `except`) has the same primary key.
-    fn check_primary_key(
-        &mut self,
-        info: &TableInfo,
-        values: &[Value],
-        except: Option<RowId>,
-    ) -> Result<()> {
-        let Some(pk) = info.schema.primary_key() else {
-            return Ok(());
-        };
-        if let Some(other) = self.find_key(info, pk, &values[pk], except)? {
-            return Err(Error::Constraint(format!(
-                "duplicate PRIMARY KEY {}.{} = {}: row {other} already has it",
-                info.schema.name, info.schema.columns[pk].name, values[pk]
-            )));
+        if key.data_type() != Some(info.schema.columns[pk].data_type) {
+            return Ok(None); // NULL, or another type: no row has it.
         }
-        Ok(())
-    }
-
-    /// The first row (other than `except`) whose column `column` equals `key`.
-    fn find_key(
-        &mut self,
-        info: &TableInfo,
-        column: usize,
-        key: &Value,
-        except: Option<RowId>,
-    ) -> Result<Option<RowId>> {
-        let types = info.schema.column_types();
-        let mut found = None;
-        let chain = Chain::table(info.schema.id);
-        chain.for_each_record(&mut self.pool, info.first_page, |rid, rec| {
-            if Some(rid) != except && decode_column(rec, &types, column)? == *key {
-                found = Some(rid);
-                return Ok(false);
-            }
-            Ok(true)
-        })?;
-        Ok(found)
+        let index = self
+            .catalog
+            .table_indexes(info.schema.id)
+            .into_iter()
+            .find(|i| i.primary)
+            .ok_or_else(|| {
+                Error::Corrupt(format!(
+                    "table {} has no PRIMARY KEY index",
+                    info.schema.name
+                ))
+            })?;
+        self.find_key_owner(&index, &encode_key(std::slice::from_ref(key)), None)
     }
 
     /// Starts a scan over all rows of a table. Call [`TableScan::next`] repeatedly.
@@ -234,8 +278,9 @@ impl Database {
     /// Checks every table thoroughly: each chain (page types, owners, slotted-page
     /// structure, no loops, no page in two chains, the catalog's last page is the real
     /// end), every row (decodes against the schema, NOT NULL, unique primary keys),
-    /// and counts table and catalog pages no chain reaches. Returns `Corrupt` at the
-    /// first problem.
+    /// every index (tree structure, entries equal to the table's rows, uniqueness),
+    /// and counts table, catalog and index pages nothing reaches. Returns `Corrupt`
+    /// at the first problem.
     pub fn check_tables(&mut self) -> Result<TablesReport> {
         let mut report = TablesReport::default();
         let mut used: HashSet<u32> = HashSet::new();
@@ -293,10 +338,24 @@ impl Database {
             report.tables += 1;
             report.rows += rows;
         }
+        let indexes: Vec<IndexInfo> = self.catalog.indexes().cloned().collect();
+        for index in &indexes {
+            let info = tables
+                .iter()
+                .find(|t| t.schema.id == index.table)
+                .ok_or_else(|| Error::Corrupt(format!("index {} has no table", index.name)))?;
+            let (pages, entries) = self.check_index(index, info)?;
+            for page in pages {
+                claim(page.0, &format!("index {}", index.name))?;
+            }
+            report.indexes += 1;
+            report.index_entries += entries;
+        }
         report.pages_in_use = used.len() as u32;
         let storage = self.pool.verify()?;
         let count = |t| storage.pages_by_type.get(&t).copied().unwrap_or(0);
-        let chain_pages = count(PageType::Table) + count(PageType::Metadata);
+        let chain_pages =
+            count(PageType::Table) + count(PageType::Metadata) + count(PageType::Index);
         report.unreachable_pages = chain_pages.saturating_sub(report.pages_in_use);
         Ok(report)
     }

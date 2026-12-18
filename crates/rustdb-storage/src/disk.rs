@@ -12,7 +12,7 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use rustdb_common::{debug, warn, Error, Result, PAGE_SIZE};
+use rustdb_common::{debug, warn, Error, Result, FORMAT_VERSION, PAGE_SIZE};
 
 use crate::bytes::{get_u32, put_u32};
 use crate::header::DatabaseHeader;
@@ -79,8 +79,22 @@ impl DiskManager {
     }
 
     /// Opens an existing database file after checking that it is a valid RustDB file.
+    ///
+    /// A file of an older format version that `rustdb upgrade` converts is refused
+    /// with a hint, and nothing is written to it.
     pub fn open(path: impl AsRef<Path>) -> Result<DiskManager> {
-        let path = path.as_ref().to_path_buf();
+        DiskManager::open_file(path.as_ref(), false)
+    }
+
+    /// Opens a file of the current format version or an older one that can be
+    /// upgraded. Only the upgrade uses this; it ends with
+    /// [`DiskManager::set_current_format_version`].
+    pub fn open_for_upgrade(path: impl AsRef<Path>) -> Result<DiskManager> {
+        DiskManager::open_file(path.as_ref(), true)
+    }
+
+    fn open_file(path: &Path, allow_older: bool) -> Result<DiskManager> {
+        let path = path.to_path_buf();
         let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
         lock_exclusive(&file, &path)?;
         let len = file.metadata()?.len();
@@ -96,6 +110,15 @@ impl DiskManager {
         }
         let page0 = read_raw(&mut file, PageId::HEADER)?;
         let header = DatabaseHeader::from_page(&page0)?;
+        // Before anything below writes to the file.
+        if header.format_version != FORMAT_VERSION && !allow_older {
+            let shown = path.display();
+            return Err(Error::InvalidInput(format!(
+                "{shown} uses file format {}; run `rustdb upgrade {shown}` to convert it \
+                 to format {FORMAT_VERSION}",
+                header.format_version
+            )));
+        }
         let expected = header.page_count as u64 * PAGE_SIZE as u64;
         if len == expected + PAGE_SIZE as u64 && header.page_count < u32::MAX {
             remove_interrupted_allocation(&mut file, &path, header.page_count)?;
@@ -240,6 +263,15 @@ impl DiskManager {
         let mut header = self.header;
         header.catalog_root = root;
         self.write_header(header)
+    }
+
+    /// Writes the current format version into page 0: the last step of an upgrade,
+    /// after everything the new version needs is on disk.
+    pub fn set_current_format_version(&mut self) -> Result<()> {
+        let mut header = self.header;
+        header.format_version = FORMAT_VERSION;
+        self.write_header(header)?;
+        self.sync()
     }
 
     /// Forces everything written so far onto the disk (fsync).

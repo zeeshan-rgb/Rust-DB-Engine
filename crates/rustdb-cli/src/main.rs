@@ -1,4 +1,4 @@
-﻿//! `rustdb` command-line program.
+//! `rustdb` command-line program.
 
 use std::io::IsTerminal;
 use std::process::ExitCode;
@@ -16,7 +16,9 @@ Commands:
   create <FILE>   Create a new, empty database file
   info <FILE>     Show the database header
   check <FILE>    Read every page and report damage
-  tables <FILE>   List the tables and their columns
+  tables <FILE>   List the tables, their columns and their indexes
+  upgrade <FILE>  Convert a file of an older format (1) to the current one (2):
+                  builds the PRIMARY KEY indexes; back the file up first
   sql [FILE]      Run SQL against FILE (created if missing): interactive at a
                   terminal, or a script piped in (rustdb sql db.rdb < script.sql)
 
@@ -35,6 +37,7 @@ enum Action {
     Info(String),
     Check(String),
     Tables(String),
+    Upgrade(String),
     Sql(Option<String>),
     Unknown(String),
 }
@@ -52,8 +55,9 @@ fn parse_args(args: &[String]) -> Action {
         (Some("info"), Some(f)) => Action::Info(f),
         (Some("check"), Some(f)) => Action::Check(f),
         (Some("tables"), Some(f)) => Action::Tables(f),
+        (Some("upgrade"), Some(f)) => Action::Upgrade(f),
         (Some("sql"), f) => Action::Sql(f),
-        (Some(cmd @ ("create" | "info" | "check" | "tables")), None) => {
+        (Some(cmd @ ("create" | "info" | "check" | "tables" | "upgrade")), None) => {
             Action::Unknown(format!("{cmd} (missing FILE)"))
         }
         (Some(other), _) => Action::Unknown(other.to_string()),
@@ -82,10 +86,19 @@ fn run(action: Action) -> rustdb_common::Result<()> {
             println!("created {file}");
         }
         Action::Info(file) => {
-            let disk = DiskManager::open(&file)?;
+            // Also shows a file that needs `rustdb upgrade`.
+            let disk = DiskManager::open_for_upgrade(&file)?;
             let h = disk.header();
             println!("file:           {file}");
-            println!("format version: {}", rustdb_common::FORMAT_VERSION);
+            if h.format_version == rustdb_common::FORMAT_VERSION {
+                println!("format version: {}", h.format_version);
+            } else {
+                println!(
+                    "format version: {} (run `rustdb upgrade {file}` to convert it to {})",
+                    h.format_version,
+                    rustdb_common::FORMAT_VERSION
+                );
+            }
             println!("page size:      {} bytes", rustdb_common::PAGE_SIZE);
             println!("pages:          {}", h.page_count);
             println!("first free:     {}", page_or_none(h.first_free));
@@ -102,6 +115,9 @@ fn run(action: Action) -> rustdb_common::Result<()> {
             println!("pages:     {}", report.page_count);
             println!("metadata:  {}", count(PageType::Metadata));
             println!("table:     {}", count(PageType::Table));
+            println!("index:     {}", count(PageType::Index));
+            println!("indexes:   {}", tables.indexes);
+            println!("entries:   {}", tables.index_entries);
             println!("free:      {}", report.free_list_length);
             if !report.orphaned_free_pages.is_empty() {
                 println!(
@@ -113,8 +129,8 @@ fn run(action: Action) -> rustdb_common::Result<()> {
             }
             if tables.unreachable_pages > 0 {
                 println!(
-                    "warning:   {} table or catalog pages are not reachable from the \
-                     catalog (left by an interrupted operation; space not reused)",
+                    "warning:   {} table, index or catalog pages are not reachable \
+                     from the catalog (left by an interrupted operation; space not reused)",
                     tables.unreachable_pages
                 );
             }
@@ -132,7 +148,32 @@ fn run(action: Action) -> rustdb_common::Result<()> {
                     "    {} rows, {} pages, {} bytes of rows, {} bytes free",
                     stats.rows, stats.pages, stats.row_bytes, stats.free_bytes
                 );
+                let schema = db.table(&name)?.clone();
+                for index in db.table_indexes(&name)? {
+                    let columns: Vec<&str> = index
+                        .columns
+                        .iter()
+                        .map(|&c| schema.columns[c].name.as_str())
+                        .collect();
+                    let kind = match (index.primary, index.unique) {
+                        (true, _) => "PRIMARY KEY index",
+                        (false, true) => "unique index",
+                        (false, false) => "index",
+                    };
+                    println!("    {kind} {} ({})", index.name, columns.join(", "));
+                }
             }
+        }
+        Action::Upgrade(file) => {
+            let r = rustdb_catalog::Database::upgrade(&file)?;
+            println!(
+                "{file}: upgraded from format {} to format {}",
+                r.from_version, r.to_version
+            );
+            println!(
+                "built {} PRIMARY KEY indexes over {} rows",
+                r.indexes_built, r.rows_indexed
+            );
         }
         Action::Sql(_) | Action::Unknown(_) => unreachable!("handled in main"),
     }
@@ -238,6 +279,10 @@ mod tests {
             parse_args(&args(&["tables", "a.rdb"])),
             Action::Tables("a.rdb".into())
         );
+        assert_eq!(
+            parse_args(&args(&["upgrade", "a.rdb"])),
+            Action::Upgrade("a.rdb".into())
+        );
         assert_eq!(parse_args(&args(&["sql"])), Action::Sql(None));
         assert_eq!(
             parse_args(&args(&["sql", "a.rdb"])),
@@ -254,6 +299,10 @@ mod tests {
         assert!(matches!(parse_args(&args(&["create"])), Action::Unknown(_)));
         assert!(matches!(parse_args(&args(&["tables"])), Action::Unknown(_)));
         assert!(matches!(
+            parse_args(&args(&["upgrade"])),
+            Action::Unknown(_)
+        ));
+        assert!(matches!(
             parse_args(&args(&["info", "a.rdb", "b.rdb"])),
             Action::Unknown(_)
         ));
@@ -261,6 +310,6 @@ mod tests {
 
     #[test]
     fn version_line_mentions_format() {
-        assert!(version_line().contains("file format v1"));
+        assert!(version_line().contains("file format v2"));
     }
 }

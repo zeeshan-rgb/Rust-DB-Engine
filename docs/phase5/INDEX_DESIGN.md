@@ -1,7 +1,7 @@
 # Phase 5 — Indexes: Design Note
 
 Status: **approved** by the owner on 2026-12-06: all eleven recommendations in §12.
-Step 1 of §13 is built ("As built" there).
+Steps 1 and 2 of §13 are built ("As built" there).
 
 Phase 5 adds B+Tree indexes, our own implementation on top of the Phase 2 storage
 engine. It keeps every earlier rule: each page change goes through the BufferPool,
@@ -388,6 +388,89 @@ go-ahead.
    `rustdb upgrade`. `Database` creates and maintains indexes (the PRIMARY KEY index
    first), plus `find_by_primary_key`, `create_index`, `drop_index`, `reindex`,
    `index_scan` and the `check_tables` index checks.
+
+   **As built (step 2):**
+
+   - **Format version 2.** `FORMAT_VERSION` is 2; `OLDEST_UPGRADABLE_VERSION` is 1.
+     `DatabaseHeader` has a `format_version` field. Page 0 is read for versions 1 and
+     2; any other version is `Corrupt`. `DiskManager::open` refuses version 1 with
+     `InvalidInput` "<file> uses file format 1; run `rustdb upgrade <file>` to
+     convert it to format 2", before it writes anything (a test compares the file's
+     bytes). `open_for_upgrade` accepts it, and `BufferPool::finish_upgrade` flushes
+     every page, then writes version 2 into page 0 and syncs.
+   - **Catalog.** Index records as in §7 (`IndexInfo`), loaded with all the checks
+     listed there, plus: the name must be in lowercase form, a PRIMARY KEY index must
+     be called `<table>_pkey` and be the table's only one, and an index record in a
+     format 1 file is refused. Index ids come from the table id counter. The check
+     that a PRIMARY KEY table has its index runs in `Database::open` rather than in the
+     catalog loader, because the upgrade loads a format 1 catalog that has none yet.
+   - **New module `rustdb-catalog::index`** (§10): entries are the key followed by the
+     10-byte row id; insert, update and delete keep every index of the table, and
+     check unique indexes before writing. Update changes an entry only when its key
+     changes or the row moved. Messages: the PRIMARY KEY keeps its Phase 3 text;
+     another unique index says "duplicate key in unique index by_email: email =
+     'ada@x': row (p, s, gN) already has it", or `(team, email) = (9, 'c@x')` for two
+     columns. Keys over 990 bytes are refused (D6), so a TEXT PRIMARY KEY value is now
+     limited to 987 bytes.
+   - `find_by_primary_key` is one index lookup. A NULL key or a value of another type
+     finds nothing without a lookup.
+   - `create_index` reads the rows, sorts the entries, checks sizes and uniqueness,
+     then calls `BTree::build`, and writes the catalog record last. If it is refused,
+     no record or page is left. `drop_index` refuses a PRIMARY KEY index; `drop_table`
+     drops the table's indexes first. `create_table` with a PRIMARY KEY is refused
+     if `<table>_pkey` is taken by another index.
+   - **REINDEX, changed from §10:** it builds every new tree before it frees an old
+     one, so a refused rebuild changes nothing. The first REINDEX therefore grows the
+     file; later work reuses the freed pages. An old tree that cannot be read is left
+     as unreachable pages, which `rustdb check` reports.
+   - **Not atomic before Phase 6:** deleting a row whose entry is missing deletes the
+     row and then reports `Corrupt` "... run REINDEX people"; entries of the table's
+     other indexes may remain. `check` finds them and REINDEX repairs them.
+   - `index_scan(index, lower, upper)` returns rows in key order (`IndexScan`); bounds
+     are encoded keys of the first columns. `BTree::pages` was added for the check.
+   - `check_tables` checks each tree, compares its entries with the rows one for one,
+     checks uniqueness, claims its pages, and reports `indexes` and `index_entries`;
+     Index pages count toward `unreachable_pages`.
+   - **The upgrade, changed from §8's example output:** `rustdb upgrade FILE` prints
+     "FILE: upgraded from format 1 to format 2" and "built 3 PRIMARY KEY indexes over
+     574 rows". It refuses a file that is already format 2. `rustdb info` reads a
+     format 1 file and shows the upgrade hint; `check` and `tables` refuse it. `check`
+     prints index pages, indexes and entries; `tables` lists each table's indexes.
+   - **Statements are unchanged** in this step: the executor still collects a table's
+     keys before INSERT and UPDATE, and `Database` checks the indexes again. Step 3
+     moves the statement checks to the indexes.
+   - **Test file:** `crates/rustdb-catalog/tests/data/format1.rdb` (49,152 bytes, 4
+     tables, 604 rows, 3 with a PRIMARY KEY) was made by the step 1 build (c5dafa9)
+     from `format1.sql` next to it. `.gitattributes` marks `*.rdb` as binary.
+   - Tests: 1 header test; `tests/indexes.rs` (10): a format 1 file refused unchanged,
+     the upgrade (every row found by key, scan order, writes afterwards, a second
+     upgrade refused), a damaged format 1 file left at version 1, a model test (3
+     seeds × 6 rounds × 400 random writes with a PRIMARY KEY, a unique and a
+     two-column index, an 8-page cache, rows that grow until they move, restarts),
+     unique and NULL rules and messages, a refused unique index that leaves nothing,
+     definition rules, a restart, key sizes, REINDEX; `index::tests` (8): a missing
+     entry, a stray entry, a delete whose entry is missing, duplicates written around
+     the checks (REINDEX refuses and changes nothing), 9 kinds of damaged index
+     record, a missing PRIMARY KEY index, an index record in a format 1 file, a damaged
+     index page. The acceptance test for dropping a table now counts the index pages
+     freed too, and the storage test for a newer version uses version 3. Workspace:
+     395 tests.
+   - Mutation checks (one at a time, code restored after each; all caught):
+
+     | Change made on purpose | Caught by |
+     |------------------------|-----------|
+     | update ignores a row that moved | model test |
+     | a key with a NULL conflicts in a unique index | model test, unique rules |
+     | delete keeps the index entries | 4 tests, model tests among them |
+     | `check` skips the uniqueness check | duplicates written around the checks |
+     | `check` ignores a row with no entry | missing entry |
+     | open skips the PRIMARY KEY index check | missing PRIMARY KEY index |
+     | the loader accepts column positions past the end | damaged index records |
+     | the upgrade never writes version 2 | upgrade test |
+     | a format 1 file opens normally | format 1 refused unchanged |
+     | building a unique index skips the duplicate check | 2 tests |
+     | update checks only the keys that did not change | 3 tests |
+     | REINDEX keeps the old trees | REINDEX test |
 3. SQL: parser for `CREATE [UNIQUE] INDEX`, `DROP INDEX`, `REINDEX`, `EXPLAIN`; binder
    and executor; unique checks through indexes; `.schema`.
 4. Planner: index choice (§9), the `IndexScan` operator, plan display, EXPLAIN output.

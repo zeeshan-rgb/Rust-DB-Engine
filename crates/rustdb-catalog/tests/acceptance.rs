@@ -226,10 +226,13 @@ fn dropping_a_table_frees_its_pages_and_keeps_the_others() {
         let after = db.verify().unwrap();
         let freed = after.free_list_length - before.free_list_length;
         assert!(freed > 10, "freed {freed} pages");
-        assert_eq!(
-            after.pages_by_type[&PageType::Table],
-            before.pages_by_type[&PageType::Table] - freed
-        );
+        // The table's pages and the pages of its PRIMARY KEY index.
+        let count =
+            |r: &rustdb_storage::StorageReport, t| r.pages_by_type.get(&t).copied().unwrap_or(0);
+        let freed_table = count(&before, PageType::Table) - count(&after, PageType::Table);
+        let freed_index = count(&before, PageType::Index) - count(&after, PageType::Index);
+        assert!(freed_index > 0, "the index pages were not freed");
+        assert_eq!(freed_table + freed_index, freed);
         assert!(db.table("drop_me").is_err());
         db.close().unwrap();
     }

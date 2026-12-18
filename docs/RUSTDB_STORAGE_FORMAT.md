@@ -1,6 +1,8 @@
-# RustDB Storage Format, version 1
+# RustDB Storage Format, version 2
 
 Status: approved for Phase 2 (2026-12-04); completed by the Phase 2 audit (2026-12-04).
+Version 2 (Phase 5 step 2) adds index pages (§4, type 5) and index records in the
+catalog (§9.3); version 1 files are converted by `rustdb upgrade` (§6).
 Implemented in `crates/rustdb-storage`; design notes in
 [phase2/STORAGE_ENGINE_DESIGN.md](phase2/STORAGE_ENGINE_DESIGN.md).
 
@@ -64,10 +66,10 @@ The 8 bytes at offset 16 are the **Page LSN** (log sequence number).
 - **Meaning:** the LSN of the last write-ahead-log record whose change has been applied
   to this page.
 - **Serialization:** unsigned 64-bit, little-endian, at bytes 16–23. Covered by the checksum.
-- **Value 0** means "no logged change". All pages written by format version 1 without a
-  write-ahead log have LSN 0.
+- **Value 0** means "no logged change". All pages written by format versions 1 and 2 (no
+  write-ahead log) have LSN 0.
 - **Phase 2 validation:** none beyond the checksum; any value is accepted and preserved.
-  RustDB version 1 code never sets it.
+  Code before Phase 6 never sets it.
 - **Phase 6 rules** (redo-only recovery, approved design):
   1. LSNs start at 1 and strictly increase for the life of the database. They are never
      reused, including after a checkpoint empties the log.
@@ -79,8 +81,9 @@ The 8 bytes at offset 16 are the **Page LSN** (log sequence number).
   4. **Validation on open:** a page whose LSN is greater than the last durable LSN in the
      log was written before its log record, which breaks rule 2. It is reported as damage.
 
-Phase 6 will raise the format version to 2, because a version 1 program would ignore a
-log that still needs replaying. Version 2 programs will open version 1 files (all LSNs 0).
+Phase 6 will raise the format version to 3 (Phase 5 took version 2 for indexes),
+because an older program would ignore a log that still needs replaying. Version 3
+programs will open version 2 files (all LSNs 0).
 The Page LSN field already exists, so no page needs rewriting for the upgrade.
 
 ## 6. Page 0: database header
@@ -91,7 +94,7 @@ Offsets are file offsets (the content offset is the file offset minus 24).
 |--------|------|------|-------|------|
 | 0–23 | 24 | — | page header | Type 1 (Header), page number 0. |
 | 24 | 8 | bytes | magic | `52 55 53 54 44 42 00 00` (`"RUSTDB\0\0"`). |
-| 32 | 4 | u32 | format version | Must be exactly `1`. Older and newer versions are rejected. |
+| 32 | 4 | u32 | format version | `2`. A version `1` file is refused by a normal open, with a hint to run `rustdb upgrade FILE`, and nothing is written to it; the upgrade builds the PRIMARY KEY indexes and writes `2` here last. Other versions are rejected as damage. |
 | 36 | 4 | u32 | page size | Must be `4096`. |
 | 40 | 4 | u32 | page count | Pages in the file, including page 0. At least 1. |
 | 44 | 4 | u32 | first free page | Head of the free list; 0 = empty. Must be < page count. |
@@ -147,7 +150,7 @@ removes it (truncates the file) and logs a warning. Any other length mismatch is
 ## 9. Table and catalog pages (Phase 3)
 
 Defined in Phase 3 (design: [phase3/RECORDS_AND_CATALOG_DESIGN.md](phase3/RECORDS_AND_CATALOG_DESIGN.md)).
-No file written by Phase 2 contains these pages, so the format version stays 1.
+No file written by Phase 2 contains these pages, so the format version stayed 1.
 The slot layout changed on 2026-12-06 (generations, 8-byte slots) before Phase 3 was
 approved; files with tables made by the earlier Phase 3 build (commit 457e6ae) are
 rejected as `Corrupt` and must be created again.
@@ -205,7 +208,8 @@ fewer stored columns than the schema reads the missing ones as NULL. Example:
 ### 9.3 Catalog
 
 The catalog is a chain of Metadata pages with owner 0, starting at the header's
-`catalog root` (0 = no tables yet). Each record describes one table:
+`catalog root` (0 = no tables yet). Each record describes one table or, from version
+2, one index (below). A table record:
 
 | field        | size                                              |
 |--------------|---------------------------------------------------|
@@ -223,6 +227,27 @@ NOT NULL and whose values are unique (checked by a table scan in Phase 3, by an 
 from Phase 5). Loading rejects any record that breaks these rules, duplicate table ids or
 names, page numbers outside the file, and a table whose first or last page is not a page
 of that table or whose last page links on.
+
+**Index records (version 2).** They start with `u32 0`, which no table id is:
+
+| field        | size                                              |
+|--------------|---------------------------------------------------|
+| marker       | u32, 0                                            |
+| index id     | u32, never 0; from the same counter as table ids  |
+| table id     | u32                                               |
+| root page    | u32, the B+Tree's root; it never moves (REINDEX writes a new root here) |
+| flags        | u8: bit 0 UNIQUE, bit 1 PRIMARY KEY index, others zero |
+| index name   | u16 length + bytes                                |
+| column count | u8, 1 to 16                                       |
+| columns      | u8 each, the column's position in the table       |
+
+Every table with a PRIMARY KEY has exactly one PRIMARY KEY index, named
+`<table>_pkey`, unique, on that column. Loading rejects an index of an unknown table, a
+column position past the table's columns or listed twice, a root outside the file,
+duplicate index names or ids (also against table ids), a name not in lowercase form, a
+PRIMARY KEY index that does not match its table, a missing PRIMARY KEY index, and any
+index record in a version 1 file. Index pages and entries: [phase5/INDEX_DESIGN.md
+§4–§6](phase5/INDEX_DESIGN.md).
 
 **Schema limits**
 

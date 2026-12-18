@@ -1,6 +1,6 @@
 [package]
 name = "rustdb-catalog"
-description = "RustDB records and catalog: types, rows, slotted pages, table heaps, table definitions"
+description = "RustDB records and catalog: types, rows, slotted pages, table heaps, table and index definitions"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,4 +9,5 @@ repository.workspace = true
 
 [dependencies]
 rustdb-common.workspace = true
+rustdb-index.workspace = true
 rustdb-storage.workspace = true

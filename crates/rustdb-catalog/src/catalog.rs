@@ -16,6 +16,23 @@
 //! Column flags: bit 0 NOT NULL, bit 1 PRIMARY KEY; other bits must be zero.
 //! The fixed fields come first, so updating "last page" never changes the size.
 //!
+//! **Index records** (format version 2, docs/phase5/INDEX_DESIGN.md §7) share the
+//! chain. A table record starts with its table id, which is never 0; an index record
+//! starts with the marker `u32 0`:
+//!
+//! | field          | type                                                    |
+//! |----------------|---------------------------------------------------------|
+//! | marker         | u32, 0                                                  |
+//! | index id       | u32, never 0; same counter as table ids                 |
+//! | table id       | u32                                                     |
+//! | root page      | u32                                                     |
+//! | flags          | u8: bit 0 UNIQUE, bit 1 PRIMARY KEY index               |
+//! | index name     | u16 length + bytes                                      |
+//! | column count   | u8, 1 to 16                                             |
+//! | columns        | u8 each: the column's position in the table             |
+//!
+//! The fixed fields come first, so changing the root (REINDEX) never changes the size.
+//!
 //! **Size limit.** A catalog record is one slotted-page record, so it can be at most
 //! [`MAX_CATALOG_RECORD_SIZE`] (4048) bytes. Its exact size is
 //! [`catalog_record_size`]: 20 + table name + 4 + name per column. The largest
@@ -26,15 +43,29 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use rustdb_common::{Error, Result};
+use rustdb_common::{Error, Result, FORMAT_VERSION};
 use rustdb_storage::{BufferPool, PageId};
 
 use crate::heap::{Chain, Cursor, RowId};
 use crate::slotted::MAX_RECORD_SIZE;
-use crate::types::{check_new_column, check_new_table, Column, DataType, TableId, TableSchema};
+use crate::types::{
+    check_new_column, check_new_table, normalize_name, Column, DataType, TableId, TableSchema,
+};
 
 const FLAG_NOT_NULL: u8 = 1;
 const FLAG_PRIMARY_KEY: u8 = 2;
+
+const INDEX_MARKER: u32 = 0;
+const INDEX_FLAG_UNIQUE: u8 = 1;
+const INDEX_FLAG_PRIMARY: u8 = 2;
+
+/// Most columns in one index.
+pub const MAX_INDEX_COLUMNS: usize = 16;
+
+/// The name of a table's PRIMARY KEY index.
+pub fn primary_key_index_name(table: &str) -> String {
+    format!("{table}_pkey")
+}
 
 /// Largest catalog record: one record on an empty slotted page.
 pub const MAX_CATALOG_RECORD_SIZE: usize = MAX_RECORD_SIZE;
@@ -67,10 +98,29 @@ pub struct TableInfo {
     pub(crate) catalog_rid: RowId,
 }
 
+/// An index's definition and where its tree is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexInfo {
+    /// Owner id written in each page of the tree.
+    pub id: u32,
+    pub name: String,
+    pub table: TableId,
+    /// Root page of the B+Tree; it never moves while the tree lives (REINDEX builds a
+    /// new tree with a new root).
+    pub root: PageId,
+    pub unique: bool,
+    /// The index of the table's PRIMARY KEY, created and dropped with the table.
+    pub primary: bool,
+    /// Positions of the indexed columns in the table, in index order.
+    pub columns: Vec<usize>,
+    pub(crate) catalog_rid: RowId,
+}
+
 /// All table definitions, kept in memory and written through to the catalog pages.
 #[derive(Debug, Default)]
 pub struct Catalog {
     tables: BTreeMap<String, TableInfo>,
+    indexes: BTreeMap<String, IndexInfo>,
     /// Last page of the catalog chain (`None` until the first table is created).
     last_page: Option<PageId>,
     next_id: TableId,
@@ -81,6 +131,7 @@ impl Catalog {
     pub fn load(pool: &mut BufferPool) -> Result<Catalog> {
         let mut catalog = Catalog {
             tables: BTreeMap::new(),
+            indexes: BTreeMap::new(),
             last_page: None,
             next_id: 1,
         };
@@ -90,6 +141,28 @@ impl Catalog {
         let mut ids = HashSet::new();
         let mut cursor = Cursor::new(Chain::CATALOG, root);
         while let Some((rid, bytes)) = cursor.next(pool)? {
+            if bytes.len() >= 4 && bytes[..4] == INDEX_MARKER.to_le_bytes() {
+                if pool.header().format_version < FORMAT_VERSION {
+                    return Err(Error::Corrupt(format!(
+                        "catalog record {rid} is an index, but the file uses format {}, \
+                         which has no indexes",
+                        pool.header().format_version
+                    )));
+                }
+                let index = decode_index(&bytes, rid)?;
+                if !ids.insert(index.id) || catalog.indexes.contains_key(&index.name) {
+                    return Err(Error::Corrupt(format!(
+                        "catalog has two entries for index {} (id {})",
+                        index.name, index.id
+                    )));
+                }
+                catalog.next_id =
+                    catalog.next_id.max(index.id.checked_add(1).ok_or_else(|| {
+                        Error::Corrupt("catalog contains the largest possible id".into())
+                    })?);
+                catalog.indexes.insert(index.name.clone(), index);
+                continue;
+            }
             let info = decode_table(&bytes, rid)?;
             let id = info.schema.id;
             if !ids.insert(id) || catalog.tables.contains_key(&info.schema.name) {
@@ -117,7 +190,62 @@ impl Catalog {
             catalog.tables.insert(info.schema.name.clone(), info);
         }
         catalog.last_page = Chain::CATALOG.pages(pool, root)?.last().copied();
+        catalog.check_indexes(pool.page_count())?;
         Ok(catalog)
+    }
+
+    /// Checks every index definition against the tables (after all records are read,
+    /// because records can be in any order).
+    fn check_indexes(&self, page_count: u32) -> Result<()> {
+        for index in self.indexes.values() {
+            let bad = |why: String| Error::Corrupt(format!("index {}: {why}", index.name));
+            let table = self
+                .tables
+                .values()
+                .find(|t| t.schema.id == index.table)
+                .ok_or_else(|| bad(format!("its table (id {}) does not exist", index.table)))?;
+            let columns = &table.schema.columns;
+            if let Some(&c) = index.columns.iter().find(|&&c| c >= columns.len()) {
+                return Err(bad(format!(
+                    "column position {c}, but table {} has {} columns",
+                    table.schema.name,
+                    columns.len()
+                )));
+            }
+            let distinct: HashSet<usize> = index.columns.iter().copied().collect();
+            if distinct.len() != index.columns.len() {
+                return Err(bad("a column is listed twice".into()));
+            }
+            if index.root.0 == 0 || index.root.0 >= page_count {
+                return Err(bad(format!("root page {} is outside the file", index.root)));
+            }
+            if index.primary {
+                let pk = table.schema.primary_key();
+                if !index.unique || pk.is_none() || index.columns != [pk.unwrap_or(0)] {
+                    return Err(bad(format!(
+                        "it is marked as the PRIMARY KEY index of {}, but does not match its key",
+                        table.schema.name
+                    )));
+                }
+                if index.name != primary_key_index_name(&table.schema.name) {
+                    return Err(bad("a PRIMARY KEY index has the wrong name".into()));
+                }
+                let others = self
+                    .indexes
+                    .values()
+                    .filter(|i| i.primary && i.table == index.table)
+                    .count();
+                if others != 1 {
+                    return Err(bad(format!(
+                        "table {} has {others} PRIMARY KEY indexes",
+                        table.schema.name
+                    )));
+                }
+            } else if normalize_name(&index.name, "index").ok().as_deref() != Some(&index.name) {
+                return Err(bad("the name is not in normalized form".into()));
+            }
+        }
+        Ok(())
     }
 
     /// A table by name (case-insensitive).
@@ -130,6 +258,116 @@ impl Catalog {
     /// All tables, sorted by name.
     pub fn tables(&self) -> impl Iterator<Item = &TableInfo> {
         self.tables.values()
+    }
+
+    /// An index by name (case-insensitive).
+    pub fn index(&self, name: &str) -> Result<&IndexInfo> {
+        self.indexes
+            .get(&name.to_ascii_lowercase())
+            .ok_or_else(|| Error::InvalidInput(format!("no index named {name}")))
+    }
+
+    /// All indexes, sorted by name.
+    pub fn indexes(&self) -> impl Iterator<Item = &IndexInfo> {
+        self.indexes.values()
+    }
+
+    /// The indexes of one table, sorted by name.
+    pub fn table_indexes(&self, table: TableId) -> Vec<IndexInfo> {
+        self.indexes
+            .values()
+            .filter(|i| i.table == table)
+            .cloned()
+            .collect()
+    }
+
+    /// A new id for an index, never given before in this session. The tree's pages
+    /// are written with it before the index record exists.
+    pub(crate) fn take_id(&mut self) -> Result<u32> {
+        let id = self.next_id;
+        self.next_id = id
+            .checked_add(1)
+            .ok_or_else(|| Error::InvalidInput("no ids left".into()))?;
+        Ok(id)
+    }
+
+    /// Writes the record of a new index whose tree already exists. The caller has
+    /// checked the name, the table and the columns.
+    pub(crate) fn add_index(&mut self, pool: &mut BufferPool, mut index: IndexInfo) -> Result<()> {
+        if self.indexes.contains_key(&index.name) {
+            return Err(Error::InvalidInput(format!(
+                "index {} already exists",
+                index.name
+            )));
+        }
+        let catalog_last = match self.last_page {
+            Some(page) => page,
+            None => return Err(Error::Corrupt("catalog has no pages".into())),
+        };
+        let (rid, last) = Chain::CATALOG.insert(pool, catalog_last, &encode_index(&index))?;
+        self.last_page = Some(last);
+        index.catalog_rid = rid;
+        self.indexes.insert(index.name.clone(), index);
+        Ok(())
+    }
+
+    /// Deletes an index's record. The caller frees the tree.
+    pub(crate) fn remove_index(&mut self, pool: &mut BufferPool, name: &str) -> Result<IndexInfo> {
+        let index = self.index(name)?.clone();
+        if !Chain::CATALOG.delete(pool, index.catalog_rid)? {
+            return Err(Error::Corrupt(format!(
+                "catalog record of index {} is missing",
+                index.name
+            )));
+        }
+        self.indexes.remove(&index.name);
+        Ok(index)
+    }
+
+    /// Tests only: rewrites an index's catalog record after `change` (which may make
+    /// it invalid), without checking it. The in-memory copy keeps the old definition.
+    #[cfg(test)]
+    pub(crate) fn rewrite_index_record(
+        &mut self,
+        pool: &mut BufferPool,
+        name: &str,
+        change: impl FnOnce(&mut IndexInfo),
+    ) -> Result<()> {
+        let mut index = self.index(name)?.clone();
+        change(&mut index);
+        let last = self.last_page.expect("catalog pages");
+        let (rid, last) = Chain::CATALOG
+            .update(pool, last, index.catalog_rid, &encode_index(&index))?
+            .expect("record exists");
+        self.last_page = Some(last);
+        if let Some(i) = self.indexes.get_mut(name) {
+            i.catalog_rid = rid;
+        }
+        Ok(())
+    }
+
+    /// Points an index at a new tree (REINDEX). The caller frees the old tree.
+    pub(crate) fn set_index_root(
+        &mut self,
+        pool: &mut BufferPool,
+        name: &str,
+        root: PageId,
+    ) -> Result<()> {
+        let catalog_last = self
+            .last_page
+            .ok_or_else(|| Error::Corrupt("catalog has no pages".into()))?;
+        let index = self
+            .indexes
+            .get_mut(name)
+            .ok_or_else(|| Error::InvalidInput(format!("no index named {name}")))?;
+        index.root = root;
+        // Same size as before, so this is always an in-place update.
+        let (rid, new_catalog_last) = Chain::CATALOG
+            .update(pool, catalog_last, index.catalog_rid, &encode_index(index))?
+            .ok_or_else(|| Error::Corrupt(format!("catalog record of index {name} is missing")))?;
+        index.catalog_rid = rid;
+        self.last_page = Some(new_catalog_last);
+        Ok(())
     }
 
     pub fn create_table(
@@ -276,6 +514,69 @@ fn encode_table(info: &TableInfo) -> Vec<u8> {
         out.push(flags);
     }
     out
+}
+
+fn encode_index(index: &IndexInfo) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&INDEX_MARKER.to_le_bytes());
+    out.extend_from_slice(&index.id.to_le_bytes());
+    out.extend_from_slice(&index.table.to_le_bytes());
+    out.extend_from_slice(&index.root.0.to_le_bytes());
+    let mut flags = 0;
+    if index.unique {
+        flags |= INDEX_FLAG_UNIQUE;
+    }
+    if index.primary {
+        flags |= INDEX_FLAG_PRIMARY;
+    }
+    out.push(flags);
+    put_name(&mut out, &index.name);
+    out.push(index.columns.len() as u8);
+    out.extend(index.columns.iter().map(|&c| c as u8));
+    out
+}
+
+fn decode_index(bytes: &[u8], rid: RowId) -> Result<IndexInfo> {
+    let bad = |msg: &str| Error::Corrupt(format!("catalog record {rid} (an index): {msg}"));
+    let mut r = Reader { buf: bytes, pos: 0 };
+    let short = || bad("too short");
+    r.u32().ok_or_else(short)?; // the marker, already checked
+    let id = r.u32().ok_or_else(short)?;
+    let table = r.u32().ok_or_else(short)?;
+    let root = r.u32().ok_or_else(short)?;
+    let flags = r.u8().ok_or_else(short)?;
+    if flags & !(INDEX_FLAG_UNIQUE | INDEX_FLAG_PRIMARY) != 0 {
+        return Err(bad("unknown index flags"));
+    }
+    let name = r.name().ok_or_else(|| bad("bad index name"))?;
+    let count = r.u8().ok_or_else(short)? as usize;
+    let columns: Vec<usize> = r
+        .take(count)
+        .ok_or_else(short)?
+        .iter()
+        .map(|&c| c as usize)
+        .collect();
+    if r.pos != bytes.len() {
+        return Err(bad("unexpected bytes at the end"));
+    }
+    if id == 0 || table == 0 {
+        return Err(bad("index id and table id cannot be 0"));
+    }
+    if count == 0 || count > MAX_INDEX_COLUMNS {
+        return Err(bad(&format!(
+            "{count} columns; an index has 1 to {MAX_INDEX_COLUMNS}"
+        )));
+    }
+    Ok(IndexInfo {
+        id,
+        name,
+        table,
+        root: PageId(root),
+        unique: flags & INDEX_FLAG_UNIQUE != 0,
+        primary: flags & INDEX_FLAG_PRIMARY != 0,
+        columns,
+        catalog_rid: rid,
+    })
 }
 
 fn put_name(out: &mut Vec<u8>, name: &str) {

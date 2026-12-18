@@ -188,6 +188,14 @@ impl BTree {
     /// Frees every page of the tree, the root included. The tree must not be used
     /// afterwards.
     pub fn free_all(&self, pool: &mut BufferPool) -> Result<()> {
+        for page in self.pages(pool)? {
+            pool.free(page)?;
+        }
+        Ok(())
+    }
+
+    /// Every page of the tree, the root first. `Corrupt` if a page appears twice.
+    pub fn pages(&self, pool: &mut BufferPool) -> Result<Vec<PageId>> {
         let mut pages = vec![self.root];
         let mut i = 0;
         while i < pages.len() {
@@ -204,10 +212,7 @@ impl BTree {
         if unique.len() != pages.len() {
             return Err(self.corrupt("a page appears twice in the tree".into()));
         }
-        for page in pages {
-            pool.free(page)?;
-        }
-        Ok(())
+        Ok(pages)
     }
 
     // ----- internals -----

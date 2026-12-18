@@ -6,7 +6,8 @@
 //! - [`row`]: a row <-> bytes
 //! - [`slotted`]: rows inside one page
 //! - [`heap`]: a table's rows across a chain of pages; row ids
-//! - [`catalog`]: table definitions, stored on Metadata pages
+//! - [`catalog`]: table and index definitions, stored on Metadata pages
+//! - [`index`]: index upkeep, index scans and the format upgrade (Phase 5)
 //! - [`Database`]: one handle that ties it together (used by Phase 4)
 //!
 //! All page changes go through the Phase 2 `BufferPool`. Nothing here is crash-atomic
@@ -15,6 +16,7 @@
 pub mod catalog;
 pub mod database;
 pub mod heap;
+pub mod index;
 pub mod key;
 pub mod row;
 pub mod slotted;
@@ -23,8 +25,13 @@ pub mod types;
 #[cfg(test)]
 pub(crate) mod testutil;
 
-pub use catalog::{catalog_record_size, TableInfo, MAX_CATALOG_RECORD_SIZE};
+pub use catalog::{
+    catalog_record_size, primary_key_index_name, IndexInfo, TableInfo, MAX_CATALOG_RECORD_SIZE,
+    MAX_INDEX_COLUMNS,
+};
 pub use database::{Database, TableScan, TableStats, TablesReport, DEFAULT_CACHE_PAGES};
 pub use heap::RowId;
+pub use index::{IndexScan, UpgradeReport};
 pub use key::{decode_key, encode_key, MAX_KEY_SIZE};
+pub use rustdb_index::KeyBound;
 pub use types::{Column, DataType, Row, TableId, TableSchema, Value};

@@ -12,7 +12,12 @@ pub const PAGE_SIZE: usize = 4096;
 pub const PAGE_HEADER_SIZE: usize = 24;
 
 /// Version of the on-disk file format this build reads and writes.
-pub const FORMAT_VERSION: u32 = 1;
+/// Version 2 (Phase 5) adds index pages and index records in the catalog.
+pub const FORMAT_VERSION: u32 = 2;
+
+/// Oldest file format `rustdb upgrade` converts to [`FORMAT_VERSION`]. Normal opening
+/// refuses it with a hint to upgrade (docs/phase5/INDEX_DESIGN.md §8, decision D10).
+pub const OLDEST_UPGRADABLE_VERSION: u32 = 1;
 
 /// RustDB release version, taken from Cargo.toml.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

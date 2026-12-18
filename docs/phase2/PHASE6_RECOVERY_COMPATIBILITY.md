@@ -75,7 +75,7 @@ whole file (bigger change to the format).
 | `BufferPool` | New "install committed page" entry point; eviction and flush unchanged. |
 | `BufferPool::flush` / eviction | Assert that each page's LSN is ≤ the durable log LSN before writing (write-ahead rule). |
 | `Drop for BufferPool` | Unchanged: the pool only holds committed data, so a late flush is safe. |
-| Format | Version 2 (log present). Page LSN field already exists. |
+| Format | Version 3 (log present); Phase 5 took version 2 for indexes. Page LSN field already exists. |
 
 ## 4. Rules for Phases 3–5 (so Phase 6 stays a contained change)
 

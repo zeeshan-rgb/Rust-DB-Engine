@@ -7,6 +7,7 @@ name = "rustdb-catalog"
 version = "0.0.1"
 dependencies = [
  "rustdb-common",
+ "rustdb-index",
  "rustdb-storage",
 ]
 

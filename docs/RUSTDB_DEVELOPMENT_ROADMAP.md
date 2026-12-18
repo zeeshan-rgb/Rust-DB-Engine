@@ -169,8 +169,9 @@ Design: [phase5/INDEX_DESIGN.md](phase5/INDEX_DESIGN.md). New crate: `rustdb-ind
 - [x] Decisions D1–D11 approved (owner), 2026-12-06: all as recommended
 - [x] Step 1: `rustdb-index`: node pages, B+Tree (search, insert, delete, range
   cursor, bulk build, check); key encoding in `rustdb-catalog::key`; page type 5
-- [ ] Step 2: page type 5, format version 2, index catalog records, `rustdb upgrade`;
-  `Database` maintains indexes, PRIMARY KEY lookups through the index
+- [x] Step 2: format version 2, index catalog records, `rustdb upgrade`;
+  `Database` maintains indexes, PRIMARY KEY lookups through the index, REINDEX,
+  index checks
 - [ ] Step 3: SQL `CREATE [UNIQUE] INDEX`, `DROP INDEX`, `REINDEX`, `EXPLAIN`; unique
   checks through indexes
 - [ ] Step 4: planner index choice and `IndexScan`
