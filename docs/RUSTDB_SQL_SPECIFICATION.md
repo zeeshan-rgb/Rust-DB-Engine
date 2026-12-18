@@ -7,7 +7,9 @@ whose decisions were approved 2026-12-06. Joins follow the Phase 4b part 2 desig
 ([phase4b/JOIN_DESIGN.md](phase4b/JOIN_DESIGN.md)), decisions approved 2026-12-06;
 the built part was approved 2026-12-06. Subqueries and IN follow the Phase 4b part 3
 design ([phase4b/SUBQUERY_DESIGN.md](phase4b/SUBQUERY_DESIGN.md)), decisions approved
-2026-12-06; the built part was approved 2026-12-06.
+2026-12-06; the built part was approved 2026-12-06. Indexes and EXPLAIN follow the
+Phase 5 design ([phase5/INDEX_DESIGN.md](phase5/INDEX_DESIGN.md)), decisions approved
+2026-12-06; built, Phase 5 not yet approved.
 
 ## Lexical rules
 
@@ -42,6 +44,10 @@ No implicit conversions: `'5' = 5` is a type error.
     col:    name | t.name
     UPDATE name SET col = expr, ... [WHERE expr];
     DELETE FROM name [WHERE expr];
+    CREATE [UNIQUE] INDEX name ON table (col, ...);
+    DROP INDEX name;
+    REINDEX table;
+    EXPLAIN statement;
 
 - INSERT: unlisted columns get NULL. VALUES expressions cannot refer to columns and
   cannot hold subqueries. INSERT ... SELECT takes one selected column per column
@@ -56,6 +62,48 @@ No implicit conversions: `'5' = 5` is a type error.
   and last in DESC. The sort is stable.
 - LIMIT takes an integer literal ≥ 0.
 - UPDATE expressions see the row's values before the update.
+
+## Indexes
+
+- `CREATE [UNIQUE] INDEX name ON table (col, ...)` indexes 1 to 16 columns, each once,
+  in the order given. Index names follow the table-name rules and are unique among
+  indexes (an index may share a table's name). The index is built from the table's
+  rows; a UNIQUE index over rows that already share a key is refused and leaves
+  nothing behind.
+- A table with a PRIMARY KEY has a unique index `<table>_pkey`, made and dropped with
+  the table. `DROP INDEX` refuses it, and CREATE TABLE is refused if another index
+  already has that name.
+- `DROP INDEX name` drops an index; `DROP TABLE` drops the table's indexes too.
+- `REINDEX table` builds every index of the table again from its rows (the repair
+  `rustdb check` asks for when an index and its table disagree).
+- **UNIQUE:** a second row with the same key is refused. A key with a NULL in any of
+  its columns never clashes, so many rows may have one.
+- **Key size:** a row's key in an index is at most 990 bytes encoded. A TEXT value
+  takes its length + 3 bytes (`\0` bytes count twice), INTEGER 9, BOOLEAN 2, NULL 1.
+  A row with a longer key is refused (so a TEXT PRIMARY KEY holds at most 987 bytes).
+- Queries do not use indexes yet (Phase 5 step 4); INSERT and UPDATE check unique
+  keys through them.
+- `UNIQUE`, `INDEX`, `REINDEX` and `EXPLAIN` are not reserved words: they are
+  recognised only in these statements, so they can still name tables and columns.
+
+## EXPLAIN
+
+`EXPLAIN` before a SELECT, INSERT, UPDATE or DELETE shows its plan, one step per line,
+each step indented under the step it feeds; the statement is checked as usual but not
+run. Columns show as `#position`; subqueries as `$n`, with their plans after the main
+plan. INSERT, UPDATE and DELETE show a first line naming the table, with the plan of
+the rows they read under it:
+
+    EXPLAIN DELETE FROM people WHERE id IN (SELECT id FROM people WHERE team = 2);
+    Delete people
+      Filter (#0 IN $1)
+        Scan people
+      $1 (runs once)
+        Project #0
+          Filter (#2 = 2)
+            Scan people
+
+The plan text is for people, not programs; Phase 8 adds costs to it.
 
 ## GROUP BY and aggregates
 
@@ -198,7 +246,7 @@ Types are checked before a statement runs:
 | Kind | When |
 |------|------|
 | Syntax | The text is not valid SQL (with line:column) |
-| Constraint | NOT NULL violated, duplicate PRIMARY KEY |
+| Constraint | NOT NULL violated, duplicate PRIMARY KEY, duplicate key in a unique index |
 | InvalidInput | Unknown table or column, type error, overflow, division by zero, other misuse |
 | Corrupt | Damaged database file |
 
@@ -211,7 +259,13 @@ An UPDATE that gives a row a PRIMARY KEY value that another row *changed by the 
 UPDATE* has now (as in `SET id = id + 1`, or swapping two keys) is refused before
 anything is written: written one row at a time it would clash half way, and doing it
 safely needs transactions (Phase 7). `SET id = id + 100`, where no new key is in use,
-works.
+works. The same holds for the key of every unique index.
+
+Unique keys are checked with the PRIMARY KEY first, then the other unique indexes by
+name, row by row. Messages: `duplicate PRIMARY KEY t.id = 1: another row already has
+it` and `duplicate key in unique index t_email: email = 'a': another row already has
+it` (or `(a, b) = (1, 'x')` for two columns); the reason can also be "the INSERT gives
+it twice" or "the UPDATE gives it to two rows".
 
 ## CREATE DATABASE
 
@@ -223,4 +277,5 @@ that file already exists. It does not switch to the new database; the shell comm
 ## Later additions
 
 Phase 4b, each designed and approved separately: GROUP BY and aggregates (above),
-joins (above), and subqueries (above).
+joins (above), and subqueries (above). Phase 5: indexes and EXPLAIN (above); queries
+start using indexes in Phase 5 step 4.

@@ -1,7 +1,7 @@
 # Phase 5 — Indexes: Design Note
 
 Status: **approved** by the owner on 2026-12-06: all eleven recommendations in §12.
-Steps 1 and 2 of §13 are built ("As built" there).
+Steps 1 to 3 of §13 are built ("As built" there).
 
 Phase 5 adds B+Tree indexes, our own implementation on top of the Phase 2 storage
 engine. It keeps every earlier rule: each page change goes through the BufferPool,
@@ -473,6 +473,67 @@ go-ahead.
      | REINDEX keeps the old trees | REINDEX test |
 3. SQL: parser for `CREATE [UNIQUE] INDEX`, `DROP INDEX`, `REINDEX`, `EXPLAIN`; binder
    and executor; unique checks through indexes; `.schema`.
+
+   **As built (step 3):**
+
+   - **Parser.** The four statements as in §3, plus `EXPLAIN` before any statement but
+     another EXPLAIN. **Not in the design:** `UNIQUE`, `INDEX`, `REINDEX` and `EXPLAIN`
+     are not reserved words. Like the type names, they are recognised only where the
+     grammar expects them, so a table or column called `index` (allowed before Phase
+     5) still works; a script test creates `CREATE INDEX index ON index (unique,
+     explain)`. Messages that listed what may follow CREATE or DROP now name INDEX
+     too (three Phase 4 audit tests updated).
+   - **Binder.** CREATE INDEX checks the table and its columns (Phase 4 messages);
+     the database checks the index name, repeated columns and the rows. EXPLAIN
+     binds its statement in full and accepts SELECT, INSERT, UPDATE and DELETE only.
+   - **Executor.** Messages: "created index x" / "created unique index x", "dropped
+     index x", "rebuilt 3 indexes of table t". EXPLAIN returns a new result,
+     `StatementResult::Explain { plan }`, that the shell prints as it is: the SELECT
+     plan text (`planner::Plan`'s Display), or for INSERT, UPDATE and DELETE a line
+     `Insert t (2 rows)` / `Update t` / `Delete t` with the plan of the rows it reads
+     indented under it. Nothing runs, subqueries included.
+   - **Unique checks (§10).** INSERT and UPDATE no longer read the whole table into
+     a HashMap: for every unique index (UPDATE: only those whose columns it sets) and
+     every row, one lookup in the index, plus a set of the statement's own keys. The
+     PRIMARY KEY index goes first, then the others by name, row by row; PRIMARY KEY
+     messages are unchanged. Key sizes are checked for every row before anything is
+     written. `Database::insert` and `update` still check again (a second lookup per
+     unique index); that stays as the safety net under the statements.
+   - **`rustdb-catalog` additions for statements:** `IndexInfo::unique_key`,
+     `Database::{check_index_keys, unique_key_owner, duplicate_key_error}`, so the
+     messages have one source.
+   - **Shell.** `.schema` prints each table's `CREATE [UNIQUE] INDEX` statements
+     after its CREATE TABLE (not the PRIMARY KEY index, which is part of CREATE
+     TABLE). `.help` says so.
+   - **As in §3, not changed:** a refused unique CREATE INDEX names the two rows by
+     row id ("rows (2, 3, g4) and (2, 4, g5) both have team = 3"). It is the only SQL
+     error that shows row ids; Phase 4 removed them from the key messages. Say if it
+     should name the rows another way.
+   - Tests: parser (round trips, 15 error cases, unreserved words); script
+     `09_indexes.sql` (every statement, every message, EXPLAIN of each kind, `.schema`
+     before and after, unreserved names); `rustdb-execution/tests/index_statements.rs`
+     (5): nothing written when a later row's key is too long (INSERT and UPDATE), a
+     two-column unique index under UPDATE (either column, two rows onto one key, a
+     key moved between changed rows, NULLs, columns no index uses), a restart, the
+     PRIMARY KEY checked first, and a model test (3 seeds × 600 random INSERT, UPDATE
+     and DELETE statements against a PRIMARY KEY and a unique email, with every
+     refusal predicted and the index entry count checked). Workspace: 401 tests.
+   - Mutation checks (one at a time, code restored after each; all caught in the end):
+
+     | Change made on purpose | Caught by |
+     |------------------------|-----------|
+     | INSERT skips the taken-key lookup | 5 tests, the Phase 4 model test among them |
+     | INSERT skips keys given twice | 5 tests |
+     | INSERT skips key sizes | nothing written when a key is too long |
+     | UPDATE checks a unique index only if it sets all its columns | two-column unique index |
+     | UPDATE counts a row's own key as taken | script, model and Phase 4 tests |
+     | the PRIMARY KEY is not checked first | **survived**; test "PRIMARY KEY checked first" added, then caught |
+     | UPDATE skips the Phase 7 refusal | 3 tests |
+     | CREATE UNIQUE INDEX makes a plain index | 5 tests |
+     | EXPLAIN EXPLAIN accepted | parser errors |
+     | `.schema` shows the PRIMARY KEY index | script |
+     | EXPLAIN of UPDATE not indented | script |
+     | UPDATE skips key sizes | **survived** (the test set one value on one row, refused by the database before any write); test changed to `SET note = src`, where row 1 fits and row 2 does not, then caught |
 4. Planner: index choice (§9), the `IndexScan` operator, plan display, EXPLAIN output.
 5. Script, model and acceptance tests, mutation checks, the benchmark, the
    specification and docs; owner approval.

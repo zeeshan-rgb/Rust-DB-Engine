@@ -90,6 +90,22 @@ pub enum BoundStatement {
         table: String,
         filter: Option<BoundExpr>,
     },
+    /// The table and its columns exist (names as the catalog spells them); the
+    /// index name, repeated columns and the rows are checked by the database.
+    CreateIndex {
+        name: String,
+        table: String,
+        columns: Vec<String>,
+        unique: bool,
+    },
+    DropIndex {
+        name: String,
+    },
+    Reindex {
+        table: String,
+    },
+    /// EXPLAIN of a SELECT, INSERT, UPDATE or DELETE: bound in full, never run.
+    Explain(Box<BoundStatement>),
 }
 
 /// A SELECT ready to plan.
@@ -259,6 +275,39 @@ pub fn bind(statement: &Statement, schemas: &dyn Schemas) -> Result<BoundStateme
             }
         },
         Statement::Select(select) => bind_select(select, sub).map(BoundStatement::Select),
+        Statement::CreateIndex {
+            name,
+            table: table_name,
+            columns,
+            unique,
+        } => {
+            let schema = table(schemas, table_name)?;
+            let columns = columns
+                .iter()
+                .map(|c| column_index(schema, c).map(|i| schema.columns[i].name.clone()))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(BoundStatement::CreateIndex {
+                name: name.clone(),
+                table: schema.name.clone(),
+                columns,
+                unique: *unique,
+            })
+        }
+        Statement::DropIndex { name } => Ok(BoundStatement::DropIndex { name: name.clone() }),
+        Statement::Reindex { table: name } => Ok(BoundStatement::Reindex {
+            table: table(schemas, name)?.name.clone(),
+        }),
+        Statement::Explain(inner) => match inner.as_ref() {
+            Statement::Select(_)
+            | Statement::Insert { .. }
+            | Statement::Update { .. }
+            | Statement::Delete { .. } => {
+                Ok(BoundStatement::Explain(Box::new(bind(inner, schemas)?)))
+            }
+            _ => Err(Error::InvalidInput(
+                "EXPLAIN shows the plan of SELECT, INSERT, UPDATE or DELETE".into(),
+            )),
+        },
         Statement::Update {
             table: name,
             assignments,

@@ -32,6 +32,19 @@
 //!             | CROSS JOIN table_ref
 //! ```
 //!
+//! Indexes and EXPLAIN (Phase 5):
+//!
+//! ```text
+//! create_index := CREATE [UNIQUE] INDEX name ON name ( name (, name)* )
+//! drop_index   := DROP INDEX name
+//! reindex      := REINDEX name
+//! explain      := EXPLAIN statement        (not EXPLAIN again)
+//! ```
+//!
+//! `UNIQUE`, `INDEX`, `REINDEX` and `EXPLAIN` are not reserved words: like type
+//! names, they are recognised only where they stand above, so tables and columns
+//! called `index` (made before Phase 5) can still be named.
+//!
 //! Comparisons do not chain: `a = b = c` is an error, not `(a = b) = c`.
 //! Every error is `Error::Syntax("line:column: expected X, found Y")`.
 
@@ -133,6 +146,21 @@ impl Parser {
         self.eat(&TokenKind::Keyword(keyword))
     }
 
+    /// Whether the current token is the unreserved word `word` (lowercase).
+    fn at_word(&self, word: &str) -> bool {
+        matches!(&self.peek().kind, TokenKind::Ident(w) if w == word)
+    }
+
+    /// Consumes the unreserved word `word` (lowercase) if it is next.
+    fn eat_word(&mut self, word: &str) -> bool {
+        if self.at_word(word) {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
     /// An error at the current token: "expected `what`, found <token>".
     fn unexpected(&self, what: &str) -> Error {
         let token = self.peek();
@@ -184,19 +212,29 @@ impl Parser {
     // ----- statements -----
 
     fn statement(&mut self) -> Result<Statement> {
+        const STATEMENT: &str =
+            "a statement (SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, REINDEX, EXPLAIN)";
+        if self.eat_word("explain") {
+            if self.at_word("explain") {
+                return Err(self.unexpected("a statement to explain (not EXPLAIN again)"));
+            }
+            return Ok(Statement::Explain(Box::new(self.statement()?)));
+        }
+        if self.eat_word("reindex") {
+            let table = self.name("table name")?;
+            return Ok(Statement::Reindex { table });
+        }
         let TokenKind::Keyword(keyword) = self.peek().kind else {
-            return Err(
-                self.unexpected("a statement (SELECT, INSERT, UPDATE, DELETE, CREATE, DROP)")
-            );
+            return Err(self.unexpected(STATEMENT));
         };
         match keyword {
             Keyword::Create => self.create(),
-            Keyword::Drop => self.drop_table(),
+            Keyword::Drop => self.drop(),
             Keyword::Insert => self.insert(),
             Keyword::Select => self.select().map(Statement::Select),
             Keyword::Update => self.update(),
             Keyword::Delete => self.delete(),
-            _ => Err(self.unexpected("a statement (SELECT, INSERT, UPDATE, DELETE, CREATE, DROP)")),
+            _ => Err(self.unexpected(STATEMENT)),
         }
     }
 
@@ -206,8 +244,17 @@ impl Parser {
             let name = self.name("database name")?;
             return Ok(Statement::CreateDatabase { name });
         }
+        if self.eat_word("unique") {
+            if !self.eat_word("index") {
+                return Err(self.unexpected("INDEX"));
+            }
+            return self.create_index(true);
+        }
+        if self.eat_word("index") {
+            return self.create_index(false);
+        }
         if !self.eat_keyword(Keyword::Table) {
-            return Err(self.unexpected("TABLE or DATABASE"));
+            return Err(self.unexpected("TABLE, INDEX, UNIQUE INDEX or DATABASE"));
         }
         let name = self.name("table name")?;
         self.expect(&TokenKind::LParen, "'('")?;
@@ -269,9 +316,31 @@ impl Parser {
         }
     }
 
-    fn drop_table(&mut self) -> Result<Statement> {
+    /// After `CREATE [UNIQUE] INDEX`.
+    fn create_index(&mut self, unique: bool) -> Result<Statement> {
+        let name = self.name("index name")?;
+        self.expect_keyword(Keyword::On)?;
+        let table = self.name("table name")?;
+        self.expect(&TokenKind::LParen, "'('")?;
+        let columns = self.comma_list(|p| p.name("column name"))?;
+        self.expect(&TokenKind::RParen, "',' or ')'")?;
+        Ok(Statement::CreateIndex {
+            name,
+            table,
+            columns,
+            unique,
+        })
+    }
+
+    fn drop(&mut self) -> Result<Statement> {
         self.expect_keyword(Keyword::Drop)?;
-        self.expect_keyword(Keyword::Table)?;
+        if self.eat_word("index") {
+            let name = self.name("index name")?;
+            return Ok(Statement::DropIndex { name });
+        }
+        if !self.eat_keyword(Keyword::Table) {
+            return Err(self.unexpected("TABLE or INDEX"));
+        }
         let name = self.name("table name")?;
         Ok(Statement::DropTable { name })
     }
@@ -1112,7 +1181,7 @@ mod tests {
             error("CREATE TABLE t (a INTEGER").contains("expected ',' or ')', found end of input")
         );
         assert!(error("CREATE TABLE select (a INTEGER)").contains("SELECT is a reserved word"));
-        assert!(error("CREATE INDEX i").contains("expected TABLE or DATABASE"));
+        assert!(error("CREATE VIEW v").contains("expected TABLE, INDEX, UNIQUE INDEX or DATABASE"));
     }
 
     #[test]
@@ -1432,12 +1501,57 @@ mod tests {
             ),
             ("drop table t", "DROP TABLE t"),
             ("create database d", "CREATE DATABASE d"),
+            (
+                "create unique index By_Name on T (Name, City)",
+                "CREATE UNIQUE INDEX by_name ON t (name, city)",
+            ),
+            ("create index i on t(a)", "CREATE INDEX i ON t (a)"),
+            ("drop index i", "DROP INDEX i"),
+            ("reindex t", "REINDEX t"),
+            (
+                "explain select a from t where a = 1",
+                "EXPLAIN SELECT a FROM t WHERE a = 1",
+            ),
+            ("explain delete from t", "EXPLAIN DELETE FROM t"),
+            // The new words are not reserved.
+            (
+                "create index index on index (index, unique)",
+                "CREATE INDEX index ON index (index, unique)",
+            ),
+            (
+                "select explain, reindex from index",
+                "SELECT explain, reindex FROM index",
+            ),
         ] {
             assert_eq!(
                 round_trip(sql).to_lowercase(),
                 printed.to_lowercase(),
                 "{sql}"
             );
+        }
+    }
+
+    #[test]
+    fn index_statement_errors() {
+        for (sql, expected) in [
+            ("create unique table t (a integer)", "1:15: expected INDEX, found TABLE"),
+            ("create index on t (a)", "expected index name, found ON"),
+            ("create index i t (a)", "1:16: expected ON, found name t"),
+            ("create index i on t", "expected '('"),
+            ("create index i on t ()", "expected column name, found ')'"),
+            ("create index i on t (a b)", "expected ',' or ')'"),
+            ("create view v", "expected TABLE, INDEX, UNIQUE INDEX or DATABASE"),
+            ("drop index", "expected index name, found end of input"),
+            ("drop view v", "expected TABLE or INDEX"),
+            ("reindex", "expected table name"),
+            ("reindex select", "SELECT is a reserved word"),
+            ("explain", "expected a statement"),
+            ("explain explain select 1", "not EXPLAIN again"),
+            ("explain select 1 2", "1:18: expected FROM, found number 2"),
+            ("index i", "expected a statement (SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, REINDEX, EXPLAIN)"),
+        ] {
+            let err = parse(sql).unwrap_err().to_string();
+            assert!(err.contains(expected), "{sql}: {err}");
         }
     }
 

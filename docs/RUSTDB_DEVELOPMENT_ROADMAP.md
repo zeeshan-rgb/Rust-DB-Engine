@@ -172,8 +172,8 @@ Design: [phase5/INDEX_DESIGN.md](phase5/INDEX_DESIGN.md). New crate: `rustdb-ind
 - [x] Step 2: format version 2, index catalog records, `rustdb upgrade`;
   `Database` maintains indexes, PRIMARY KEY lookups through the index, REINDEX,
   index checks
-- [ ] Step 3: SQL `CREATE [UNIQUE] INDEX`, `DROP INDEX`, `REINDEX`, `EXPLAIN`; unique
-  checks through indexes
+- [x] Step 3: SQL `CREATE [UNIQUE] INDEX`, `DROP INDEX`, `REINDEX`, `EXPLAIN`; unique
+  checks through indexes; `.schema` shows indexes
 - [ ] Step 4: planner index choice and `IndexScan`
 - [ ] Step 5: script, model and acceptance tests, benchmark, specification and docs
 - [ ] Phase approval (owner)

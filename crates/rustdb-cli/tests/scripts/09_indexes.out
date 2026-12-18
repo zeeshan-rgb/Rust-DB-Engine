@@ -1,0 +1,82 @@
+created table people
+3 rows affected
+created unique index people_email
+created index people_team
+CREATE TABLE people (id INTEGER PRIMARY KEY, email TEXT, team INTEGER, name TEXT NOT NULL);
+CREATE UNIQUE INDEX people_email ON people (email);
+CREATE INDEX people_team ON people (team, name);
+error: constraint violated: duplicate key in unique index people_email: email = 'ada@x': another row already has it (line 10)
+error: constraint violated: duplicate key in unique index people_email: email = 'dee@x': the INSERT gives it twice (line 11)
+2 rows affected
+error: constraint violated: duplicate key in unique index people_email: email = 'ada@x': another row already has it (line 13)
+error: constraint violated: duplicate key in unique index people_email: email = 'same@x': the UPDATE gives it to two rows (line 14)
+1 row affected
+id | email | team
+---+-------+-----
+ 1 | ada@x |    9
+ 2 | bob@x |    1
+ 3 | NULL  |    2
+ 4 | NULL  |    3
+ 5 | NULL  |    3
+(5 rows)
+error: constraint violated: duplicate PRIMARY KEY people.id = 1: another row already has it (line 19)
+error: constraint violated: duplicate PRIMARY KEY people.id = 2: another row this UPDATE changes has it now; moving a key between rows in one statement needs transactions (Phase 7) (line 20)
+error: constraint violated: cannot create unique index people_team_only: rows (2, 3, g4) and (2, 4, g5) both have team = 3 (line 23)
+CREATE TABLE people (id INTEGER PRIMARY KEY, email TEXT, team INTEGER, name TEXT NOT NULL);
+CREATE UNIQUE INDEX people_email ON people (email);
+CREATE INDEX people_team ON people (team, name);
+error: invalid input: index people_email already exists (line 27)
+error: invalid input: no table named missing (line 28)
+error: invalid input: table people has no column named nope (line 29)
+error: invalid input: column team is listed twice in index x (line 30)
+error: invalid input: index people_pkey already exists (line 31)
+created table shop
+created index orders_pkey
+error: invalid input: cannot create table orders: its PRIMARY KEY index would be named orders_pkey, and an index of that name exists (line 34)
+error: invalid input: index people_pkey belongs to the PRIMARY KEY of its table and is dropped with the table (line 35)
+error: invalid input: no index named missing (line 36)
+error: invalid input: no table named missing (line 37)
+rebuilt 3 indexes of table people
+rebuilt 1 index of table shop
+dropped index people_team
+1 row affected
+CREATE TABLE people (id INTEGER PRIMARY KEY, email TEXT, team INTEGER, name TEXT NOT NULL);
+CREATE UNIQUE INDEX people_email ON people (email);
+dropped table shop
+CREATE TABLE people (id INTEGER PRIMARY KEY, email TEXT, team INTEGER, name TEXT NOT NULL);
+CREATE UNIQUE INDEX people_email ON people (email);
+Project #3
+  Sort #3
+    Filter (#2 = 1)
+      Scan people
+Insert people (2 rows)
+Insert people
+  Project (#0 + 100), NULL, #2, #3
+    Scan people
+Update people
+  Filter (#0 = 1)
+    Scan people
+Delete people
+  Filter (#0 IN $1)
+    Scan people
+  $1 (runs once)
+    Project #0
+      Filter (#2 = 2)
+        Scan people
+Delete people
+  Scan people
+error: invalid input: EXPLAIN shows the plan of SELECT, INSERT, UPDATE or DELETE (line 55)
+error: invalid input: table people has no column named nope (line 56)
+COUNT(*)
+--------
+       6
+(1 row)
+created table index
+created index index
+1 row affected
+unique | explain | reindex
+-------+---------+--------
+     1 | a       | TRUE
+(1 row)
+CREATE TABLE index (unique INTEGER, explain TEXT, reindex BOOLEAN);
+CREATE INDEX index ON index (unique, explain);

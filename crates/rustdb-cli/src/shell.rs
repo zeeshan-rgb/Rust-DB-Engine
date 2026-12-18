@@ -87,7 +87,8 @@ impl Options {
 pub const HELP: &str = "\
 .open FILE        Open FILE, creating it if it does not exist
 .tables           List the tables
-.schema [TABLE]   Show the CREATE TABLE statement of every table, or of one
+.schema [TABLE]   Show the CREATE TABLE and CREATE INDEX statements of every
+                  table, or of one
 .help             Show this help
 .quit             Leave the shell (also .exit)
 
@@ -285,6 +286,24 @@ impl Shell {
         }
         for schema in schemas {
             out.out(&format!("CREATE TABLE {schema};\n"));
+            // The PRIMARY KEY index is part of CREATE TABLE.
+            for index in db.table_indexes(&schema.name)? {
+                if index.primary {
+                    continue;
+                }
+                let columns: Vec<&str> = index
+                    .columns
+                    .iter()
+                    .map(|&c| schema.columns[c].name.as_str())
+                    .collect();
+                let unique = if index.unique { "UNIQUE " } else { "" };
+                out.out(&format!(
+                    "CREATE {unique}INDEX {} ON {} ({});\n",
+                    index.name,
+                    schema.name,
+                    columns.join(", ")
+                ));
+            }
         }
         Ok(())
     }
@@ -364,6 +383,7 @@ pub fn render(result: &StatementResult) -> String {
         StatementResult::Affected { count: 1 } => "1 row affected\n".into(),
         StatementResult::Affected { count } => format!("{count} rows affected\n"),
         StatementResult::Rows { columns, rows } => table(columns, rows),
+        StatementResult::Explain { plan } => plan.clone(),
     }
 }
 

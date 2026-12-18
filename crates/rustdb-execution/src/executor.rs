@@ -8,8 +8,9 @@
 //! need. Rows Aggregate makes (group rows) and joined rows have no row id.
 //!
 //! **Check first, then write (decision D1).** INSERT, UPDATE and DELETE work out every
-//! new row and check it (types, NOT NULL, primary keys, also against each other)
-//! before changing anything. A statement refused by those checks changes nothing.
+//! new row and check it (types, NOT NULL, key sizes, unique keys through the unique
+//! indexes, the PRIMARY KEY's among them, also against each other) before changing
+//! anything. A statement refused by those checks changes nothing.
 //! Only a failure while writing (a disk error) can leave a statement half done, until
 //! transactions arrive in Phase 7.
 //!
@@ -26,7 +27,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use rustdb_catalog::{Database, Row, RowId, TableScan, TableSchema, Value};
+use rustdb_catalog::{Database, IndexInfo, Row, RowId, TableScan, Value};
 use rustdb_common::{Error, Result};
 
 use crate::binder::{Aggregate, AggregateFunction, BoundStatement, JoinKind, SortKey};
@@ -43,8 +44,10 @@ pub enum StatementResult {
     },
     /// INSERT, UPDATE, DELETE: how many rows were changed.
     Affected { count: u64 },
-    /// CREATE TABLE, DROP TABLE, CREATE DATABASE.
+    /// CREATE TABLE, DROP TABLE, CREATE DATABASE, and the index statements.
     Done { message: String },
+    /// EXPLAIN: the plan, one step per line, each line ending in a newline.
+    Explain { plan: String },
 }
 
 /// A row and the id of the stored row it came from; `None` for a group row, which
@@ -762,6 +765,37 @@ pub fn execute(statement: &BoundStatement, db: &mut Database) -> Result<Statemen
             assignments,
             filter,
         } => update(env, table, assignments, filter.as_ref()),
+        BoundStatement::CreateIndex {
+            name,
+            table,
+            columns,
+            unique,
+        } => {
+            let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
+            env.db()?.create_index(name, table, &columns, *unique)?;
+            let unique = if *unique { "unique " } else { "" };
+            Ok(StatementResult::Done {
+                message: format!("created {unique}index {}", name.to_ascii_lowercase()),
+            })
+        }
+        BoundStatement::DropIndex { name } => {
+            env.db()?.drop_index(name)?;
+            Ok(StatementResult::Done {
+                message: format!("dropped index {}", name.to_ascii_lowercase()),
+            })
+        }
+        BoundStatement::Reindex { table } => {
+            let db = env.db()?;
+            let count = db.table_indexes(table)?.len();
+            db.reindex(table)?;
+            let s = if count == 1 { "" } else { "es" };
+            Ok(StatementResult::Done {
+                message: format!("rebuilt {count} index{s} of table {table}"),
+            })
+        }
+        BoundStatement::Explain(statement) => Ok(StatementResult::Explain {
+            plan: explain(statement)?,
+        }),
         BoundStatement::Delete { table, filter } => {
             // Collect first, then delete: never change a table while scanning it.
             let doomed = collect_stored(&rows(table, filter.as_ref()), env)?;
@@ -775,57 +809,50 @@ pub fn execute(statement: &BoundStatement, db: &mut Database) -> Result<Statemen
     }
 }
 
-/// A primary key value as a map key. Values in one column have one type, and
+/// A value as a map key (joins, IN). Values compared there have one type, and
 /// `Display` (`5`, `'it''s'`, `TRUE`) keeps distinct values distinct.
 fn key_of(value: &Value) -> String {
     value.to_string()
 }
 
-/// Every primary key in the table, and the row that has it.
-fn existing_keys(env: &mut Env, table: &str, pk: usize) -> Result<HashMap<String, RowId>> {
-    let mut keys = HashMap::new();
-    for (rid, row) in collect_stored(&rows(table, None), env)? {
-        keys.insert(key_of(&row[pk]), rid);
-    }
-    Ok(keys)
-}
-
-fn duplicate(schema: &TableSchema, pk: usize, value: &Value, why: String) -> Error {
-    Error::Constraint(format!(
-        "duplicate PRIMARY KEY {}.{} = {value}: {why}",
-        schema.name, schema.columns[pk].name
-    ))
+/// The table's unique indexes (its PRIMARY KEY index first, then by name) whose key
+/// uses any of `columns`, or every unique index if `columns` is `None`.
+fn unique_indexes(env: &mut Env, table: &str, columns: Option<&[usize]>) -> Result<Vec<IndexInfo>> {
+    let mut indexes: Vec<IndexInfo> = env
+        .db()?
+        .table_indexes(table)?
+        .into_iter()
+        .filter(|i| i.unique)
+        .filter(|i| columns.is_none_or(|cols| i.columns.iter().any(|c| cols.contains(c))))
+        .collect();
+    indexes.sort_by_key(|i| !i.primary); // Stable: the rest stay sorted by name.
+    Ok(indexes)
 }
 
 /// Checks and writes the rows of an INSERT, worked out by the caller.
 fn insert(env: &mut Env, table: &str, new_rows: Vec<Row>) -> Result<StatementResult> {
     let schema = env.db()?.table(table)?.clone();
     let count = new_rows.len() as u64;
-    // 1. Check every row.
+    // 1. Check every row: types, NOT NULL, key sizes.
     for row in &new_rows {
         schema.check_row(row)?;
+        env.db()?.check_index_keys(table, row)?;
     }
-    // 2. Keys must be new, and not repeated within the statement.
-    if let Some(pk) = schema.primary_key() {
-        let keys = existing_keys(env, table, pk)?;
-        let mut mine = HashMap::new();
-        for row in &new_rows {
-            let key = key_of(&row[pk]);
-            if keys.contains_key(&key) {
-                return Err(duplicate(
-                    &schema,
-                    pk,
-                    &row[pk],
-                    "another row already has it".into(),
-                ));
+    // 2. Unique keys (the PRIMARY KEY's among them) must be new, and not repeated
+    //    within the statement. Each is one index lookup.
+    let indexes = unique_indexes(env, table, None)?;
+    let mut given: Vec<HashSet<Vec<u8>>> = vec![HashSet::new(); indexes.len()];
+    for row in &new_rows {
+        for (index, given) in indexes.iter().zip(given.iter_mut()) {
+            let Some(key) = index.unique_key(row) else {
+                continue; // A key with a NULL never clashes.
+            };
+            let db = env.db()?;
+            if db.unique_key_owner(index, row, None)?.is_some() {
+                return Err(db.duplicate_key_error(index, row, "another row already has it"));
             }
-            if mine.insert(key, ()).is_some() {
-                return Err(duplicate(
-                    &schema,
-                    pk,
-                    &row[pk],
-                    "the INSERT gives it twice".into(),
-                ));
+            if !given.insert(key) {
+                return Err(db.duplicate_key_error(index, row, "the INSERT gives it twice"));
             }
         }
     }
@@ -854,50 +881,39 @@ fn update(
             new[*i] = expr.eval(old, env)?;
         }
         schema.check_row(&new)?;
+        env.db()?.check_index_keys(table, &new)?;
         changes.push((*rid, old, new));
     }
-    // 3. Primary keys, if the UPDATE sets the key column.
-    if let Some(pk) = schema
-        .primary_key()
-        .filter(|pk| assignments.iter().any(|(i, _)| i == pk))
-    {
-        let owners = existing_keys(env, table, pk)?;
-        let changing: HashSet<RowId> = changes.iter().map(|(rid, _, _)| *rid).collect();
-        let mut given = HashMap::new();
-        for (rid, _, new) in &changes {
-            let key = key_of(&new[pk]);
-            if given.insert(key.clone(), ()).is_some() {
-                return Err(duplicate(
-                    &schema,
-                    pk,
-                    &new[pk],
-                    "the UPDATE gives it to two rows".into(),
-                ));
+    // 3. Unique keys, for the unique indexes whose columns the UPDATE sets.
+    let set: Vec<usize> = assignments.iter().map(|(i, _)| *i).collect();
+    let indexes = unique_indexes(env, table, Some(&set))?;
+    let changing: HashSet<RowId> = changes.iter().map(|(rid, _, _)| *rid).collect();
+    let mut given: Vec<HashSet<Vec<u8>>> = vec![HashSet::new(); indexes.len()];
+    for (rid, _, new) in &changes {
+        for (index, given) in indexes.iter().zip(given.iter_mut()) {
+            let Some(key) = index.unique_key(new) else {
+                continue;
+            };
+            let db = env.db()?;
+            if !given.insert(key) {
+                return Err(db.duplicate_key_error(index, new, "the UPDATE gives it to two rows"));
             }
-            match owners.get(&key) {
-                Some(owner) if owner == rid => {} // Unchanged key.
-                Some(owner) if changing.contains(owner) => {
-                    // Row `owner` gives this key up in the same statement. Writing one
-                    // row at a time would clash half way (for example
-                    // `SET id = id + 1`), so refuse before writing anything.
-                    return Err(duplicate(
-                        &schema,
-                        pk,
-                        &new[pk],
+            match db.unique_key_owner(index, new, Some(*rid))? {
+                // Row `owner` gives this key up in the same statement. Writing one
+                // row at a time would clash half way (for example `SET id = id + 1`),
+                // so refuse before writing anything.
+                Some(owner) if changing.contains(&owner) => {
+                    return Err(db.duplicate_key_error(
+                        index,
+                        new,
                         "another row this UPDATE changes has it now; moving a key \
-                         between rows in one statement needs transactions (Phase 7)"
-                            .into(),
+                         between rows in one statement needs transactions (Phase 7)",
                     ));
                 }
                 Some(_) => {
-                    return Err(duplicate(
-                        &schema,
-                        pk,
-                        &new[pk],
-                        "another row already has it".into(),
-                    ));
+                    return Err(db.duplicate_key_error(index, new, "another row already has it"));
                 }
-                None => {}
+                None => {} // New, or this row's own key.
             }
         }
     }
@@ -909,6 +925,40 @@ fn update(
     }
     Ok(StatementResult::Affected {
         count: changes.len() as u64,
+    })
+}
+
+/// The text EXPLAIN prints: the plan of a statement that reads rows, never run.
+fn explain(statement: &BoundStatement) -> Result<String> {
+    let under = |head: String, plan: Plan| {
+        let mut text = head;
+        for line in plan.to_string().lines() {
+            text.push_str("\n  ");
+            text.push_str(line);
+        }
+        text.push('\n');
+        text
+    };
+    Ok(match statement {
+        BoundStatement::Select(select) => plan_select(select).to_string(),
+        BoundStatement::Insert { table, rows } => {
+            let s = if rows.len() == 1 { "" } else { "s" };
+            format!("Insert {table} ({} row{s})\n", rows.len())
+        }
+        BoundStatement::InsertSelect { table, select, .. } => {
+            under(format!("Insert {table}"), plan_select(select))
+        }
+        BoundStatement::Update { table, filter, .. } => {
+            under(format!("Update {table}"), rows(table, filter.as_ref()))
+        }
+        BoundStatement::Delete { table, filter } => {
+            under(format!("Delete {table}"), rows(table, filter.as_ref()))
+        }
+        _ => {
+            return Err(Error::InvalidInput(
+                "EXPLAIN shows the plan of SELECT, INSERT, UPDATE or DELETE".into(),
+            ))
+        }
     })
 }
 

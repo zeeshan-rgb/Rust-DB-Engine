@@ -35,6 +35,24 @@ pub enum Statement {
         table: String,
         filter: Option<Expr>,
     },
+    /// `CREATE [UNIQUE] INDEX name ON table (col, ...)` (Phase 5).
+    CreateIndex {
+        name: String,
+        table: String,
+        columns: Vec<String>,
+        unique: bool,
+    },
+    /// `DROP INDEX name` (Phase 5).
+    DropIndex {
+        name: String,
+    },
+    /// `REINDEX table`: build every index of the table again (Phase 5, D11).
+    Reindex {
+        table: String,
+    },
+    /// `EXPLAIN statement`: show the plan instead of running it (Phase 5, D9). Never
+    /// holds another EXPLAIN.
+    Explain(Box<Statement>),
 }
 
 /// Where INSERT's rows come from.
@@ -597,6 +615,20 @@ impl fmt::Display for Statement {
                 }
                 Ok(())
             }
+            Statement::CreateIndex {
+                name,
+                table,
+                columns,
+                unique,
+            } => {
+                let unique = if *unique { "UNIQUE " } else { "" };
+                write!(f, "CREATE {unique}INDEX {name} ON {table} (")?;
+                list(f, columns)?;
+                f.write_str(")")
+            }
+            Statement::DropIndex { name } => write!(f, "DROP INDEX {name}"),
+            Statement::Reindex { table } => write!(f, "REINDEX {table}"),
+            Statement::Explain(statement) => write!(f, "EXPLAIN {statement}"),
         }
     }
 }

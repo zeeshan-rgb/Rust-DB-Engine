@@ -120,7 +120,51 @@ fn duplicate(index: &IndexInfo, info: &TableInfo, row: &[Value], why: &str) -> E
     }
 }
 
+impl IndexInfo {
+    /// The key of `row` (a whole row, in table column order) in this index, or `None`
+    /// if a key column is NULL: such a key never clashes in a unique index (D5).
+    pub fn unique_key(&self, row: &[Value]) -> Option<Vec<u8>> {
+        if has_null(self, row) {
+            None
+        } else {
+            Some(key_of(self, row))
+        }
+    }
+}
+
 impl Database {
+    /// Refuses `row` if its key in any index of `table` is over the size limit
+    /// (D6). Statements check every row with this before they write any.
+    pub fn check_index_keys(&self, table: &str, row: &[Value]) -> Result<()> {
+        let id = self.catalog.get(table)?.schema.id;
+        let indexes = self.catalog.table_indexes(id);
+        self.keys_for(&indexes, row, true).map(|_| ())
+    }
+
+    /// The row, other than `except`, that has the same key as `row` in the unique
+    /// index `index`; `None` if there is none or the key holds a NULL.
+    pub fn unique_key_owner(
+        &mut self,
+        index: &IndexInfo,
+        row: &[Value],
+        except: Option<RowId>,
+    ) -> Result<Option<RowId>> {
+        match index.unique_key(row) {
+            Some(key) => self.find_key_owner(index, &key, except),
+            None => Ok(None),
+        }
+    }
+
+    /// The error for a key of `row` that `index` already holds, ending with `why`:
+    /// "duplicate PRIMARY KEY t.c = v: why" or "duplicate key in unique index x:
+    /// c = v: why".
+    pub fn duplicate_key_error(&self, index: &IndexInfo, row: &[Value], why: &str) -> Error {
+        match self.catalog.tables().find(|t| t.schema.id == index.table) {
+            Some(info) => duplicate(index, info, row, why),
+            None => Error::Corrupt(format!("index {} has no table", index.name)),
+        }
+    }
+
     /// The keys of `row` in each of `indexes`. With `check`, a key over the size
     /// limit is refused (decision D6).
     pub(crate) fn keys_for(
