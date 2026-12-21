@@ -1,12 +1,19 @@
 //! Planner: bound statement → plan (design note §8).
 //!
-//! The plan is fixed, not cost-based (that is Phase 8), and uses no index (Phase 5):
+//! The plan follows fixed rules, not costs (that is Phase 8):
 //!
 //! ```text
 //! SELECT:          Project ← Limit ← Sort ← Filter ← Scan
 //! grouped SELECT:  Project ← Limit ← Sort ← Filter(HAVING) ← Aggregate ← Filter ← Scan
 //! UPDATE, DELETE:                            Filter ← Scan   (collect, then change)
 //! ```
+//!
+//! **Indexes (Phase 5 design note §9).** With one table in FROM, `Scan` becomes an
+//! `IndexScan` when WHERE has, joined by AND, conditions `column op value` that fit an
+//! index: equalities on its first columns, then perhaps a range on the next one. The
+//! value may be anything that does not depend on the table's row. The Filter stays
+//! above it with the whole WHERE, so the index only decides which rows are read.
+//! Rows then come in index order; without ORDER BY, SQL promises no order.
 //!
 //! With joins (Phase 4b part 2), `Scan` above stands for a left-deep chain, one join
 //! step per joined table, in the order written:
@@ -30,10 +37,13 @@
 //! it first runs. In a printed plan it shows as `$1`, and its plan follows the main
 //! plan.
 
+use std::cmp::Reverse;
 use std::fmt;
 
+use rustdb_catalog::IndexInfo;
+
 use crate::binder::{Aggregate, BoundFrom, BoundSelect, JoinKind, SortKey};
-use crate::expr::{BoundExpr, BoundSubquery};
+use crate::expr::{BoundExpr, BoundSubquery, SubqueryKind};
 use rustdb_sql::BinaryOp;
 
 /// One step of a plan, and the steps below it that feed it rows.
@@ -41,6 +51,8 @@ use rustdb_sql::BinaryOp;
 pub enum Plan {
     /// Every row of a table, in storage order.
     Scan { table: String },
+    /// The rows of a table that an index finds, in index order.
+    IndexScan { table: String, range: IndexRange },
     /// Joins the rows of `left` with those of `table`: for each left row, every row
     /// of `table` for which `on` is TRUE (CROSS: every row), as one row side by side.
     /// LEFT keeps a left row that nothing matches once, with NULLs for `table`. The
@@ -94,9 +106,175 @@ pub enum Plan {
     },
 }
 
+/// Which part of an index to read. No value depends on the table's row, so all are
+/// worked out once, when the scan starts. A NULL value finds no rows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IndexRange {
+    pub index: String,
+    /// `column = value` for the index's first columns, in index order.
+    pub equal: Vec<(usize, BoundExpr)>,
+    /// The index column after those, if it has a range.
+    pub next: Option<usize>,
+    /// `next > value`, or `>=` when `inclusive`.
+    pub lower: Option<Limit>,
+    /// `next < value`, or `<=` when `inclusive`.
+    pub upper: Option<Limit>,
+}
+
+/// One end of a range.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Limit {
+    pub value: BoundExpr,
+    pub inclusive: bool,
+}
+
+impl IndexRange {
+    fn expressions(&self) -> impl Iterator<Item = &BoundExpr> {
+        let limits = self.lower.iter().chain(&self.upper).map(|l| &l.value);
+        self.equal.iter().map(|(_, e)| e).chain(limits)
+    }
+}
+
+impl fmt::Display for IndexRange {
+    /// `orders_customer (#1 = 7, #2 >= 100)`
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut parts: Vec<String> = self
+            .equal
+            .iter()
+            .map(|(c, e)| format!("#{c} = {e}"))
+            .collect();
+        if let Some(c) = self.next {
+            for (limit, op) in [(&self.lower, '>'), (&self.upper, '<')] {
+                if let Some(Limit { value, inclusive }) = limit {
+                    let eq = if *inclusive { "=" } else { "" };
+                    parts.push(format!("#{c} {op}{eq} {value}"));
+                }
+            }
+        }
+        write!(f, "{} ({})", self.index, parts.join(", "))
+    }
+}
+
+/// A condition `column op value` that WHERE needs to be TRUE.
+struct Condition<'a> {
+    column: usize,
+    op: BinaryOp,
+    value: &'a BoundExpr,
+}
+
+/// The conditions an index can use, from the top-level ANDs of `filter`, in the order
+/// written. One under OR or NOT does not have to be TRUE, so it does not count.
+fn conditions<'a>(filter: &'a BoundExpr, out: &mut Vec<Condition<'a>>) {
+    let BoundExpr::Binary { op, left, right } = filter else {
+        return;
+    };
+    let flipped = match op {
+        BinaryOp::And => {
+            conditions(left, out);
+            conditions(right, out);
+            return;
+        }
+        BinaryOp::Eq => BinaryOp::Eq,
+        BinaryOp::Lt => BinaryOp::Gt,
+        BinaryOp::LtEq => BinaryOp::GtEq,
+        BinaryOp::Gt => BinaryOp::Lt,
+        BinaryOp::GtEq => BinaryOp::LtEq,
+        _ => return,
+    };
+    let (column, op, value) = match (left.as_ref(), right.as_ref()) {
+        (BoundExpr::Column(c), value) if row_free(value) => (*c, *op, value),
+        (value, BoundExpr::Column(c)) if row_free(value) => (*c, flipped, value),
+        _ => return,
+    };
+    out.push(Condition { column, op, value });
+}
+
+/// Whether `expr` has the same value for every row of the table: it reads no column
+/// of the row, and holds no correlated subquery (which could).
+fn row_free(expr: &BoundExpr) -> bool {
+    match expr {
+        BoundExpr::Literal(_) | BoundExpr::Outer { .. } => true,
+        BoundExpr::Column(_) => false,
+        BoundExpr::Not(e) | BoundExpr::Neg(e) | BoundExpr::IsNull { expr: e, .. } => row_free(e),
+        BoundExpr::Binary { left, right, .. } => row_free(left) && row_free(right),
+        BoundExpr::InList { expr, list, .. } => row_free(expr) && list.iter().all(row_free),
+        BoundExpr::Subquery(sub) => {
+            !sub.correlated
+                && match &sub.kind {
+                    SubqueryKind::In { expr, .. } => row_free(expr),
+                    SubqueryKind::Scalar | SubqueryKind::Exists => true,
+                }
+        }
+    }
+}
+
+/// The index to read for `filter`, if one fits (decision D8). Best is, in this order:
+/// a unique index with every column equal (one row at most), the most equal columns,
+/// a range on the next column, the smallest name.
+fn choose_index(filter: &BoundExpr, indexes: &[IndexInfo]) -> Option<IndexRange> {
+    let mut found = Vec::new();
+    conditions(filter, &mut found);
+    let first = |column: usize, ops: &[BinaryOp]| {
+        found
+            .iter()
+            .find(|c| c.column == column && ops.contains(&c.op))
+    };
+    let limit = |column: usize, open: BinaryOp, closed: BinaryOp| {
+        first(column, &[open, closed]).map(|c| Limit {
+            value: c.value.clone(),
+            inclusive: c.op == closed,
+        })
+    };
+    indexes
+        .iter()
+        .filter_map(|index| {
+            let equal: Vec<(usize, BoundExpr)> = index
+                .columns
+                .iter()
+                .map_while(|&c| first(c, &[BinaryOp::Eq]).map(|e| (c, e.value.clone())))
+                .collect();
+            let next = index.columns.get(equal.len()).copied();
+            let lower = next.and_then(|c| limit(c, BinaryOp::Gt, BinaryOp::GtEq));
+            let upper = next.and_then(|c| limit(c, BinaryOp::Lt, BinaryOp::LtEq));
+            let has_range = lower.is_some() || upper.is_some();
+            if equal.is_empty() && !has_range {
+                return None;
+            }
+            let one_row = index.unique && equal.len() == index.columns.len();
+            let rank = (one_row, equal.len(), has_range, Reverse(&index.name));
+            let range = IndexRange {
+                index: index.name.clone(),
+                equal,
+                next: next.filter(|_| has_range),
+                lower,
+                upper,
+            };
+            Some((rank, range))
+        })
+        .max_by(|(a, _), (b, _)| a.cmp(b))
+        .map(|(_, range)| range)
+}
+
+/// The step that reads one table: an IndexScan if an index fits `filter`, else a Scan.
+fn read(table: &str, filter: Option<&BoundExpr>, indexes: &[IndexInfo]) -> Plan {
+    let table = table.to_string();
+    match filter.and_then(|f| choose_index(f, indexes)) {
+        Some(range) => Plan::IndexScan { table, range },
+        None => Plan::Scan { table },
+    }
+}
+
 /// The plan for a SELECT.
 pub fn plan_select(select: &BoundSelect) -> Plan {
-    let mut plan = joined(&select.from);
+    let mut plan = if select.from.joins.is_empty() {
+        read(
+            &select.from.table,
+            select.filter.as_ref(),
+            &select.from.indexes,
+        )
+    } else {
+        joined(&select.from)
+    };
     if let Some(predicate) = &select.filter {
         plan = Plan::Filter {
             input: Box::new(plan),
@@ -203,10 +381,8 @@ fn equalities(on: &BoundExpr, offset: usize) -> Vec<(usize, usize)> {
 
 /// The rows of `table` that match `filter` (all rows without one). UPDATE and DELETE
 /// use this to collect the rows they change.
-pub fn rows(table: &str, filter: Option<&BoundExpr>) -> Plan {
-    let scan = Plan::Scan {
-        table: table.to_string(),
-    };
+pub fn rows(table: &str, filter: Option<&BoundExpr>, indexes: &[IndexInfo]) -> Plan {
+    let scan = read(table, filter, indexes);
     match filter {
         None => scan,
         Some(predicate) => Plan::Filter {
@@ -221,6 +397,9 @@ impl Plan {
         write!(f, "{:width$}", "", width = indent * 2)?;
         let input = match self {
             Plan::Scan { table } => return writeln!(f, "Scan {table}"),
+            Plan::IndexScan { table, range } => {
+                return writeln!(f, "IndexScan {table} using {range}")
+            }
             Plan::NestedLoopJoin {
                 left,
                 table,
@@ -315,6 +494,10 @@ impl Plan {
         while let Some(p) = plan {
             plan = match p {
                 Plan::Scan { .. } => None,
+                Plan::IndexScan { range, .. } => {
+                    out.extend(range.expressions());
+                    None
+                }
                 Plan::NestedLoopJoin { left, on, .. } => {
                     out.extend(on.iter());
                     Some(left)
@@ -375,7 +558,7 @@ impl Plan {
 impl fmt::Display for Plan {
     /// One step per line, each indented under the step it feeds. Columns print as
     /// `#position`. Then each subquery's plan, under a line saying how often it runs.
-    /// Phase 8 builds EXPLAIN on this.
+    /// EXPLAIN prints this; Phase 8 adds costs.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.write(f, 0)?;
         for (sub, plan) in self.subqueries() {
@@ -455,7 +638,7 @@ mod tests {
             "Project #0\n  Sort #1\n    Filter (NOT (#1 IS NULL))\n      Scan users\n"
         );
         assert_eq!(
-            rows("users", None),
+            rows("users", None, &[]),
             Plan::Scan {
                 table: "users".into()
             }

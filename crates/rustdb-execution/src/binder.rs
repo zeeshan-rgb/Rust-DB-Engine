@@ -24,7 +24,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 
-use rustdb_catalog::{Column, DataType, Database, TableSchema, Value};
+use rustdb_catalog::{Column, DataType, Database, IndexInfo, TableSchema, Value};
 use rustdb_common::{Error, Result};
 use rustdb_sql::{
     ast, BinaryOp, InSet, InsertSource, Literal, SelectItem, Statement, TypeName, UnaryOp,
@@ -36,12 +36,21 @@ use crate::expr::{BoundExpr, BoundSubquery, SubqueryKind};
 pub trait Schemas {
     /// The table called `name` (already lowercase), if there is one.
     fn table(&self, name: &str) -> Option<&TableSchema>;
+
+    /// The indexes of the table called `name`, for the planner. None by default.
+    fn indexes(&self, _name: &str) -> Vec<IndexInfo> {
+        Vec::new()
+    }
 }
 
 impl Schemas for Database {
     fn table(&self, name: &str) -> Option<&TableSchema> {
         // `Database::table` fails only for an unknown name.
         Database::table(self, name).ok()
+    }
+
+    fn indexes(&self, name: &str) -> Vec<IndexInfo> {
+        self.table_indexes(name).unwrap_or_default()
     }
 }
 
@@ -85,10 +94,13 @@ pub enum BoundStatement {
         table: String,
         assignments: Vec<(usize, BoundExpr)>,
         filter: Option<BoundExpr>,
+        /// The table's indexes, for the planner.
+        indexes: Vec<IndexInfo>,
     },
     Delete {
         table: String,
         filter: Option<BoundExpr>,
+        indexes: Vec<IndexInfo>,
     },
     /// The table and its columns exist (names as the catalog spells them); the
     /// index name, repeated columns and the rows are checked by the database.
@@ -130,14 +142,17 @@ pub struct BoundSelect {
 pub struct BoundFrom {
     pub table: String,
     pub joins: Vec<BoundJoin>,
+    /// The first table's indexes, for the planner (used only without joins).
+    pub indexes: Vec<IndexInfo>,
 }
 
 impl BoundFrom {
-    /// One table, no joins.
+    /// One table, no joins, no indexes.
     pub fn table(name: &str) -> BoundFrom {
         BoundFrom {
             table: name.into(),
             joins: Vec::new(),
+            indexes: Vec::new(),
         }
     }
 }
@@ -334,6 +349,7 @@ pub fn bind(statement: &Statement, schemas: &dyn Schemas) -> Result<BoundStateme
                 table: schema.name.clone(),
                 assignments: bound,
                 filter: bind_filter(&scope, filter.as_ref(), sub)?,
+                indexes: schemas.indexes(&schema.name),
             })
         }
         Statement::Delete {
@@ -344,6 +360,7 @@ pub fn bind(statement: &Statement, schemas: &dyn Schemas) -> Result<BoundStateme
             Ok(BoundStatement::Delete {
                 table: schema.name.clone(),
                 filter: bind_filter(&Scope::single(schema), filter.as_ref(), sub)?,
+                indexes: schemas.indexes(&schema.name),
             })
         }
     }
@@ -697,6 +714,7 @@ fn bind_from<'a>(
         BoundFrom {
             table: first.name.clone(),
             joins,
+            indexes: schemas.indexes(&first.name),
         },
     ))
 }
@@ -1871,6 +1889,7 @@ mod tests {
             table,
             assignments,
             filter,
+            ..
         } = ok("UPDATE users SET age = age + 1, active = NOT active WHERE id = 1")
         else {
             panic!()
@@ -1907,7 +1926,8 @@ mod tests {
             ok("DELETE FROM users"),
             BoundStatement::Delete {
                 table: "users".into(),
-                filter: None
+                filter: None,
+                indexes: Vec::new(),
             }
         );
     }

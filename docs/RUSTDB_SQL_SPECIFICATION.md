@@ -81,8 +81,21 @@ No implicit conversions: `'5' = 5` is a type error.
 - **Key size:** a row's key in an index is at most 990 bytes encoded. A TEXT value
   takes its length + 3 bytes (`\0` bytes count twice), INTEGER 9, BOOLEAN 2, NULL 1.
   A row with a longer key is refused (so a TEXT PRIMARY KEY holds at most 987 bytes).
-- Queries do not use indexes yet (Phase 5 step 4); INSERT and UPDATE check unique
-  keys through them.
+- INSERT and UPDATE check unique keys through the indexes.
+- **When a query uses one:** a SELECT, UPDATE, DELETE or subquery whose FROM is one
+  table reads it through an index if WHERE has, joined by AND, conditions `column =
+  value` on the index's first columns, then perhaps `<`, `<=`, `>` or `>=` on the next
+  column. The value may be any expression that does not depend on the table's row: a
+  literal, `2 * 3`, a column of the outer query, a subquery that is not correlated.
+  Conditions under OR or NOT, `<>`, IN and IS NULL do not count, and joins do not use
+  indexes yet (Phase 8). If several fit: a unique index with every column given, then
+  the most `=` columns, then one with a range, then the first by name. EXPLAIN shows
+  the choice.
+- **An index changes speed, never which rows match:** the whole WHERE is still tested
+  on every row the index finds. Two things that SQL leaves open can differ. Without
+  ORDER BY, rows come in index order (so LIMIT without ORDER BY may keep other rows).
+  And an error in a condition, such as division by zero, is raised only for rows that
+  are read.
 - `UNIQUE`, `INDEX`, `REINDEX` and `EXPLAIN` are not reserved words: they are
   recognised only in these statements, so they can still name tables and columns.
 
@@ -102,6 +115,13 @@ the rows they read under it:
         Project #0
           Filter (#2 = 2)
             Scan people
+
+A table read through an index shows as `IndexScan`, with the part of the index read:
+
+    EXPLAIN SELECT id FROM orders WHERE customer = 7 AND amount >= 100;
+    Project #0
+      Filter ((#1 = 7) AND (#2 >= 100))
+        IndexScan orders using orders_customer (#1 = 7, #2 >= 100)
 
 The plan text is for people, not programs; Phase 8 adds costs to it.
 
@@ -160,8 +180,8 @@ Function names are not reserved words.
   AND, a `column = column` with one column from each side, matching rows are found
   through a hash table; otherwise every pair is tested. Both give the same rows. An
   error in ON (such as division by zero) is raised only for pairs that are tested, so
-  it may depend on this choice. Without indexes (Phase 5) a joined table must fit in
-  memory.
+  it may depend on this choice. Joins do not use indexes yet (Phase 8), so a joined
+  table must fit in memory.
 
 ## Subqueries and IN
 
@@ -198,9 +218,10 @@ Function names are not reserved words.
   rows you would expect.
 - **When they run:** a subquery that is not correlated runs at most once per
   statement, the first time it is needed. A correlated one runs again for each row of
-  the query around it, and without indexes (Phase 5) each run reads its tables again,
-  so a correlated subquery over two large tables is slow; rewriting such queries as
-  joins is the optimizer's job (Phase 8). EXISTS stops at the first row, and a value
+  the query around it. With an index on the column it compares with the outer row
+  (`o.customer = c.id`) each run is a lookup; without one it reads its table again,
+  which is slow over two large tables. Rewriting such queries as joins is the
+  optimizer's job (Phase 8). EXISTS stops at the first row, and a value
   subquery at the second. IN list values are evaluated left to right until one
   matches.
 - **UPDATE, DELETE and INSERT ... SELECT** run all their subqueries before writing, so
@@ -277,5 +298,4 @@ that file already exists. It does not switch to the new database; the shell comm
 ## Later additions
 
 Phase 4b, each designed and approved separately: GROUP BY and aggregates (above),
-joins (above), and subqueries (above). Phase 5: indexes and EXPLAIN (above); queries
-start using indexes in Phase 5 step 4.
+joins (above), and subqueries (above). Phase 5: indexes and EXPLAIN (above).

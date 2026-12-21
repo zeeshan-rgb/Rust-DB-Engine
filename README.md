@@ -12,10 +12,10 @@ its own file format, keeps them across restarts and detects damage, and runs SQL
 (CREATE/DROP TABLE, INSERT ... VALUES and INSERT ... SELECT, SELECT with
 INNER/LEFT/CROSS joins, WHERE, GROUP BY, HAVING, COUNT/SUM/MIN/MAX, ORDER BY and
 LIMIT, subqueries with IN, EXISTS and as values, IN lists, UPDATE, DELETE) from the
-`rustdb sql` shell. Phase 5 (indexes) is in progress: every PRIMARY KEY has a
-B+Tree index, `CREATE [UNIQUE] INDEX`, `DROP INDEX`, `REINDEX` and `EXPLAIN` work,
-and unique keys are checked through the indexes on every write. Queries start
-using indexes in the next step. There is no crash
+`rustdb sql` shell. Phase 5 (indexes) is built and awaits the owner's
+approval: every PRIMARY KEY has a B+Tree index, `CREATE [UNIQUE] INDEX`, `DROP INDEX`,
+`REINDEX` and `EXPLAIN` work, unique keys are checked through the indexes, and queries
+on one table use them ([benchmark](docs/phase5/BENCHMARKS.md)). There is no crash
 atomicity and there are no transactions yet (Phases 6 and 7). The SQL supported is in
 [docs/RUSTDB_SQL_SPECIFICATION.md](docs/RUSTDB_SQL_SPECIFICATION.md).
 

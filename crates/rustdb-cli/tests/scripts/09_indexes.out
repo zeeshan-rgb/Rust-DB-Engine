@@ -55,7 +55,7 @@ Insert people
     Scan people
 Update people
   Filter (#0 = 1)
-    Scan people
+    IndexScan people using people_pkey (#0 = 1)
 Delete people
   Filter (#0 IN $1)
     Scan people

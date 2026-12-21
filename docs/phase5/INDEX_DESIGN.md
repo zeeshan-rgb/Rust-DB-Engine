@@ -1,7 +1,7 @@
 # Phase 5 — Indexes: Design Note
 
 Status: **approved** by the owner on 2026-12-06: all eleven recommendations in §12.
-Steps 1 to 3 of §13 are built ("As built" there).
+All steps of §13 are built ("As built" there). The phase awaits the owner's approval.
 
 Phase 5 adds B+Tree indexes, our own implementation on top of the Phase 2 storage
 engine. It keeps every earlier rule: each page change goes through the BufferPool,
@@ -320,8 +320,9 @@ The subquery list under the plan, `$N (correlated: runs per row)`, stays as it i
 
 ## 13. Build order
 
-Each step is tested, pushed and CI-checked, and the next step waits for the owner's
-go-ahead.
+Each step is tested, pushed and CI-checked. Steps 1 to 3 each waited for the owner's
+go-ahead; on 2026-12-21 the owner asked to work in whole phases, so steps 4 and 5 were
+built together.
 
 1. `rustdb-index`: key encoding, node pages, B+Tree with search, insert, delete,
    range cursor, bulk build and check. Unit tests, the BTreeMap model test and damage
@@ -535,5 +536,68 @@ go-ahead.
      | EXPLAIN of UPDATE not indented | script |
      | UPDATE skips key sizes | **survived** (the test set one value on one row, refused by the database before any write); test changed to `SET note = src`, where row 1 fits and row 2 does not, then caught |
 4. Planner: index choice (§9), the `IndexScan` operator, plan display, EXPLAIN output.
+
+   **As built (step 4):**
+
+   - **Where the planner gets the indexes.** The binder looks them up
+     (`Schemas::indexes`) and stores them in the bound statement (`BoundFrom`, UPDATE,
+     DELETE). The planner stays a function of its input and never opens a database, so
+     EXPLAIN and the subquery plans under it need nothing more.
+   - **`Plan::IndexScan { table, range }`** holds an `IndexRange`: the index, the `=`
+     columns, and the lower and upper limit of the next column. If a column has two
+     conditions on one side (`id > 1 AND id > 5`), the first written is used.
+   - **Display, changed from §9:** columns show as `#position`, as in every other line
+     of the plan: `IndexScan orders using orders_customer (#1 = 7, #2 >= 100)`.
+   - **Bounds** are worked out on the first row asked for. A subquery's plan is started
+     again on each run, so a correlated one gets new bounds per outer row. With only an
+     upper limit the scan starts after the NULLs, which sort first.
+   - **A value that fails, not in §9:** `id = 1 / 0` must fail as it did without the
+     index: only when a row gets that far, so not in an empty table. If working out a
+     bound fails with a user error, the scan reads the whole table instead and the
+     Filter raises the error.
+   - **What may differ from Phase 4** (in the specification): the order of rows without
+     ORDER BY, and an error in one condition that only a row the index skips would have
+     raised. A subquery used as a bound runs even if the table is empty.
+   - Tests: `rustdb-execution/tests/index_plans.rs` (6): the index picked for 26 WHERE
+     clauses, each in SELECT, GROUP BY, UPDATE and DELETE, and joins unchanged;
+     correlated lookups; NULL and failing values; an UPDATE through the index it
+     changes; 3 seeds × 300 random statements against a table with five indexes and one
+     with none, point and range scans both reached; and 600 random ranges where the
+     IndexScan alone, without the Filter, must give exactly the matching rows. Script
+     `10_index_plans.sql`. In the older scripts only one EXPLAIN line changed.
+   - Mutation checks (one at a time, on a copy of the source; all caught). Only
+     `index_plans` and the scripts ran, so these tests catch them on their own:
+
+     | Change made on purpose | Caught by |
+     |------------------------|-----------|
+     | `value >= column` not turned round | random statements |
+     | OR read as AND | 3 tests |
+     | a correlated subquery taken as a fixed value | rules |
+     | a unique match gets no preference | rules |
+     | the number of `=` columns ignored | rules, exact ranges |
+     | a range on the next column ignored in the choice | rules |
+     | the last name wins instead of the first | rules |
+     | SELECT without the Filter above an IndexScan | 4 tests |
+     | UPDATE and DELETE without that Filter | 4 tests |
+     | `= NULL` finds rows | exact ranges, NULL test |
+     | a NULL limit finds rows | exact ranges, NULL test |
+     | an upper limit reads the NULLs | exact ranges, NULL test |
+     | `>` read as `>=` | exact ranges, NULL test |
+     | a failing value finds nothing | NULL test, script |
+
 5. Script, model and acceptance tests, mutation checks, the benchmark, the
    specification and docs; owner approval.
+
+   **As built (step 5):**
+
+   - **SQL model test** (`tests/model.rs`): each seed now runs twice, without and with
+     five secondary indexes; the model does not know which. The indexes are checked
+     against their tables at the end. That index plans were chosen is counted in
+     `index_plans.rs`.
+   - **Acceptance test:** a fifth `rustdb` process creates two indexes over the 3,000
+     customers and their orders, then runs lookups, NOT EXISTS for every customer, a
+     DELETE and an UPDATE through an index, with every result computed in Rust.
+     `rustdb check` then passes.
+   - **Benchmark:** [BENCHMARKS.md](BENCHMARKS.md). Lookups are far faster and loading
+     is no longer quadratic. Wide ranges are slower through an index than by a table
+     scan, because D8 chooses by fixed rules; Phase 8 is to choose by cost.

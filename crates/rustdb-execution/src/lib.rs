@@ -5,7 +5,8 @@
 //!   is touched.
 //! - [`expr`]: bound expressions and their evaluation against one row: SQL's
 //!   three-valued NULL logic, checked 64-bit arithmetic, byte-wise text order.
-//! - [`planner`]: bound statement → plan (`Project ← Limit ← Sort ← Filter ← Scan`).
+//! - [`planner`]: bound statement → plan (`Project ← Limit ← Sort ← Filter ← Scan` or
+//!   `IndexScan`).
 //! - [`executor`]: runs plans with pull-based operators, and runs INSERT, UPDATE and
 //!   DELETE by checking every row before writing any.
 //! - [`session`]: the open database; runs SQL text statement by statement.
@@ -24,5 +25,5 @@ pub use binder::{
 };
 pub use executor::{execute, Operator, StatementResult};
 pub use expr::{compare, BoundExpr, BoundSubquery, Env, SubqueryKind};
-pub use planner::{plan_select, Plan};
+pub use planner::{plan_select, IndexRange, Plan};
 pub use session::Session;

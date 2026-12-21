@@ -960,8 +960,13 @@ fn int_or_null(v: Option<i64>) -> String {
     v.map_or("NULL".into(), |v| v.to_string())
 }
 
-fn model_run(seed: u64, steps: usize) -> [u32; 10] {
-    let dir = std::env::temp_dir().join(format!("rustdb-model-{}-{seed}", std::process::id()));
+/// With `indexed`, `t` and `u` also have secondary indexes on the columns the
+/// statements compare. The model does not know: no answer may change.
+fn model_run(seed: u64, steps: usize, indexed: bool) -> [u32; 10] {
+    let dir = std::env::temp_dir().join(format!(
+        "rustdb-model-{}-{seed}-{indexed}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let file: PathBuf = dir.join("model.rdb");
@@ -977,6 +982,17 @@ fn model_run(seed: u64, steps: usize) -> [u32; 10] {
         "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, v TEXT)",
     )
     .unwrap();
+    if indexed {
+        for sql in [
+            "CREATE INDEX t_ab ON t (a, b)",
+            "CREATE INDEX t_ba ON t (b, a)",
+            "CREATE INDEX t_c ON t (c, id)",
+            "CREATE INDEX u_k ON u (k)",
+            "CREATE UNIQUE INDEX u_v ON u (v, id)",
+        ] {
+            run(&mut s, sql).unwrap();
+        }
+    }
     let mut rng = Rng(seed);
     let mut model = Model {
         rows: Vec::new(),
@@ -1015,6 +1031,7 @@ fn model_run(seed: u64, steps: usize) -> [u32; 10] {
         }
     }
     assert_eq!(select_all(&mut s), model.sorted_by_id());
+    s.database().unwrap().check_tables().unwrap();
     s.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     model.seen
@@ -1022,8 +1039,11 @@ fn model_run(seed: u64, steps: usize) -> [u32; 10] {
 
 #[test]
 fn engine_agrees_with_the_model() {
-    for seed in [1, 2, 3, 0x5eed, 0xdead_beef] {
-        let seen = model_run(seed, 800);
+    for (seed, indexed) in [1, 2, 3, 0x5eed, 0xdead_beef]
+        .into_iter()
+        .flat_map(|seed| [(seed, false), (seed, true)])
+    {
+        let seen = model_run(seed, 800, indexed);
         assert!(
             seen.iter().all(|&n| n >= 3),
             "seed {seed} rarely reached some cases (refused insert, refused update, \

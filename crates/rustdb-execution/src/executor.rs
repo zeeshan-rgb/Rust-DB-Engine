@@ -27,12 +27,14 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use rustdb_catalog::{Database, IndexInfo, Row, RowId, TableScan, Value};
+use rustdb_catalog::{
+    encode_key, Database, IndexInfo, IndexScan, KeyBound, Row, RowId, TableScan, Value,
+};
 use rustdb_common::{Error, Result};
 
 use crate::binder::{Aggregate, AggregateFunction, BoundStatement, JoinKind, SortKey};
 use crate::expr::{compare, in_result, BoundExpr, BoundSubquery, Env, SubqueryKind};
-use crate::planner::{plan_select, rows, Plan};
+use crate::planner::{plan_select, rows, IndexRange, Plan};
 
 /// What a statement produced.
 #[derive(Debug, Clone, PartialEq)]
@@ -65,6 +67,11 @@ pub trait Operator {
 pub fn start(plan: &Plan, db: &Database) -> Result<Box<dyn Operator>> {
     Ok(match plan {
         Plan::Scan { table } => Box::new(Scan(db.scan(table)?)),
+        Plan::IndexScan { table, range } => Box::new(IndexReader {
+            table: table.clone(),
+            range: range.clone(),
+            state: ReaderState::New,
+        }),
         Plan::Filter { input, predicate } => Box::new(Filter {
             input: start(input, db)?,
             predicate: predicate.clone(),
@@ -137,6 +144,94 @@ impl Operator for Scan {
     fn next(&mut self, env: &mut Env) -> Result<Option<Tuple>> {
         Ok(self.0.next(env.db()?)?.map(|(rid, row)| (Some(rid), row)))
     }
+}
+
+/// The IndexScan step. The range's values are worked out on the first `next`: once per
+/// statement, or once per outer row in a correlated subquery, which starts its plan
+/// again for each.
+struct IndexReader {
+    table: String,
+    range: IndexRange,
+    state: ReaderState,
+}
+
+enum ReaderState {
+    New,
+    Index(IndexScan),
+    /// A value of the range failed (`id = 1 / 0`), so read every row and let the
+    /// Filter above fail as it would without the index: at the first row that gets
+    /// that far, and not at all in an empty table.
+    Table(TableScan),
+    Empty,
+}
+
+impl IndexReader {
+    fn start(&self, env: &mut Env) -> Result<ReaderState> {
+        Ok(match index_bounds(&self.range, env) {
+            Ok(Some((lower, upper))) => {
+                ReaderState::Index(env.db()?.index_scan(&self.range.index, lower, upper)?)
+            }
+            Ok(None) => ReaderState::Empty,
+            Err(Error::InvalidInput(_)) => ReaderState::Table(env.db()?.scan(&self.table)?),
+            Err(e) => return Err(e),
+        })
+    }
+}
+
+impl Operator for IndexReader {
+    fn next(&mut self, env: &mut Env) -> Result<Option<Tuple>> {
+        if matches!(self.state, ReaderState::New) {
+            self.state = self.start(env)?;
+        }
+        let found = match &mut self.state {
+            ReaderState::Index(scan) => scan.next(env.db()?)?,
+            ReaderState::Table(scan) => scan.next(env.db()?)?,
+            ReaderState::New | ReaderState::Empty => None,
+        };
+        Ok(found.map(|(rid, row)| (Some(rid), row)))
+    }
+}
+
+/// The first and last keys of a range, or `None` if one of its values is NULL: a
+/// comparison with NULL is never TRUE, so no row can match.
+fn index_bounds(range: &IndexRange, env: &mut Env) -> Result<Option<(KeyBound, KeyBound)>> {
+    let mut prefix = Vec::new();
+    for (_, value) in &range.equal {
+        let value = value.eval(&[], env)?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        prefix.extend(encode_key(&[value]));
+    }
+    // A bound covers every key that starts with it, so the equal columns alone are
+    // both ends when the next column has no range on that side.
+    let whole = if range.equal.is_empty() {
+        KeyBound::Unbounded
+    } else {
+        KeyBound::Included(prefix.clone())
+    };
+    let mut ends = [whole.clone(), whole];
+    for (end, limit) in ends.iter_mut().zip([&range.lower, &range.upper]) {
+        let Some(limit) = limit else { continue };
+        let value = limit.value.eval(&[], env)?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        let mut key = prefix.clone();
+        key.extend(encode_key(&[value]));
+        *end = if limit.inclusive {
+            KeyBound::Included(key)
+        } else {
+            KeyBound::Excluded(key)
+        };
+    }
+    if range.lower.is_none() && range.upper.is_some() {
+        // NULLs sort first and `column < value` is never TRUE for them: skip them.
+        prefix.extend(encode_key(&[Value::Null]));
+        ends[0] = KeyBound::Excluded(prefix);
+    }
+    let [lower, upper] = ends;
+    Ok(Some((lower, upper)))
 }
 
 /// The NestedLoopJoin and HashJoin steps (Phase 4b part 2 design note §6). Reads the
@@ -764,7 +859,13 @@ pub fn execute(statement: &BoundStatement, db: &mut Database) -> Result<Statemen
             table,
             assignments,
             filter,
-        } => update(env, table, assignments, filter.as_ref()),
+            indexes,
+        } => update(
+            env,
+            table,
+            assignments,
+            &rows(table, filter.as_ref(), indexes),
+        ),
         BoundStatement::CreateIndex {
             name,
             table,
@@ -796,9 +897,13 @@ pub fn execute(statement: &BoundStatement, db: &mut Database) -> Result<Statemen
         BoundStatement::Explain(statement) => Ok(StatementResult::Explain {
             plan: explain(statement)?,
         }),
-        BoundStatement::Delete { table, filter } => {
+        BoundStatement::Delete {
+            table,
+            filter,
+            indexes,
+        } => {
             // Collect first, then delete: never change a table while scanning it.
-            let doomed = collect_stored(&rows(table, filter.as_ref()), env)?;
+            let doomed = collect_stored(&rows(table, filter.as_ref(), indexes), env)?;
             for (rid, _) in &doomed {
                 env.db()?.delete(table, *rid)?;
             }
@@ -867,12 +972,12 @@ fn update(
     env: &mut Env,
     table: &str,
     assignments: &[(usize, BoundExpr)],
-    filter: Option<&BoundExpr>,
+    source: &Plan,
 ) -> Result<StatementResult> {
     let schema = env.db()?.table(table)?.clone();
     // 1. Collect the rows to change, before changing any: an updated row can move,
     //    and a scan still running could meet it again (the "Halloween problem").
-    let matched = collect_stored(&rows(table, filter), env)?;
+    let matched = collect_stored(source, env)?;
     // 2. Work out and check every new row. SET expressions read the old row.
     let mut changes = Vec::with_capacity(matched.len());
     for (rid, old) in &matched {
@@ -948,12 +1053,23 @@ fn explain(statement: &BoundStatement) -> Result<String> {
         BoundStatement::InsertSelect { table, select, .. } => {
             under(format!("Insert {table}"), plan_select(select))
         }
-        BoundStatement::Update { table, filter, .. } => {
-            under(format!("Update {table}"), rows(table, filter.as_ref()))
-        }
-        BoundStatement::Delete { table, filter } => {
-            under(format!("Delete {table}"), rows(table, filter.as_ref()))
-        }
+        BoundStatement::Update {
+            table,
+            filter,
+            indexes,
+            ..
+        } => under(
+            format!("Update {table}"),
+            rows(table, filter.as_ref(), indexes),
+        ),
+        BoundStatement::Delete {
+            table,
+            filter,
+            indexes,
+        } => under(
+            format!("Delete {table}"),
+            rows(table, filter.as_ref(), indexes),
+        ),
         _ => {
             return Err(Error::InvalidInput(
                 "EXPLAIN shows the plan of SELECT, INSERT, UPDATE or DELETE".into(),
@@ -1129,7 +1245,7 @@ mod tests {
             (u64::MAX, 100, 101),
         ] {
             let asked = std::rc::Rc::new(std::cell::Cell::new(0));
-            let scan = start(&rows("t", None), &db).unwrap();
+            let scan = start(&rows("t", None, &[]), &db).unwrap();
             let mut op = Limit {
                 input: Box::new(Counting {
                     inner: scan,

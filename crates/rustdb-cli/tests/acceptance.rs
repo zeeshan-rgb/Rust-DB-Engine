@@ -415,7 +415,66 @@ fn thousands_of_rows_survive_a_new_process() {
     assert!(run.ok);
     assert_eq!(run.stdout, subqueries);
 
-    // The file is sound.
+    // Phase 5: indexes over the same rows, in a fifth process. The correlated question
+    // now runs for every customer, one index lookup each.
+    let script = "CREATE INDEX orders_customer ON orders (customer, amount);\n\
+                  CREATE UNIQUE INDEX customers_name ON customers (name);\n\
+                  EXPLAIN SELECT id FROM orders WHERE customer = 61 AND amount >= 300;\n\
+                  SELECT id FROM orders WHERE customer = 61 AND amount >= 300 ORDER BY id;\n\
+                  SELECT id, city FROM customers WHERE name = 'c2500';\n\
+                  SELECT COUNT(*) FROM customers c WHERE NOT EXISTS \
+                  (SELECT 1 FROM orders o WHERE o.customer = c.id);\n\
+                  DELETE FROM orders WHERE customer >= 100 AND customer < 200;\n\
+                  UPDATE orders SET amount = amount + 5000 WHERE customer = 61;\n\
+                  SELECT COUNT(*), SUM(amount) FROM orders WHERE customer <= 200;\n";
+    let mut wanted: Vec<i64> = orders_of(61)
+        .filter(|o| o.amount >= 300)
+        .map(|o| o.id)
+        .collect();
+    wanted.sort();
+    assert!(!wanted.is_empty(), "the data reaches the lookup");
+    let c2500 = cs.iter().find(|c| c.id == 2500).unwrap();
+    let mut indexed = String::from(
+        "created index orders_customer\n\
+         created unique index customers_name\n\
+         Project #0\n  Filter ((#1 = 61) AND (#2 >= 300))\n    \
+         IndexScan orders using orders_customer (#1 = 61, #2 >= 300)\n",
+    );
+    indexed += &rows_result(
+        &["id"],
+        wanted.iter().map(|&id| vec![Value::Integer(id)]).collect(),
+    );
+    indexed += &rows_result(
+        &["id", "city"],
+        vec![vec![Value::Integer(2500), Value::Text(c2500.city.clone())]],
+    );
+    indexed += &rows_result(&["COUNT(*)"], vec![vec![Value::Integer(without as i64)]]);
+    let before = os.len();
+    let changed = orders_of(61).count();
+    os.retain(|o| !(100..200).contains(&o.customer));
+    for o in os.iter_mut().filter(|o| o.customer == 61) {
+        o.amount += 5000;
+    }
+    indexed += &affected((before - os.len()) as u64);
+    indexed += &affected(changed as u64);
+    let low: Vec<i64> = os
+        .iter()
+        .filter(|o| o.customer <= 200)
+        .map(|o| o.amount)
+        .collect();
+    indexed += &rows_result(
+        &["COUNT(*)", "SUM(amount)"],
+        vec![vec![
+            Value::Integer(low.len() as i64),
+            Value::Integer(low.iter().sum()),
+        ]],
+    );
+    let run = rustdb(&["sql", "shop.rdb"], &dir, script.as_bytes());
+    assert_eq!(run.stderr, "");
+    assert!(run.ok);
+    assert_eq!(run.stdout, indexed);
+
+    // The file is sound, its four indexes included.
     let run = rustdb(&["check", "shop.rdb"], &dir, b"");
     assert!(run.ok, "{}", run.stderr);
     assert!(run.stdout.contains("tables:    2"), "{}", run.stdout);

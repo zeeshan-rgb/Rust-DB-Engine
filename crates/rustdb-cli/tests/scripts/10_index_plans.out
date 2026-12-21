@@ -1,0 +1,76 @@
+created table orders
+created table customers
+created index orders_customer
+3 rows affected
+6 rows affected
+Project #0, #2
+  Filter ((#1 = 1) AND (#2 >= 100))
+    IndexScan orders using orders_customer (#1 = 1, #2 >= 100)
+id | amount
+---+-------
+12 |    100
+11 |    150
+(2 rows)
+Project #0, #1, #2, #3
+  Filter ((12 >= #0) AND (#3 = 'x'))
+    IndexScan orders using orders_pkey (#0 <= 12)
+id | customer | amount | note
+---+----------+--------+-----
+10 |        2 |     50 | x
+(1 row)
+Project #0
+  Filter (#1 < 2)
+    IndexScan orders using orders_customer (#1 < 2)
+id
+--
+13
+12
+11
+(3 rows)
+Project #0
+  Filter (#2 = 100)
+    Scan orders
+Project #0
+  Filter ((#0 = 10) OR (#0 = 11))
+    Scan orders
+Project #1
+  Filter (NOT (EXISTS $1))
+    Scan customers
+$1 (correlated: runs per row)
+  Project 1
+    Filter (#1 = outer #0)
+      IndexScan orders using orders_customer (#1 = outer #0)
+name
+----
+cy
+(1 row)
+id
+--
+(0 rows)
+error: invalid input: division by zero: 1 / 0 (line 29)
+Update orders
+  Filter ((#1 = 1) AND (#2 > 20))
+    IndexScan orders using orders_customer (#1 = 1, #2 > 20)
+2 rows affected
+Delete orders
+  Filter (#0 = 10)
+    IndexScan orders using orders_pkey (#0 = 10)
+1 row affected
+id | customer | amount | note
+---+----------+--------+-----
+11 |        1 |   1150 | NULL
+12 |        1 |   1100 | y
+13 |        1 |     20 | z
+14 | NULL     |    500 | x
+15 |        2 | NULL   | y
+(5 rows)
+dropped index orders_customer
+Project #0
+  Filter (#1 = 1)
+    Scan orders
+id
+--
+11
+12
+13
+(3 rows)
