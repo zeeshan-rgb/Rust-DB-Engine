@@ -11,7 +11,7 @@ documentation, approval. A phase starts only after the previous one is approved.
 | 3     | Records and catalog                  | 1         | Done        |
 | 4     | SQL query engine (and 4b)            | 1 (v0.1)  | Done        |
 | 5     | Indexing                             | 2         | Done        |
-| 6     | WAL and crash recovery               | 2         | Not started |
+| 6     | WAL and crash recovery               | 2         | In progress |
 | 7     | Transactions and concurrency         | 2         | Not started |
 | 8     | Query optimization                   | 2 (v0.2)  | Not started |
 | 9     | Server and networking                | 3         | Not started |
@@ -179,6 +179,18 @@ Design: [phase5/INDEX_DESIGN.md](phase5/INDEX_DESIGN.md). New crate: `rustdb-ind
 - [x] Phase approval (owner), 2026-12-22 (built in e990039 and earlier steps, CI green)
 
 Phase 5 complete on 2026-12-22.
+
+## Phase 6 checklist
+
+Design: [phase6/WAL_DESIGN.md](phase6/WAL_DESIGN.md).
+
+- [x] Design note drafted
+- [ ] Decisions D1–D10 approved (owner)
+- [ ] Step 1: file interface, simulated disk, log module
+- [ ] Step 2: `BufferPool` transactions, commit, recovery, checkpoints, format 3, upgrade
+- [ ] Step 3: transactions around statements and `Database` calls; read-only replay
+- [ ] Step 4: crash tests on SQL workloads, killed-process test, benchmark, docs
+- [ ] Phase approval (owner)
 
 ## First real milestone
 
