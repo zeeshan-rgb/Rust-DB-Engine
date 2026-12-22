@@ -12,7 +12,7 @@ documentation, approval. A phase starts only after the previous one is approved.
 | 4     | SQL query engine (and 4b)            | 1 (v0.1)  | Done        |
 | 5     | Indexing                             | 2         | Done        |
 | 6     | WAL and crash recovery               | 2         | Done        |
-| 7     | Transactions and concurrency         | 2         | Not started |
+| 7     | Transactions and concurrency         | 2         | In progress |
 | 8     | Query optimization                   | 2 (v0.2)  | Not started |
 | 9     | Server and networking                | 3         | Not started |
 | 10    | Security                             | 3         | Not started |
@@ -197,6 +197,19 @@ Design: [phase6/WAL_DESIGN.md](phase6/WAL_DESIGN.md).
   (built in e836b91 and earlier steps, CI green)
 
 Phase 6 complete on 2026-12-23.
+
+## Phase 7 checklist
+
+Design: [phase7/TRANSACTIONS_DESIGN.md](phase7/TRANSACTIONS_DESIGN.md). New crate:
+`rustdb-transaction`. No file format change.
+
+- [x] Design note drafted
+- [ ] Decisions D1–D9 approved (owner)
+- [ ] Step 1: statement marks and committed view in `BufferPool` and `Database`
+- [ ] Step 2: `BEGIN`/`COMMIT`/`ROLLBACK`, statement undo, key-move UPDATE, shell
+- [ ] Step 3: `rustdb-transaction`: `Engine`, writer token, busy timeout, sessions
+- [ ] Step 4: crash and killed-process tests, mutation check, benchmark, docs
+- [ ] Phase approval (owner)
 
 ## First real milestone
 
