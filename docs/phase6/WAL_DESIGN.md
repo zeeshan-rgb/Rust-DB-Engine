@@ -1,6 +1,6 @@
 # Phase 6 — WAL and Crash Recovery: Design Note
 
-Status: **draft**, decisions D1–D10 in §12 wait for the owner. Nothing is built yet.
+Status: **approved** by the owner on 2026-12-22: all ten recommendations in §12.
 
 Phase 6 makes RustDB keep its promises across crashes: a statement that has returned
 "OK" is still there after the process is killed, the computer loses power or the
@@ -214,7 +214,7 @@ across simulated crashes.**
 - **Benchmark:** the Phase 5 load and queries again, so the cost of the log and its
   fsyncs is recorded next to the Phase 5 numbers.
 
-## 12. Decisions for the owner
+## 12. Decisions (approved 2026-12-22: all ten, as recommended)
 
 | # | Question | Options | Recommendation |
 |---|----------|---------|----------------|
