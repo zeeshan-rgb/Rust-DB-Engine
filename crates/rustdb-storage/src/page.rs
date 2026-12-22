@@ -162,12 +162,12 @@ impl Page {
     }
 
     /// The Page LSN: LSN of the last logged change to this page (see [`Lsn`]).
-    /// Always 0 until the write-ahead log exists (Phase 6).
+    /// 0 for a page never logged (and in every file of format 1 or 2).
     pub fn lsn(&self) -> Lsn {
         get_u64(&self.bytes[..], OFFSET_LSN)
     }
 
-    /// Sets the Page LSN. Phase 6 calls this when a change is logged.
+    /// Sets the Page LSN. A commit sets it to the LSN of the page's log record.
     pub fn set_lsn(&mut self, lsn: Lsn) {
         put_u64(&mut self.bytes[..], OFFSET_LSN, lsn);
     }

@@ -4,9 +4,9 @@
 //! (Metadata pages, owner = 0). A [`Chain`] says which kind of page and which owner to
 //! expect; every page read is checked against it.
 //!
-//! Every page change goes through the buffer pool's `write` closure. Phase 6 hooks the
-//! write-ahead log in there (see docs/phase3/PHASE3_HARDENING_REPORT.md §WAL); nothing
-//! in this module writes to the file directly.
+//! Every page change goes through the buffer pool's `write` closure, inside the
+//! buffer pool's transaction (Phase 6), so it reaches the write-ahead log at commit;
+//! nothing in this module writes to the file directly.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -71,8 +71,8 @@ impl Chain {
     /// Adds a record after the chain's current last page. Returns its row id and the
     /// chain's last page afterwards (a new page if one was needed).
     ///
-    /// No crash guarantee before Phase 6: the buffer pool writes dirty pages back in
-    /// eviction order, so the steps below can reach the disk in any order.
+    /// The steps below are part of the caller's transaction (Phase 6): a crash keeps
+    /// all of them or none.
     pub fn insert(
         &self,
         pool: &mut BufferPool,
@@ -151,7 +151,7 @@ impl Chain {
             UpdateOutcome::Updated => Ok(Some((rid, last))),
             UpdateOutcome::NotFound => Ok(None),
             UpdateOutcome::NoRoom => {
-                // New copy first, then delete the old one. Not atomic before Phase 6.
+                // New copy first, then delete the old one (one transaction).
                 let (new_rid, new_last) = self.insert(pool, last, rec)?;
                 self.delete(pool, rid)?;
                 Ok(Some((new_rid, new_last)))

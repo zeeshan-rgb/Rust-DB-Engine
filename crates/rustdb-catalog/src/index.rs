@@ -6,9 +6,10 @@
 //! u16, generation u32.
 //!
 //! Every insert, update and delete through [`Database`] keeps every index of the table
-//! up to date, and checks unique indexes before writing anything. Nothing here is
-//! crash-atomic before Phase 6: a crash between a row and its index entry leaves them
-//! out of step; `check_tables` finds it and [`Database::reindex`] repairs it.
+//! up to date, and checks unique indexes before writing anything. A row and its index
+//! entries change in one transaction (Phase 6), so a crash cannot put them out of
+//! step. Files damaged otherwise (or by a crash before format 3) are found by
+//! `check_tables` and repaired by [`Database::reindex`].
 
 use std::path::Path;
 
@@ -294,6 +295,16 @@ impl Database {
         columns: &[&str],
         unique: bool,
     ) -> Result<()> {
+        self.atomic(|db| db.create_index_now(name, table, columns, unique))
+    }
+
+    fn create_index_now(
+        &mut self,
+        name: &str,
+        table: &str,
+        columns: &[&str],
+        unique: bool,
+    ) -> Result<()> {
         let name = normalize_name(name, "index")?;
         if self.catalog.index(&name).is_ok() {
             return Err(Error::InvalidInput(format!("index {name} already exists")));
@@ -406,6 +417,10 @@ impl Database {
     /// Drops an index and frees its pages. A PRIMARY KEY index is dropped only with
     /// its table.
     pub fn drop_index(&mut self, name: &str) -> Result<()> {
+        self.atomic(|db| db.drop_index_now(name))
+    }
+
+    fn drop_index_now(&mut self, name: &str) -> Result<()> {
         let index = self.catalog.index(name)?.clone();
         if index.primary {
             return Err(Error::InvalidInput(format!(
@@ -413,7 +428,7 @@ impl Database {
                 index.name
             )));
         }
-        // Record first, then the pages (not crash-safe before Phase 6).
+        // Record first, then the pages (one transaction).
         self.catalog.remove_index(&mut self.pool, &index.name)?;
         tree(&index).free_all(&mut self.pool)
     }
@@ -431,6 +446,10 @@ impl Database {
     /// the old trees. If the rows break a unique index, it says which rows and
     /// changes nothing.
     pub fn reindex(&mut self, table: &str) -> Result<()> {
+        self.atomic(|db| db.reindex_now(table))
+    }
+
+    fn reindex_now(&mut self, table: &str) -> Result<()> {
         let info = self.catalog.get(table)?.clone();
         let indexes = self.catalog.table_indexes(info.schema.id);
         let mut built: Vec<BTree> = Vec::with_capacity(indexes.len());
@@ -544,7 +563,7 @@ impl Database {
     /// Refuses a file in which a PRIMARY KEY table has no PRIMARY KEY index (only a
     /// format 1 file, before its upgrade, may lack them).
     pub(crate) fn check_primary_indexes(&self) -> Result<()> {
-        if self.pool.header().format_version < FORMAT_VERSION {
+        if self.pool.header().format_version < crate::catalog::FIRST_FORMAT_WITH_INDEXES {
             return Ok(());
         }
         for info in self.catalog.tables() {
@@ -563,10 +582,14 @@ impl Database {
         Ok(())
     }
 
-    /// Converts a file of an older format to the current one (decision D10, design
-    /// §8): checks the whole file, builds every PRIMARY KEY index, and writes the new
-    /// version number into page 0 last. If it stops part way, the file is still the
-    /// old version with some unreachable pages; run it again.
+    /// Converts a file of an older format to the current one (Phase 5 decision D10,
+    /// Phase 6 decision D9): checks the whole file, builds every missing PRIMARY KEY
+    /// index (format 1), writes every page, creates the write-ahead log with a new
+    /// database id, and writes the new version number into page 0 last. If it fails
+    /// with an error, nothing it did reaches the file (each index is built in a
+    /// transaction). The upgrade itself is not logged, so it is not crash safe: if the
+    /// process dies part way, the old file may be left with pages it cannot read;
+    /// restore the backup made before (the command's help says to make one).
     pub fn upgrade(path: impl AsRef<Path>) -> Result<UpgradeReport> {
         let path = path.as_ref();
         let mut pool = BufferPool::open_for_upgrade(path, DEFAULT_CACHE_PAGES)?;
@@ -578,7 +601,7 @@ impl Database {
             )));
         }
         let catalog = Catalog::load(&mut pool)?;
-        let mut db = Database { pool, catalog };
+        let mut db = Database::new(pool, catalog);
         db.check_tables()?;
         let mut report = UpgradeReport {
             from_version,
@@ -591,12 +614,19 @@ impl Database {
             let Some(pk) = info.schema.primary_key() else {
                 continue;
             };
+            if db
+                .catalog
+                .indexes()
+                .any(|i| i.primary && i.table == info.schema.id)
+            {
+                continue; // format 2 has them already
+            }
             let name = primary_key_index_name(&info.schema.name);
-            db.add_index(name, &info, vec![pk], true, true)?;
+            db.atomic(|db| db.add_index(name, &info, vec![pk], true, true))?;
             report.indexes_built += 1;
             report.rows_indexed += db.table_stats(&info.schema.name)?.rows;
         }
-        db.pool.finish_upgrade()?;
+        db.pool.finish_upgrade(&rustdb_storage::OsFs)?;
         db.close()?;
         Ok(report)
     }
@@ -659,6 +689,8 @@ mod tests {
         .unwrap();
         db.create_index("by_email", "people", &["email"], true)
             .unwrap();
+        // The tests damage pages behind the Database API's back, with no transaction.
+        db.pool.set_explicit_transactions(false);
         for i in 0..300 {
             db.insert("people", vec![i.into(), format!("e{i}").into()])
                 .unwrap();
@@ -860,6 +892,7 @@ mod tests {
         let mut file = std::fs::read(&path).unwrap();
         let page = &mut file[..rustdb_common::PAGE_SIZE];
         page[32..36].copy_from_slice(&1u32.to_le_bytes());
+        page[52..68].fill(0); // format 1 has no database id or checkpoint LSN
         page[0..4].fill(0);
         let sum = rustdb_storage::crc32::checksum(page);
         page[0..4].copy_from_slice(&sum.to_le_bytes());

@@ -271,9 +271,17 @@ Types are checked before a statement runs:
 | InvalidInput | Unknown table or column, type error, overflow, division by zero, other misuse |
 | Corrupt | Damaged database file |
 
-INSERT, UPDATE and DELETE compute and check every changed row before writing. A
-statement that fails those checks changes nothing. Before Phase 7 (transactions), a
-failure while writing (for example a disk error) can leave a statement partly applied.
+INSERT, UPDATE and DELETE compute and check every changed row before writing.
+
+**Every statement is a transaction** (Phase 6). A statement that fails for any reason,
+a check, an error found half way (a division by zero in the tenth row) or a disk
+error, changes nothing: its changes are rolled back. When a statement returns, its
+changes are on disk and survive a crash or power loss; a crash while it runs leaves
+none of it. A statement may change at most 16,384 pages (64 MiB); a larger one fails
+with `the statement changes more than 16384 pages (64 MiB), the most one transaction
+may change; split it`. `BEGIN`, `COMMIT` and `ROLLBACK`, to group statements, arrive
+in Phase 7.
+
 A failing statement stops the rest of the input; earlier statements stay done.
 
 An UPDATE that gives a row a PRIMARY KEY value that another row *changed by the same

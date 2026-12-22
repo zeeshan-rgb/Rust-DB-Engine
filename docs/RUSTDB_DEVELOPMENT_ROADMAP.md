@@ -186,10 +186,13 @@ Design: [phase6/WAL_DESIGN.md](phase6/WAL_DESIGN.md).
 
 - [x] Design note drafted
 - [x] Decisions D1–D10 approved (owner), 2026-12-22: all as recommended
-- [ ] Step 1: file interface, simulated disk, log module
-- [ ] Step 2: `BufferPool` transactions, commit, recovery, checkpoints, format 3, upgrade
-- [ ] Step 3: transactions around statements and `Database` calls; read-only replay
-- [ ] Step 4: crash tests on SQL workloads, killed-process test, benchmark, docs
+- [x] Step 1: file interface, simulated disk, log module
+- [x] Step 2: `BufferPool` transactions, commit, recovery, checkpoints, format 3, upgrade
+- [x] Step 3: transactions around statements and `Database` calls; read-only replay
+- [x] Step 4: crash tests on SQL workloads, killed-process test, mutation check (19 of
+  20 caught; the survivor cannot change a result, see the design note §14), benchmark
+  ([phase6/BENCHMARKS.md](phase6/BENCHMARKS.md)), specification and docs. One defect
+  found and fixed on the way (design note §14).
 - [ ] Phase approval (owner)
 
 ## First real milestone

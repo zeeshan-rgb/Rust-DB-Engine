@@ -1,15 +1,19 @@
 //! `Database`: one open database file with its catalog. This is the API the SQL engine
 //! (Phase 4) builds on.
 //!
-//! Nothing here is crash-atomic or transactional before Phases 6 and 7: an operation
-//! that changes several pages (an insert that adds a page, an update that moves a row,
-//! creating, dropping or altering a table) can be cut in half by a crash.
+//! Every method that changes the database is atomic (Phase 6): it runs as one
+//! transaction of the buffer pool, so after a crash either all of its changes are
+//! there or none. A caller can group several calls into one transaction with
+//! [`Database::begin`] and [`Database::commit`]; the SQL executor does that for each
+//! statement. Isolation between users arrives in Phase 7.
 
 use std::collections::HashSet;
 use std::path::Path;
 
 use rustdb_common::{Error, Result};
-use rustdb_storage::{BufferPool, PageType, StorageReport};
+use rustdb_storage::{
+    BufferPool, DatabaseHeader, FileSystem, LogReport, OsFs, PageType, StorageReport,
+};
 
 use crate::catalog::{primary_key_index_name, Catalog, IndexInfo, TableInfo};
 use crate::heap::{Chain, Cursor, RowId};
@@ -23,6 +27,8 @@ pub const DEFAULT_CACHE_PAGES: usize = 256;
 pub struct Database {
     pub(crate) pool: BufferPool,
     pub(crate) catalog: Catalog,
+    /// The catalog as it was when the open transaction began, to restore on rollback.
+    pub(crate) saved_catalog: Option<Catalog>,
 }
 
 /// Space used by one table, counted by walking its pages (not stored anywhere).
@@ -43,9 +49,9 @@ pub struct TablesReport {
     pub rows: u64,
     /// Table and catalog pages reachable from the catalog.
     pub pages_in_use: u32,
-    /// Table, catalog or index pages that nothing reaches. An interrupted operation
-    /// (or a crash before Phase 6) can leave these behind; they do not damage the data
-    /// that is reachable, but their space is not reused.
+    /// Table, catalog or index pages that nothing reaches. REINDEX of a damaged index,
+    /// or a crash in a file before format 3, can leave these behind; they do not
+    /// damage the data that is reachable, but their space is not reused.
     pub unreachable_pages: u32,
     pub indexes: u32,
     pub index_entries: u64,
@@ -58,9 +64,24 @@ impl Database {
     }
 
     pub fn create_with_cache(path: impl AsRef<Path>, cache_pages: usize) -> Result<Database> {
-        let mut pool = BufferPool::create(path, cache_pages)?;
+        Database::create_in(&OsFs, path.as_ref(), cache_pages)
+    }
+
+    /// Creates a database on any file system (the crash tests use a simulated disk).
+    pub fn create_in(fs: &dyn FileSystem, path: &Path, cache_pages: usize) -> Result<Database> {
+        let mut pool = BufferPool::create_in(fs, path, cache_pages)?;
         let catalog = Catalog::load(&mut pool)?;
-        Ok(Database { pool, catalog })
+        Ok(Database::new(pool, catalog))
+    }
+
+    pub(crate) fn new(mut pool: BufferPool, catalog: Catalog) -> Database {
+        // A change outside a transaction is a bug here: make it an error.
+        pool.set_explicit_transactions(true);
+        Database {
+            pool,
+            catalog,
+            saved_catalog: None,
+        }
     }
 
     /// The file format version of the open file.
@@ -74,16 +95,112 @@ impl Database {
     }
 
     pub fn open_with_cache(path: impl AsRef<Path>, cache_pages: usize) -> Result<Database> {
-        let mut pool = BufferPool::open(path, cache_pages)?;
+        Database::open_in(&OsFs, path.as_ref(), cache_pages)
+    }
+
+    /// Opens a database on any file system, recovering it from its log if needed.
+    pub fn open_in(fs: &dyn FileSystem, path: &Path, cache_pages: usize) -> Result<Database> {
+        let mut pool = BufferPool::open_in(fs, path, cache_pages)?;
         let catalog = Catalog::load(&mut pool)?;
-        let db = Database { pool, catalog };
+        let db = Database::new(pool, catalog);
         db.check_primary_indexes()?;
         Ok(db)
+    }
+
+    /// Opens a database without writing anything to it or its log (decision D8):
+    /// committed transactions still in the log are applied in memory only. Files of
+    /// older formats open too. Every change is refused.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Database> {
+        Database::open_read_only_in(&OsFs, path.as_ref(), DEFAULT_CACHE_PAGES)
+    }
+
+    pub fn open_read_only_in(
+        fs: &dyn FileSystem,
+        path: &Path,
+        cache_pages: usize,
+    ) -> Result<Database> {
+        let mut pool = BufferPool::open_read_only_in(fs, path, cache_pages)?;
+        let catalog = Catalog::load(&mut pool)?;
+        let db = Database::new(pool, catalog);
+        db.check_primary_indexes()?;
+        Ok(db)
+    }
+
+    /// Starts a transaction: the changes of every call until [`Database::commit`] are
+    /// kept or lost together. One transaction at a time.
+    pub fn begin(&mut self) -> Result<()> {
+        self.pool.begin()?;
+        self.saved_catalog = Some(self.catalog.clone());
+        Ok(())
+    }
+
+    /// Commits the open transaction: when this returns `Ok`, its changes survive a
+    /// crash. If it fails, the transaction's changes are gone.
+    pub fn commit(&mut self) -> Result<()> {
+        let saved = self.saved_catalog.take();
+        if let Err(e) = self.pool.commit() {
+            if let Some(catalog) = saved {
+                self.catalog = catalog;
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Drops the open transaction's changes, if one is open.
+    pub fn rollback(&mut self) {
+        self.pool.rollback();
+        if let Some(catalog) = self.saved_catalog.take() {
+            self.catalog = catalog;
+        }
+    }
+
+    /// Whether a transaction is open.
+    pub fn in_transaction(&self) -> bool {
+        self.pool.in_transaction()
+    }
+
+    /// Runs `f` inside the open transaction, or as a transaction of its own.
+    pub fn atomic<R>(&mut self, f: impl FnOnce(&mut Database) -> Result<R>) -> Result<R> {
+        if self.pool.in_transaction() {
+            return f(self);
+        }
+        self.begin()?;
+        match f(self) {
+            Ok(r) => {
+                self.commit()?;
+                Ok(r)
+            }
+            Err(e) => {
+                self.rollback();
+                Err(e)
+            }
+        }
+    }
+
+    /// Changes the most pages one transaction may change (default 16,384, 64 MiB).
+    pub fn set_max_transaction_pages(&mut self, pages: usize) {
+        self.pool.set_max_transaction_pages(pages);
+    }
+
+    /// What the log held when the file was opened (transactions replayed, bytes of
+    /// an unfinished transaction ignored).
+    pub fn log_report(&self) -> &LogReport {
+        self.pool.log_report()
+    }
+
+    /// The database header: page count, free list, catalog root, database id.
+    pub fn header(&self) -> &DatabaseHeader {
+        self.pool.header()
     }
 
     /// Creates a table. A table with a PRIMARY KEY also gets its PRIMARY KEY index,
     /// named `<table>_pkey`.
     pub fn create_table(&mut self, name: &str, columns: Vec<Column>) -> Result<TableId> {
+        self.atomic(|db| db.create_table_now(name, columns))
+    }
+
+    fn create_table_now(&mut self, name: &str, columns: Vec<Column>) -> Result<TableId> {
         let has_pk = columns.iter().any(|c| c.primary_key);
         if let (true, Ok(table)) = (has_pk, normalize_name(name, "table")) {
             let pk_name = primary_key_index_name(&table);
@@ -113,6 +230,10 @@ impl Database {
 
     /// Drops a table with its indexes and frees all their pages.
     pub fn drop_table(&mut self, name: &str) -> Result<()> {
+        self.atomic(|db| db.drop_table_now(name))
+    }
+
+    fn drop_table_now(&mut self, name: &str) -> Result<()> {
         let id = self.catalog.get(name)?.schema.id;
         self.drop_indexes_of(id)?;
         self.catalog.drop_table(&mut self.pool, name)
@@ -122,6 +243,10 @@ impl Database {
     /// new rows must give a value (or NULL) for it. NOT NULL and PRIMARY KEY columns
     /// cannot be added yet (they need DEFAULT values, a later phase).
     pub fn add_column(&mut self, table: &str, column: Column) -> Result<()> {
+        self.atomic(|db| db.add_column_now(table, column))
+    }
+
+    fn add_column_now(&mut self, table: &str, column: Column) -> Result<()> {
         self.catalog.add_column(&mut self.pool, table, column)
     }
 
@@ -138,6 +263,10 @@ impl Database {
     /// entry; a unique index (the PRIMARY KEY's among them) refuses a key another row
     /// has, before anything is written.
     pub fn insert(&mut self, table: &str, values: Vec<Value>) -> Result<RowId> {
+        self.atomic(|db| db.insert_now(table, values))
+    }
+
+    fn insert_now(&mut self, table: &str, values: Vec<Value>) -> Result<RowId> {
         let info = self.catalog.get(table)?.clone();
         info.schema.check_row(&values)?;
         let rec = encode_row(&values)?;
@@ -169,6 +298,10 @@ impl Database {
     /// `rid` if the row had to move to another page (decision D2: use the returned id
     /// from now on; `rid` then finds nothing). Returns `None` if there is no such row.
     pub fn update(&mut self, table: &str, rid: RowId, values: Vec<Value>) -> Result<Option<RowId>> {
+        self.atomic(|db| db.update_now(table, rid, values))
+    }
+
+    fn update_now(&mut self, table: &str, rid: RowId, values: Vec<Value>) -> Result<Option<RowId>> {
         let info = self.catalog.get(table)?.clone();
         info.schema.check_row(&values)?;
         let rec = encode_row(&values)?;
@@ -212,6 +345,10 @@ impl Database {
     /// Deletes the row at `rid` and its index entries. Returns `false` if there was no
     /// such row.
     pub fn delete(&mut self, table: &str, rid: RowId) -> Result<bool> {
+        self.atomic(|db| db.delete_now(table, rid))
+    }
+
+    fn delete_now(&mut self, table: &str, rid: RowId) -> Result<bool> {
         let info = self.catalog.get(table)?.clone();
         let chain = Chain::table(info.schema.id);
         let Some(old) = chain.get(&mut self.pool, rid)? else {
@@ -365,7 +502,8 @@ impl Database {
         self.pool.verify()
     }
 
-    /// Writes all changes and closes the file, reporting any error.
+    /// Writes all changes and closes the file, reporting any error. An open
+    /// transaction is rolled back.
     pub fn close(self) -> Result<()> {
         self.pool.close()
     }
@@ -769,8 +907,9 @@ mod tests {
         assert_eq!(report.rows, 400);
         assert_eq!(report.unreachable_pages, 0);
 
-        // A page allocated but never linked (what an interrupted insert leaves) is
-        // counted as unreachable, not as damage.
+        // A page allocated but never linked (what an interrupted insert left before
+        // Phase 6) is counted as unreachable, not as damage.
+        db.pool.set_explicit_transactions(false);
         Chain::table(99).create_page(&mut db.pool).unwrap();
         assert_eq!(db.check_tables().unwrap().unreachable_pages, 1);
 
@@ -793,6 +932,7 @@ mod tests {
             .unwrap();
         let first = db.catalog.get("a").unwrap().first_page;
         // Make the catalog chain run into table a's page.
+        db.pool.set_explicit_transactions(false);
         let root = db.pool.header().catalog_root.unwrap();
         db.pool
             .write(root, |p| {

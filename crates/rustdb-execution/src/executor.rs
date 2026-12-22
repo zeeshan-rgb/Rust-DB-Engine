@@ -796,7 +796,19 @@ fn collect_stored(plan: &Plan, env: &mut Env) -> Result<Vec<(RowId, Row)>> {
 
 /// Runs a bound statement. CREATE DATABASE is not handled here: it makes a new file,
 /// which is the session's job.
+///
+/// A statement that changes the database runs as one transaction (Phase 6 decision
+/// D2): if it fails, or the process dies before it returns, none of its changes stay.
+/// When it returns `Ok`, they survive a crash. Inside a transaction the caller opened
+/// (Phase 7's BEGIN), it joins that transaction instead.
 pub fn execute(statement: &BoundStatement, db: &mut Database) -> Result<StatementResult> {
+    match statement {
+        BoundStatement::Select(_) | BoundStatement::Explain(_) => run_statement(statement, db),
+        _ => db.atomic(|db| run_statement(statement, db)),
+    }
+}
+
+fn run_statement(statement: &BoundStatement, db: &mut Database) -> Result<StatementResult> {
     let env = &mut Env::new(db);
     match statement {
         BoundStatement::CreateDatabase { .. } => Err(Error::InvalidInput(

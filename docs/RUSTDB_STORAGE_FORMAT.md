@@ -1,8 +1,11 @@
-# RustDB Storage Format, version 2
+# RustDB Storage Format, version 3
 
 Status: approved for Phase 2 (2026-12-04); completed by the Phase 2 audit (2026-12-04).
 Version 2 (Phase 5 step 2) adds index pages (§4, type 5) and index records in the
-catalog (§9.3); version 1 files are converted by `rustdb upgrade` (§6).
+catalog (§9.3). Version 3 (Phase 6) adds the write-ahead log (§10), the database id
+and checkpoint LSN in page 0 (§6), and replaces the Phase 2 write order (§8). Files of
+versions 1 and 2 are converted by `rustdb upgrade` (§6). Design of version 3:
+[phase6/WAL_DESIGN.md](phase6/WAL_DESIGN.md).
 Implemented in `crates/rustdb-storage`; design notes in
 [phase2/STORAGE_ENGINE_DESIGN.md](phase2/STORAGE_ENGINE_DESIGN.md).
 
@@ -10,13 +13,13 @@ Implemented in `crates/rustdb-storage`; design notes in
 
 | Rule | Value |
 |------|-------|
-| Files | One database is one file, `<name>.rdb`. |
+| Files | One database is the data file `<name>.rdb` and its write-ahead log `<name>.rdb-wal` (§10). After a clean close the log holds no records, and the data file alone is the whole database. |
 | Page size | 4096 bytes. Page *n* starts at byte `n × 4096`. |
-| File length | Always exactly `page_count × 4096` (see §7 for the one exception on open). |
+| File length | Exactly `page_count × 4096` once recovery (§10.3) has run. Before it, a crash can leave the file shorter, or with a torn last page; recovery rewrites those pages from the log. (Versions 1 and 2: see §8 for the one exception on open.) |
 | Byte order | **Little-endian** for every integer in the file. |
 | Page numbers | Unsigned 32-bit. Page 0 is the database header. Largest page number: `2^32 − 2`, so a file holds at most `2^32 − 1` pages (about 16 TiB). |
 | "No page" | Stored as page number `0`. This is safe because page 0 can never be a free page, a table page or the catalog root. |
-| Locking | While a file is open, RustDB holds an exclusive operating-system lock on it. A second open fails with a `Locked` error. |
+| Locking | While a database is open, RustDB holds an exclusive operating-system lock on the data file and on its log. A second open fails with a `Locked` error. |
 
 ## 2. Page header (every page, 24 bytes)
 
@@ -49,10 +52,10 @@ Page content starts at offset 24 and is 4072 bytes long.
 | Id | Name | Used for | Who writes it |
 |----|------|----------|---------------|
 | 0 | — | Invalid (an all-zero page is never valid) | — |
-| 1 | Header | Page 0 only | Disk manager only |
+| 1 | Header | Page 0 only | Storage engine only (a commit or a checkpoint) |
 | 2 | Metadata | Catalog and other metadata (Phase 3) | Callers, after allocation |
 | 3 | Table | Table rows (Phase 3) | Callers, after allocation |
-| 4 | Free | Pages on the free list | Disk manager only |
+| 4 | Free | Pages on the free list | Storage engine only (freeing a page) |
 | 5 | Index | B+Tree node of an index (Phase 5; layout in [phase5/INDEX_DESIGN.md §5](phase5/INDEX_DESIGN.md)). Known to the code since Phase 5 step 1; written to real files from format version 2 (Phase 5 step 2) | `rustdb-index` |
 | 6–255 | — | Reserved for future versions; rejected | — |
 
@@ -68,9 +71,10 @@ The 8 bytes at offset 16 are the **Page LSN** (log sequence number).
 - **Serialization:** unsigned 64-bit, little-endian, at bytes 16–23. Covered by the checksum.
 - **Value 0** means "no logged change". All pages written by format versions 1 and 2 (no
   write-ahead log) have LSN 0.
-- **Phase 2 validation:** none beyond the checksum; any value is accepted and preserved.
-  Code before Phase 6 never sets it.
-- **Phase 6 rules** (redo-only recovery, approved design):
+- **Set by:** the commit (§10.2). Each page image written to the log gets the LSN of its
+  log record, and the page keeps that LSN in the cache and in the data file. A caller
+  cannot choose it: a commit overwrites any value set before.
+- **Rules** (redo-only recovery, Phase 6):
   1. LSNs start at 1 and strictly increase for the life of the database. They are never
      reused, including after a checkpoint empties the log.
   2. **Write-ahead rule:** a page with Page LSN *L* may be written to the `.rdb` file only
@@ -78,13 +82,14 @@ The 8 bytes at offset 16 are the **Page LSN** (log sequence number).
   3. **Redo test:** during recovery a log record with LSN *r* is applied to a page only if
      `r > Page LSN`, and the page's LSN is then set to *r*. Replaying the same log twice
      therefore changes nothing the second time.
-  4. **Validation on open:** a page whose LSN is greater than the last durable LSN in the
-     log was written before its log record, which breaks rule 2. It is reported as damage.
+  4. **Validation on read:** a page whose LSN is greater than the last LSN the log or
+     the last checkpoint holds was written before its log record, which breaks rule 2.
+     Reading it is a `Corrupt` error. (Not checked in version 1 and 2 files, which have
+     no log.)
 
-Phase 6 will raise the format version to 3 (Phase 5 took version 2 for indexes),
-because an older program would ignore a log that still needs replaying. Version 3
-programs will open version 2 files (all LSNs 0).
-The Page LSN field already exists, so no page needs rewriting for the upgrade.
+Phase 6 raised the format version to 3, because an older program would ignore a log
+that still needs replaying. The upgrade (§6) rewrites no page: version 1 and 2 pages
+already have LSN 0.
 
 ## 6. Page 0: database header
 
@@ -94,12 +99,16 @@ Offsets are file offsets (the content offset is the file offset minus 24).
 |--------|------|------|-------|------|
 | 0–23 | 24 | — | page header | Type 1 (Header), page number 0. |
 | 24 | 8 | bytes | magic | `52 55 53 54 44 42 00 00` (`"RUSTDB\0\0"`). |
-| 32 | 4 | u32 | format version | `2`. A version `1` file is refused by a normal open, with a hint to run `rustdb upgrade FILE`, and nothing is written to it; the upgrade builds the PRIMARY KEY indexes and writes `2` here last. Other versions are rejected as damage. |
+| 32 | 4 | u32 | format version | `3`. A version `1` or `2` file is refused by a normal open, with a hint to run `rustdb upgrade FILE`, and nothing is written to it. The upgrade builds the PRIMARY KEY indexes (from version 1), writes every page, creates the log with a new database id, and writes `3` here last. The read-only tools (`info`, `check`, `tables`) open versions 1 and 2 without changing them. Other versions are rejected as damage. |
 | 36 | 4 | u32 | page size | Must be `4096`. |
 | 40 | 4 | u32 | page count | Pages in the file, including page 0. At least 1. |
 | 44 | 4 | u32 | first free page | Head of the free list; 0 = empty. Must be < page count. |
 | 48 | 4 | u32 | catalog root | First catalog page (Phase 3); 0 = none. Must be < page count. |
-| 52–4095 | 4044 | — | reserved | Must be zero. |
+| 52 | 8 | u64 | database id | Version 3: a random, non-zero number chosen when the database is created or upgraded. The log carries the same number (§10.1); a log with another id is refused. Zero (reserved) in versions 1 and 2. |
+| 60 | 8 | u64 | checkpoint LSN | Version 3: every logged change up to this LSN is in the data file (§10.4). Zero (reserved) in versions 1 and 2. |
+| 68–4095 | 4028 | — | reserved | Must be zero. |
+
+The Page LSN of page 0 (§5) equals its checkpoint LSN.
 
 All header fields and the checksum lie in the first 512 bytes of the file, and the rest
 of page 0 is always zero. A header write torn at a 512-byte sector boundary therefore
@@ -122,30 +131,38 @@ the version; reserved bytes must stay zero until a version gives them a meaning.
 - Every page on the list must have type Free, be inside the file and appear only once.
   Allocation re-checks the type of the page it takes, so a damaged list is reported
   instead of handing out a page that is in use.
-- A page with type Free that is **not** on the list is an *orphan*. An interrupted free
-  or allocation can leave one (§8). Orphans are reported by `verify` and `rustdb check`
-  as a warning, not as damage; they are never handed out. Reclaiming them is left to a
-  later repair command (Phase 11).
+- A page with type Free that is **not** on the list is an *orphan*. In versions 1 and 2
+  an interrupted free or allocation could leave one (§8); in version 3 a free and the
+  header change commit together, so no orphan is made. Orphans are reported by
+  `verify` and `rustdb check` as a warning, not as damage; they are never handed out.
+  Reclaiming them is left to a later repair command (Phase 11).
 - Freed and reused pages are rewritten in full, so no old data survives in them.
 
-## 8. Write order and process crashes
+## 8. Transactions and crashes (version 3)
 
-"Process crash" means the RustDB process stops, but writes it already handed to the
-operating system are kept. Power loss and OS crashes are not covered until Phase 6.
+Every change to the database happens inside a **transaction** of the buffer pool
+(Phase 6). The pages it changes, page 0 included, are private copies until it
+commits; then all of them are written to the log (§10.2) and the log is forced to disk
+(fsync) **before** the commit returns. Only after that do the pages enter the cache,
+from which they reach the data file later: when the cache evicts them, or at a
+checkpoint (§10.4). A transaction that does not commit leaves nothing anywhere.
 
-| Operation | Writes, in order | If stopped between them |
-|-----------|------------------|-------------------------|
-| create | header page, fsync | Empty or short file; `open` rejects it. Create it again. |
-| allocate (reuse) | header (list head moves on), then the new page | The page is an orphan. |
-| allocate (grow) | the new page at the end, then header (count + 1) | One extra page past the end; `open` removes it (below). |
-| free | the Free page, then header (list head = page) | The page is an orphan. |
-| set catalog root | header | Atomic (one page). |
-| buffer pool flush | each changed page, then fsync | Each page is old or new; different pages can disagree. |
+- **What a crash can do:** any crash, a killed process or a power loss, leaves the
+  database as it was after the last transaction whose commit returned, possibly plus
+  the one whose commit was running. Never a part of a transaction.
+- **One transaction** is one SQL statement, or one `Database` call made outside one
+  (Phase 6 decision D1). `BEGIN`/`COMMIT`/`ROLLBACK` arrive in Phase 7.
+- **Size limit:** a transaction changes at most 16,384 pages (64 MiB). One page more is
+  refused (`InvalidInput`) and the transaction rolled back.
+- **Pages in the data file** are only ever written after their log record is durable
+  (write-ahead rule, §5). The data file itself is forced to disk at each checkpoint.
 
-**Extra page on open:** if the file is exactly one page longer than the header says, and
-that page is a complete, valid page with the next page number, it is the result of an
-interrupted growing allocation. Its number was never returned to anyone, so `open`
-removes it (truncates the file) and logs a warning. Any other length mismatch is damage.
+**Versions 1 and 2** had no log; their write order was: allocation by reuse wrote
+page 0 then the page, allocation by growth the new page then page 0, freeing the Free
+page then page 0, each separately, and a stop in between could leave an orphan free
+page (§7) or one extra page past the end. An open of a version 1 or 2 file (by the
+read-only tools or the upgrade) still removes such an extra page when it is a
+complete, valid page with the next page number; any other length mismatch is damage.
 
 ## 9. Table and catalog pages (Phase 3)
 
@@ -270,3 +287,83 @@ then the catalog record; dropping a table deletes the catalog record, then frees
 table's pages. These are changes in the buffer pool. Dirty pages reach the disk in
 eviction order, so **Phase 3 gives no crash guarantee**; the write-ahead log (Phase 6)
 makes these operations atomic.
+
+## 10. Write-ahead log (version 3)
+
+The log is the file `<name>.rdb-wal`, next to the data file. It is created with the
+database (or by the upgrade) and holds the transactions committed since the last
+checkpoint. Byte order is little-endian, as in the data file.
+
+### 10.1 Log header (64 bytes)
+
+| Offset | Size | Type | Field | Rule |
+|--------|------|------|-------|------|
+| 0 | 8 | bytes | magic | `"RUSTWAL\0"`. |
+| 8 | 4 | u32 | log version | `1`. |
+| 12 | 4 | u32 | page size | `4096`. |
+| 16 | 8 | u64 | database id | Must equal page 0's database id (§6), else the log is refused as `Corrupt`: it belongs to another database. |
+| 24 | 8 | u64 | first LSN | LSN of the first record; never 0. Must be at most the data file's checkpoint LSN + 1, else records are missing and the database is refused as `Corrupt`. |
+| 32 | 28 | — | reserved | Must be zero. |
+| 60 | 4 | u32 | checksum | CRC-32 (§3) of bytes 0–59. |
+
+A header that fails any rule is damage; the database does not open.
+
+### 10.2 Records
+
+Records follow the header, one after another:
+
+| Size | Type | Field |
+|------|------|-------|
+| 4 | u32 | record length, all fields included |
+| 1 | u8 | record type |
+| 8 | u64 | LSN: the previous record's plus 1 (the first record's is the header's first LSN) |
+| — | — | body |
+| 4 | u32 | CRC-32 (§3) of everything before it in the record |
+
+| Type | Name | Body | Length |
+|------|------|------|--------|
+| 1 | page image | page number u32, then the whole 4096-byte page with its Page LSN set to this record's LSN and its checksum valid | 4117 |
+| 2 | commit | number of page images in the transaction u32 | 21 |
+
+A commit writes one image of every page the transaction changed (page 0 first if it
+changed, then the others by page number), then a commit record, in one write, then
+forces the log to disk.
+
+### 10.3 Recovery
+
+A normal open reads the log after checking page 0, before anything else reads the
+data file:
+
+1. Records are read in order. Reading stops at the first record that is cut short,
+   has an unknown type, a wrong length, a wrong checksum, an LSN that is not the
+   previous one plus 1, an image whose page fails the page checks (§3) or carries
+   another LSN, or a commit whose count differs from the images before it. A crash in
+   the middle of a commit leaves exactly such a torn tail.
+2. Only transactions whose commit record was read count. Images after the last commit
+   are ignored; `rustdb check` reports how many bytes were ignored.
+3. Of all counted images, the newest of each page is applied: page 0 first (it gives
+   the page count), then every other page whose image LSN is greater than the Page LSN
+   in the data file (§5, redo test). A page past the end of the file, or one that fails
+   the page checks (a torn write), counts as LSN 0.
+4. A checkpoint (§10.4) follows, then the file length is checked (§1).
+
+A crash during recovery is safe: the log is emptied only after the data file is
+synced, and a second recovery repeats the same work.
+
+The read-only tools (`info`, `check`, `tables`) do steps 1 to 3 in memory only and
+write nothing to either file.
+
+### 10.4 Checkpoints
+
+A checkpoint writes every changed page of the cache to the data file, writes page 0
+with the checkpoint LSN set to the last logged LSN, forces the data file to disk, and
+only then empties the log: its header is rewritten with first LSN = checkpoint LSN + 1,
+the records are cut off, and the log is forced to disk. It runs after a commit that
+leaves the log larger than 16 MiB, at close, and after recovery.
+
+A copy of a cleanly closed database needs only the data file: a missing log is
+created empty on the next open. If the lost log held committed transactions, their
+changes that were only in the log are gone without a trace; pages that had already
+reached the data file are newer than the new log, and reading them is reported as
+damage (§5). Copy both files while the database is open.
+

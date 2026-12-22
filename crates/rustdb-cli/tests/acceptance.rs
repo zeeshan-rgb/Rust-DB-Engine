@@ -560,3 +560,96 @@ fn help_lists_the_sql_command() {
     assert!(run.ok);
     assert!(run.stdout.contains("sql [FILE]"), "{}", run.stdout);
 }
+
+/// Phase 6 acceptance: a real `rustdb` process is killed while it runs statements
+/// (no clean exit, no checkpoint). The file must check clean afterwards, hold every
+/// statement whose result was printed, and hold whole statements only: each one
+/// inserts 20 rows, so the row count is a multiple of 20 with no gaps.
+#[test]
+fn a_killed_process_loses_no_finished_statement() {
+    use std::io::{BufRead, BufReader};
+
+    const ROWS: i64 = 20;
+    let dir = temp_dir("killed");
+    let setup = "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL, s TEXT);\n\
+                 CREATE INDEX t_v ON t (v);\n";
+    let run = rustdb(&["sql", "kill.rdb"], &dir, setup.as_bytes());
+    assert!(run.ok, "{}", run.stderr);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rustdb"))
+        .args(["sql", "kill.rdb"])
+        .current_dir(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let writer = std::thread::spawn(move || {
+        for batch in 0..2000i64 {
+            let values: Vec<String> = (1..=ROWS)
+                .map(|n| {
+                    let id = batch * ROWS + n;
+                    format!("({id}, {}, '{}')", id % 97, "k".repeat(150))
+                })
+                .collect();
+            let sql = format!("INSERT INTO t VALUES {};\n", values.join(", "));
+            if stdin.write_all(sql.as_bytes()).is_err() {
+                return; // the process was killed
+            }
+        }
+    });
+    // Kill it once 40 statements have printed their result, while it is working.
+    let mut printed = 0;
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    while printed < 40 {
+        let line = lines.next().expect("the process ended early").unwrap();
+        if line.contains("rows affected") {
+            printed += 1;
+        }
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let _ = writer.join();
+
+    let check = rustdb(&["check", "kill.rdb"], &dir, b"");
+    assert!(check.ok, "check failed: {}{}", check.stdout, check.stderr);
+    assert!(check.stdout.contains("kill.rdb: OK"), "{}", check.stdout);
+    // The kill left the statements in the log only (no checkpoint ran); check reads
+    // them in memory and says so.
+    assert!(
+        check.stdout.contains("committed transactions"),
+        "{}",
+        check.stdout
+    );
+    println!("{}", check.stdout);
+    let run = rustdb(
+        &["sql", "kill.rdb"],
+        &dir,
+        b"SELECT COUNT(*), MIN(id), MAX(id) FROM t;\n",
+    );
+    assert!(run.ok, "{}", run.stderr);
+    let numbers: Vec<i64> = run
+        .stdout
+        .lines()
+        .find(|l| l.contains('|') && l.chars().any(|c| c.is_ascii_digit()))
+        .unwrap_or_else(|| panic!("no result row in {}", run.stdout))
+        .split('|')
+        .filter_map(|cell| cell.trim().parse().ok())
+        .collect();
+    let (count, min, max) = (numbers[0], numbers[1], numbers[2]);
+    assert!(
+        count >= 40 * ROWS,
+        "{count} rows, but 40 statements finished"
+    );
+    assert_eq!(count % ROWS, 0, "a statement was cut in half: {count} rows");
+    assert_eq!((min, max), (1, count), "rows are missing in between");
+    // After the normal open replayed the log, a second check finds nothing to replay.
+    let check = rustdb(&["check", "kill.rdb"], &dir, b"");
+    assert!(
+        check.ok && !check.stdout.contains("log:"),
+        "{}",
+        check.stdout
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

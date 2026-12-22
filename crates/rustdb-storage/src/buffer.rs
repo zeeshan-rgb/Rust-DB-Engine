@@ -1,17 +1,37 @@
-//! Buffer pool: keeps recently used pages in memory and writes changed pages back.
+//! Buffer pool: keeps recently used pages in memory, and runs transactions (Phase 6).
 //!
 //! Pages are used through closures (`read` / `write`) so no reference into the cache
 //! can outlive a call. That lets the pool evict any page between calls without
 //! "pinning". Pinning arrives when the pool is shared between threads (Phase 7).
+//!
+//! **Transactions** (Phase 6 design note §3). Every change happens inside one: the
+//! changed pages, and page 0, are private copies until [`BufferPool::commit`] writes
+//! them to the write-ahead log and forces it to disk; only then do they enter the
+//! cache. The cache therefore holds only committed pages, and whatever it writes to
+//! the data file, whenever it evicts a page, has already been logged (no steal, the
+//! write-ahead rule). [`BufferPool::rollback`] drops the copies. A change made with
+//! no transaction open is a transaction of its own, unless
+//! [`BufferPool::set_explicit_transactions`] says that is a mistake.
+//!
+//! **Recovery** runs when the file is opened: the committed transactions of the log
+//! are written into the data file, then a checkpoint empties the log.
 
 use std::collections::HashMap;
 use std::path::Path;
 
-use rustdb_common::{debug, warn, Error, Result};
+use rustdb_common::{debug, warn, Error, Result, FORMAT_VERSION};
 
-use crate::disk::{DiskManager, StorageReport};
-use crate::header::DatabaseHeader;
-use crate::page::{Page, PageId, PageType};
+use crate::bytes::put_u32;
+use crate::disk::{next_free, next_page_id, DiskManager, StorageReport, NEXT_FREE_AT};
+use crate::fs::{FileSystem, OsFs};
+use crate::header::{new_database_id, DatabaseHeader};
+use crate::page::{Lsn, Page, PageId, PageType};
+use crate::wal::{wal_path, Recovered, Wal};
+
+/// The most pages one transaction may change (decision D5): 64 MiB.
+pub const DEFAULT_MAX_TRANSACTION_PAGES: usize = 16_384;
+/// A commit that leaves the log larger than this is followed by a checkpoint (D6).
+pub const CHECKPOINT_LOG_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Counters for tests and, later, monitoring.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -22,8 +42,38 @@ pub struct BufferStats {
     pub misses: u64,
     /// Page removed from memory to make room.
     pub evictions: u64,
-    /// Changed page written to disk.
+    /// Changed page written to the data file.
     pub writes: u64,
+    /// Transactions that changed something and committed.
+    pub commits: u64,
+    /// Checkpoints: the cache written to the data file and the log emptied.
+    pub checkpoints: u64,
+}
+
+/// What the log held when the file was opened.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LogReport {
+    /// Committed transactions found: replayed by a normal open, applied in memory
+    /// only by a read-only one.
+    pub transactions: u64,
+    /// Page images in them.
+    pub page_images: u64,
+    /// Pages whose newest image was newer than the page in the data file.
+    pub pages_replayed: u64,
+    /// Bytes after the last commit record (an unfinished transaction or a torn tail).
+    pub ignored_bytes: u64,
+    /// Why reading the log stopped early, if it did.
+    pub stopped_because: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// The data file and its log, read and written.
+    Normal,
+    /// Nothing is written; the log is applied in memory (decision D8).
+    ReadOnly,
+    /// A format 1 or 2 file being converted: no log yet.
+    Upgrade,
 }
 
 struct Frame {
@@ -32,9 +82,18 @@ struct Frame {
     last_used: u64,
 }
 
-/// In-memory page cache in front of a [`DiskManager`].
+struct Transaction {
+    /// Private copies of the pages this transaction changed.
+    pages: HashMap<PageId, Page>,
+    /// Its copy of page 0.
+    header: DatabaseHeader,
+}
+
+/// In-memory page cache in front of a [`DiskManager`], with transactions and a log.
 pub struct BufferPool {
     disk: DiskManager,
+    wal: Option<Wal>,
+    mode: Mode,
     capacity: usize,
     frames: Vec<Frame>,
     /// Which frame holds which page.
@@ -42,132 +101,521 @@ pub struct BufferPool {
     /// Increases on every page access; used to find the least recently used page.
     clock: u64,
     stats: BufferStats,
+    txn: Option<Transaction>,
+    explicit_only: bool,
+    /// Page 0 changed since the last checkpoint.
+    header_dirty: bool,
+    /// Read-only mode: the log's newest page images, used instead of the file's.
+    overlay: HashMap<PageId, Page>,
+    /// The highest LSN the log (or the last checkpoint) holds. A page with a higher
+    /// Page LSN holds a change that was never logged.
+    durable_lsn: Lsn,
+    /// Set when a commit failed half way: the pool refuses all work until reopened.
+    broken: Option<String>,
+    max_txn_pages: usize,
+    checkpoint_bytes: u64,
+    log_report: LogReport,
 }
 
 impl BufferPool {
-    /// Wraps an open disk manager. `capacity` is the number of pages kept in memory.
-    pub fn new(disk: DiskManager, capacity: usize) -> Result<BufferPool> {
-        if capacity == 0 {
-            return Err(Error::InvalidInput(
-                "buffer pool capacity must be at least 1".into(),
-            ));
-        }
-        Ok(BufferPool {
+    fn new(disk: DiskManager, wal: Option<Wal>, mode: Mode, capacity: usize) -> BufferPool {
+        BufferPool {
             disk,
+            wal,
+            mode,
             capacity,
             frames: Vec::with_capacity(capacity),
             index: HashMap::with_capacity(capacity),
             clock: 0,
             stats: BufferStats::default(),
-        })
+            txn: None,
+            explicit_only: false,
+            header_dirty: false,
+            overlay: HashMap::new(),
+            durable_lsn: 0,
+            broken: None,
+            max_txn_pages: DEFAULT_MAX_TRANSACTION_PAGES,
+            checkpoint_bytes: CHECKPOINT_LOG_BYTES,
+            log_report: LogReport::default(),
+        }
     }
 
-    /// Creates a new database file and a pool for it.
+    fn check_capacity(capacity: usize) -> Result<()> {
+        if capacity == 0 {
+            return Err(Error::InvalidInput(
+                "buffer pool capacity must be at least 1".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Creates a database file and its log. `capacity` is the number of pages kept in
+    /// memory.
     pub fn create(path: impl AsRef<Path>, capacity: usize) -> Result<BufferPool> {
-        BufferPool::new(DiskManager::create(path)?, capacity)
+        BufferPool::create_in(&OsFs, path.as_ref(), capacity)
     }
 
-    /// Opens an existing database file and a pool for it.
+    pub fn create_in(fs: &dyn FileSystem, path: &Path, capacity: usize) -> Result<BufferPool> {
+        BufferPool::check_capacity(capacity)?;
+        let disk = DiskManager::create_in(fs, path)?;
+        let wal = Wal::create(fs, &wal_path(path), disk.header().database_id, 1)?;
+        Ok(BufferPool::new(disk, Some(wal), Mode::Normal, capacity))
+    }
+
+    /// Opens a database file, replaying its log if a crash left committed
+    /// transactions in it.
     pub fn open(path: impl AsRef<Path>, capacity: usize) -> Result<BufferPool> {
-        BufferPool::new(DiskManager::open(path)?, capacity)
+        BufferPool::open_in(&OsFs, path.as_ref(), capacity)
     }
 
-    /// Opens a file of the current format or an older one that can be upgraded
-    /// (see [`DiskManager::open_for_upgrade`]).
+    pub fn open_in(fs: &dyn FileSystem, path: &Path, capacity: usize) -> Result<BufferPool> {
+        BufferPool::check_capacity(capacity)?;
+        let disk = DiskManager::open_in(fs, path)?;
+        let header = *disk.header();
+        let log = wal_path(path);
+        let (wal, recovered) = if fs.exists(&log) {
+            Wal::open(fs, &log, header.database_id)?
+        } else {
+            // A copy of a cleanly closed database needs no log (design note D7). Had
+            // the lost log held changes, pages newer than it would show it (below).
+            warn!("{} is missing; starting an empty log", log.display());
+            let wal = Wal::create(fs, &log, header.database_id, header.checkpoint_lsn + 1)?;
+            let recovered = Recovered {
+                last_lsn: header.checkpoint_lsn,
+                ..Recovered::default()
+            };
+            (wal, recovered)
+        };
+        check_log_start(&log, wal.first_lsn(), &header)?;
+        let mut pool = BufferPool::new(disk, Some(wal), Mode::Normal, capacity);
+        pool.recover(recovered)?;
+        Ok(pool)
+    }
+
+    /// Opens a file without writing to it or to its log (decision D8). Committed
+    /// transactions in the log are applied in memory only. Files of older formats are
+    /// read too, so the tools can show them.
+    pub fn open_read_only(path: impl AsRef<Path>, capacity: usize) -> Result<BufferPool> {
+        BufferPool::open_read_only_in(&OsFs, path.as_ref(), capacity)
+    }
+
+    pub fn open_read_only_in(
+        fs: &dyn FileSystem,
+        path: &Path,
+        capacity: usize,
+    ) -> Result<BufferPool> {
+        BufferPool::check_capacity(capacity)?;
+        let disk = DiskManager::open_any_version(fs, path)?;
+        let header = *disk.header();
+        let mut pool = BufferPool::new(disk, None, Mode::ReadOnly, capacity);
+        if header.format_version >= 3 {
+            let log = wal_path(path);
+            let (first_lsn, recovered) = Wal::read(fs, &log, header.database_id)?;
+            if first_lsn != 0 {
+                check_log_start(&log, first_lsn, &header)?;
+            }
+            pool.durable_lsn = recovered.last_lsn.max(header.checkpoint_lsn);
+            pool.log_report = report_of(&recovered);
+            let mut images = recovered.images;
+            if let Some(page0) = images.remove(&PageId::HEADER) {
+                if page0.lsn() > pool.disk.header_lsn() {
+                    pool.disk.set_header(DatabaseHeader::from_page(&page0)?);
+                }
+            }
+            for (id, image) in images {
+                let on_disk = pool.disk.read_page_for_recovery(id)?;
+                if image.lsn() > on_disk.map_or(0, |p| p.lsn()) {
+                    pool.overlay.insert(id, image);
+                }
+            }
+            pool.log_report.pages_replayed = pool.overlay.len() as u64;
+        }
+        Ok(pool)
+    }
+
+    /// Opens a file of the current format or an older one, for `rustdb upgrade`. There
+    /// is no log until [`BufferPool::finish_upgrade`] makes one; transactions commit
+    /// into the cache without being logged, so the upgrade is not crash safe (back the
+    /// file up first, as the upgrade's help says).
     pub fn open_for_upgrade(path: impl AsRef<Path>, capacity: usize) -> Result<BufferPool> {
-        BufferPool::new(DiskManager::open_for_upgrade(path)?, capacity)
+        BufferPool::open_for_upgrade_in(&OsFs, path.as_ref(), capacity)
     }
 
-    /// The last step of an upgrade: writes every changed page, then the current
-    /// format version into page 0.
-    pub fn finish_upgrade(&mut self) -> Result<()> {
+    pub fn open_for_upgrade_in(
+        fs: &dyn FileSystem,
+        path: &Path,
+        capacity: usize,
+    ) -> Result<BufferPool> {
+        BufferPool::check_capacity(capacity)?;
+        let disk = DiskManager::open_any_version(fs, path)?;
+        let mut pool = BufferPool::new(disk, None, Mode::Upgrade, capacity);
+        pool.max_txn_pages = usize::MAX;
+        Ok(pool)
+    }
+
+    /// The last step of an upgrade: writes every page, creates the log with a new
+    /// database id, and only then writes the current format version into page 0.
+    pub fn finish_upgrade(&mut self, fs: &dyn FileSystem) -> Result<()> {
+        if self.mode != Mode::Upgrade {
+            return Err(Error::InvalidInput("not opened for an upgrade".into()));
+        }
         self.flush()?;
-        self.disk.set_current_format_version()
+        let id = new_database_id();
+        let wal = Wal::create(fs, &wal_path(self.disk.path()), id, 1)?;
+        let mut header = *self.disk.header();
+        header.format_version = FORMAT_VERSION;
+        header.database_id = id;
+        header.checkpoint_lsn = 0;
+        self.disk.set_header(header);
+        self.disk.write_header(0)?;
+        self.disk.sync()?;
+        self.wal = Some(wal);
+        self.mode = Mode::Normal;
+        self.max_txn_pages = DEFAULT_MAX_TRANSACTION_PAGES;
+        Ok(())
     }
 
-    /// Runs `f` with read access to a data page.
+    /// Writes the log's committed transactions into the data file, then checkpoints.
+    fn recover(&mut self, recovered: Recovered) -> Result<()> {
+        let checkpoint = self.disk.header().checkpoint_lsn;
+        self.durable_lsn = recovered.last_lsn.max(checkpoint);
+        self.log_report = report_of(&recovered);
+        // Nothing to do only if the log is empty and continues right after the
+        // checkpoint. A crash in the middle of a checkpoint can leave an empty log
+        // that still starts at an older LSN: the checkpoint below restarts it after
+        // the data file's, so no LSN is ever used twice (format §5, rule 1).
+        let log_current = self
+            .wal
+            .as_ref()
+            .is_none_or(|w| w.is_empty() && w.first_lsn() == checkpoint + 1);
+        if recovered.images.is_empty() && recovered.ignored_bytes == 0 && log_current {
+            return self.disk.check_length();
+        }
+        let mut images = recovered.images;
+        // Page 0 first: it says how many pages the file has.
+        if let Some(page0) = images.remove(&PageId::HEADER) {
+            if page0.lsn() > self.disk.header_lsn() {
+                self.disk.set_header(DatabaseHeader::from_page(&page0)?);
+            }
+        }
+        for (id, mut image) in images {
+            let on_disk = self.disk.read_page_for_recovery(id)?;
+            // The redo test (format §5): replaying twice changes nothing.
+            if image.lsn() > on_disk.map_or(0, |p| p.lsn()) {
+                self.disk.write_page(&mut image)?;
+                self.log_report.pages_replayed += 1;
+            }
+        }
+        debug!(
+            "recovered {} transactions, {} pages",
+            self.log_report.transactions, self.log_report.pages_replayed
+        );
+        self.header_dirty = true;
+        self.checkpoint()?;
+        self.disk.check_length()
+    }
+
+    /// Starts a transaction. There is at most one at a time (one writer).
+    pub fn begin(&mut self) -> Result<()> {
+        self.usable()?;
+        if self.mode == Mode::ReadOnly {
+            return Err(Error::InvalidInput(format!(
+                "{} is open read-only",
+                self.disk.path().display()
+            )));
+        }
+        if self.txn.is_some() {
+            return Err(Error::InvalidInput("a transaction is already open".into()));
+        }
+        self.txn = Some(Transaction {
+            pages: HashMap::new(),
+            header: *self.disk.header(),
+        });
+        Ok(())
+    }
+
+    /// Whether a transaction is open.
+    pub fn in_transaction(&self) -> bool {
+        self.txn.is_some()
+    }
+
+    /// Commits the open transaction: logs its pages and forces the log to disk, then
+    /// puts them in the cache. After this returns the changes survive any crash. If it
+    /// fails, the transaction is gone; if the failure came after the log was written,
+    /// the pool refuses further work until the database is opened again, which
+    /// recovers the transaction from the log if it reached the disk.
+    pub fn commit(&mut self) -> Result<()> {
+        self.usable()?;
+        let Some(txn) = self.txn.take() else {
+            return Err(Error::InvalidInput("no transaction is open".into()));
+        };
+        let header_changed = txn.header != *self.disk.header();
+        if txn.pages.is_empty() && !header_changed {
+            return Ok(());
+        }
+        let mut pages: Vec<Page> = txn.pages.into_values().collect();
+        pages.sort_by_key(Page::id);
+        if header_changed {
+            pages.insert(0, txn.header.to_page());
+        }
+        if let Some(wal) = self.wal.as_mut() {
+            if let Err(e) = wal.append(&mut pages) {
+                self.broken = Some(format!("the log could not be written ({e})"));
+                return Err(e);
+            }
+            self.durable_lsn = wal.last_lsn();
+        }
+        self.stats.commits += 1;
+        for page in pages {
+            if page.id() == PageId::HEADER {
+                self.disk.set_header(txn.header);
+                self.header_dirty = true;
+            } else if let Err(e) = self.install(page) {
+                self.broken = Some(format!("a committed page could not be cached ({e})"));
+                return Err(e);
+            }
+        }
+        if self
+            .wal
+            .as_ref()
+            .is_some_and(|w| w.size() > self.checkpoint_bytes)
+        {
+            self.checkpoint()?;
+        }
+        Ok(())
+    }
+
+    /// Drops the open transaction's changes, if one is open.
+    pub fn rollback(&mut self) {
+        self.txn = None;
+    }
+
+    /// With `true`, a change made with no transaction open is refused instead of
+    /// becoming a transaction of its own. `Database` sets this, so that a change it
+    /// forgot to put in a transaction shows up as an error.
+    pub fn set_explicit_transactions(&mut self, on: bool) {
+        self.explicit_only = on;
+    }
+
+    /// Changes the most pages one transaction may change (default 16,384).
+    pub fn set_max_transaction_pages(&mut self, pages: usize) {
+        self.max_txn_pages = pages.max(1);
+    }
+
+    /// Changes the log size after which a commit checkpoints (default 16 MiB).
+    pub fn set_checkpoint_bytes(&mut self, bytes: u64) {
+        self.checkpoint_bytes = bytes;
+    }
+
+    /// Runs `f` inside the open transaction, or inside one of its own.
+    fn mutate<R>(&mut self, f: impl FnOnce(&mut BufferPool) -> Result<R>) -> Result<R> {
+        self.usable()?;
+        if self.txn.is_some() {
+            return f(self);
+        }
+        if self.explicit_only {
+            return Err(Error::InvalidInput(
+                "no transaction is open: changes must be made inside one".into(),
+            ));
+        }
+        self.begin()?;
+        match f(self) {
+            Ok(r) => {
+                self.commit()?;
+                Ok(r)
+            }
+            Err(e) => {
+                self.rollback();
+                Err(e)
+            }
+        }
+    }
+
+    /// Runs `f` with read access to a data page, as the open transaction sees it.
     ///
-    /// Page 0 is refused (use [`BufferPool::header`]): the disk manager updates it on
-    /// every allocation, so a cached copy would go out of date. Free pages are refused
-    /// because reading one is always a bug in the caller (use after free).
+    /// Page 0 is refused (use [`BufferPool::header`]). Free pages are refused because
+    /// reading one is always a bug in the caller (use after free).
     pub fn read<R>(&mut self, id: PageId, f: impl FnOnce(&Page) -> R) -> Result<R> {
+        self.usable()?;
         if id == PageId::HEADER {
             return Err(Error::InvalidInput(
                 "page 0 is the database header; use BufferPool::header()".into(),
             ));
         }
-        let slot = self.fetch(id)?;
-        Ok(f(&self.frames[slot].page))
-    }
-
-    /// The current database header (always up to date, never cached separately).
-    pub fn header(&self) -> &DatabaseHeader {
-        self.disk.header()
-    }
-
-    /// Runs `f` with write access to a page and marks it changed.
-    pub fn write<R>(&mut self, id: PageId, f: impl FnOnce(&mut Page) -> R) -> Result<R> {
-        if id == PageId::HEADER {
-            return Err(Error::InvalidInput(
-                "page 0 is the database header and cannot be written directly".into(),
-            ));
+        if let Some(page) = self.txn.as_ref().and_then(|t| t.pages.get(&id)) {
+            refuse_free(page)?;
+            return Ok(f(page));
         }
         let slot = self.fetch(id)?;
-        let frame = &mut self.frames[slot];
-        frame.dirty = true;
-        Ok(f(&mut frame.page))
+        let page = &self.frames[slot].page;
+        refuse_free(page)?;
+        Ok(f(page))
     }
 
-    /// Allocates a new zeroed page and returns its number.
-    ///
-    /// Room in the cache is made *before* the page is allocated on disk, so a failed
-    /// eviction cannot leave an allocated page whose number the caller never received.
+    /// The current database header: the open transaction's, else the last committed.
+    pub fn header(&self) -> &DatabaseHeader {
+        match &self.txn {
+            Some(t) => &t.header,
+            None => self.disk.header(),
+        }
+    }
+
+    /// Runs `f` with write access to a page, in the open transaction.
+    pub fn write<R>(&mut self, id: PageId, f: impl FnOnce(&mut Page) -> R) -> Result<R> {
+        self.mutate(|pool| {
+            if id == PageId::HEADER {
+                return Err(Error::InvalidInput(
+                    "page 0 is the database header and cannot be written directly".into(),
+                ));
+            }
+            let page = pool.stage(id)?;
+            Ok(f(page))
+        })
+    }
+
+    /// Allocates a zeroed page, reusing a free page if there is one and growing the
+    /// file otherwise, and returns its number.
     pub fn allocate(&mut self, page_type: PageType) -> Result<PageId> {
-        self.make_room()?;
-        let page = self.disk.allocate_page(page_type)?;
-        let id = page.id();
-        // Defensive: a reused page number must not have an older frame in the cache.
-        self.remove_frame(id);
-        self.clock += 1;
-        self.place(page);
-        Ok(id)
+        if matches!(page_type, PageType::Header | PageType::Free) {
+            return Err(Error::InvalidInput(format!(
+                "cannot allocate a page of type {page_type:?}"
+            )));
+        }
+        self.mutate(|pool| {
+            let mut header = *pool.header();
+            let id = match header.first_free {
+                Some(free_id) => {
+                    let free = pool.current(free_id)?;
+                    if free.page_type() != PageType::Free {
+                        return Err(Error::Corrupt(format!(
+                            "free list points to page {free_id}, which has type {:?}",
+                            free.page_type()
+                        )));
+                    }
+                    header.first_free = next_free(&free, header.page_count)?;
+                    free_id
+                }
+                None => {
+                    let id = next_page_id(header.page_count)?;
+                    header.page_count += 1;
+                    id
+                }
+            };
+            pool.put(Page::new(id, page_type))?;
+            pool.txn_mut().header = header;
+            debug!("allocated page {id} as {page_type:?}");
+            Ok(id)
+        })
     }
 
-    /// Frees a page. Any cached copy is dropped without being written.
+    /// Frees a page: it goes on the free list and is handed out again later.
     pub fn free(&mut self, id: PageId) -> Result<()> {
-        self.remove_frame(id);
-        self.disk.free_page(id)
+        self.mutate(|pool| {
+            if id == PageId::HEADER {
+                return Err(Error::InvalidInput("page 0 cannot be freed".into()));
+            }
+            pool.check_exists(id)?;
+            if pool.current(id)?.page_type() == PageType::Free {
+                return Err(Error::InvalidInput(format!("page {id} is already free")));
+            }
+            let mut header = *pool.header();
+            let mut page = Page::new(id, PageType::Free);
+            put_u32(
+                page.content_mut(),
+                NEXT_FREE_AT,
+                header.first_free.map_or(0, |p| p.0),
+            );
+            pool.put(page)?;
+            header.first_free = Some(id);
+            pool.txn_mut().header = header;
+            debug!("freed page {id}");
+            Ok(())
+        })
     }
 
-    /// Writes every changed page to disk and forces it onto the disk (fsync).
+    pub fn catalog_root(&self) -> Option<PageId> {
+        self.header().catalog_root
+    }
+
+    /// Records where the table catalog starts. The page must be an allocated data
+    /// page.
+    pub fn set_catalog_root(&mut self, root: Option<PageId>) -> Result<()> {
+        self.mutate(|pool| {
+            if let Some(id) = root {
+                if id == PageId::HEADER {
+                    return Err(Error::InvalidInput("catalog root cannot be page 0".into()));
+                }
+                pool.check_exists(id)?;
+                if pool.current(id)?.page_type() == PageType::Free {
+                    return Err(Error::InvalidInput(format!(
+                        "catalog root cannot be page {id}, which is free"
+                    )));
+                }
+            }
+            pool.txn_mut().header.catalog_root = root;
+            Ok(())
+        })
+    }
+
+    /// A checkpoint: writes every changed page and page 0 to the data file, forces it
+    /// to disk, then empties the log. Refused while a transaction is open. A read-only
+    /// pool has nothing to write.
     ///
     /// If a write fails, pages already written are marked clean and the rest stay
     /// changed in memory, so calling `flush` again retries only what is missing.
     pub fn flush(&mut self) -> Result<()> {
-        for frame in self.frames.iter_mut().filter(|f| f.dirty) {
-            self.disk.write_page(&mut frame.page)?;
-            frame.dirty = false;
-            self.stats.writes += 1;
+        self.usable()?;
+        if self.txn.is_some() {
+            return Err(Error::InvalidInput(
+                "cannot write the cache to the file while a transaction is open".into(),
+            ));
         }
-        self.disk.sync()
+        if self.mode == Mode::ReadOnly {
+            return Ok(());
+        }
+        self.checkpoint()
     }
 
-    /// Flushes and closes the database. Prefer this to dropping the pool, because
-    /// errors during the final flush can only be reported here.
+    fn checkpoint(&mut self) -> Result<()> {
+        for slot in 0..self.frames.len() {
+            if self.frames[slot].dirty {
+                self.write_back(slot)?;
+            }
+        }
+        let log_has_records = self.wal.as_ref().is_some_and(|w| !w.is_empty());
+        if self.header_dirty || log_has_records {
+            let mut header = *self.disk.header();
+            if self.wal.is_some() {
+                header.checkpoint_lsn = self.durable_lsn;
+            }
+            self.disk.set_header(header);
+            self.disk.write_header(self.durable_lsn)?;
+            self.header_dirty = false;
+        }
+        self.disk.sync()?;
+        let next = self.durable_lsn + 1;
+        if let Some(wal) = self.wal.as_mut() {
+            if !wal.is_empty() || wal.first_lsn() != next {
+                wal.reset(next)?;
+            }
+        }
+        self.stats.checkpoints += 1;
+        Ok(())
+    }
+
+    /// Checkpoints and closes the database. An open transaction is rolled back.
+    /// Prefer this to dropping the pool, because errors can only be reported here.
     pub fn close(mut self) -> Result<()> {
-        self.flush()
-    }
-
-    pub fn catalog_root(&self) -> Option<PageId> {
-        self.disk.header().catalog_root
-    }
-
-    pub fn set_catalog_root(&mut self, root: Option<PageId>) -> Result<()> {
-        self.disk.set_catalog_root(root)
+        self.txn = None;
+        if self.mode == Mode::ReadOnly {
+            return Ok(());
+        }
+        self.usable()?;
+        self.checkpoint()
     }
 
     pub fn page_count(&self) -> u32 {
-        self.disk.page_count()
+        self.header().page_count
     }
 
     pub fn capacity(&self) -> usize {
@@ -183,13 +631,181 @@ impl BufferPool {
         self.stats
     }
 
-    /// Flushes, then checks every page on disk.
-    pub fn verify(&mut self) -> Result<StorageReport> {
-        self.flush()?;
-        self.disk.verify()
+    /// The database file's path.
+    pub fn path(&self) -> &Path {
+        self.disk.path()
     }
 
-    /// Returns the frame holding `id`, reading it from disk if needed.
+    /// Whether the pool was opened read-only.
+    pub fn is_read_only(&self) -> bool {
+        self.mode == Mode::ReadOnly
+    }
+
+    /// What the log held when the file was opened.
+    pub fn log_report(&self) -> &LogReport {
+        &self.log_report
+    }
+
+    /// Checks every page: checkpoints first (unless read-only), then reads each page
+    /// as the database sees it and walks the free list.
+    pub fn verify(&mut self) -> Result<StorageReport> {
+        self.flush()?;
+        let header = *self.header();
+        let mut pages_by_type = HashMap::new();
+        let mut marked_free = Vec::new();
+        for n in 0..header.page_count {
+            let id = PageId(n);
+            let page_type = if id == PageId::HEADER {
+                self.disk.read_page(id)?.page_type()
+            } else {
+                self.peek(id)?.page_type()
+            };
+            if page_type == PageType::Free {
+                marked_free.push(id);
+            }
+            *pages_by_type.entry(page_type).or_insert(0) += 1;
+        }
+
+        let mut on_list = std::collections::HashSet::new();
+        let mut current = header.first_free;
+        while let Some(id) = current {
+            if !on_list.insert(id) {
+                return Err(Error::Corrupt(format!(
+                    "free list reaches page {id} twice (the list loops)"
+                )));
+            }
+            let page = self.peek(id)?;
+            if page.page_type() != PageType::Free {
+                return Err(Error::Corrupt(format!(
+                    "free list contains page {id}, which has type {:?}",
+                    page.page_type()
+                )));
+            }
+            current = next_free(&page, header.page_count)?;
+        }
+
+        if let Some(root) = header.catalog_root {
+            if marked_free.contains(&root) {
+                return Err(Error::Corrupt(format!(
+                    "catalog root is page {root}, which is free"
+                )));
+            }
+        }
+        let orphaned_free_pages: Vec<PageId> = marked_free
+            .into_iter()
+            .filter(|id| !on_list.contains(id))
+            .collect();
+        if !orphaned_free_pages.is_empty() {
+            warn!(
+                "{} free pages are not on the free list: {orphaned_free_pages:?}",
+                orphaned_free_pages.len()
+            );
+        }
+        Ok(StorageReport {
+            page_count: header.page_count,
+            pages_by_type,
+            free_list_length: on_list.len() as u32,
+            orphaned_free_pages,
+        })
+    }
+
+    fn usable(&self) -> Result<()> {
+        match &self.broken {
+            None => Ok(()),
+            Some(why) => Err(Error::Io(std::io::Error::other(format!(
+                "{why}; close the database and open it again to recover"
+            )))),
+        }
+    }
+
+    fn txn_mut(&mut self) -> &mut Transaction {
+        self.txn.as_mut().expect("called inside a transaction")
+    }
+
+    fn check_exists(&self, id: PageId) -> Result<()> {
+        let count = self.header().page_count;
+        if id.0 >= count {
+            return Err(Error::InvalidInput(format!(
+                "page {id} does not exist (the file has {count} pages)"
+            )));
+        }
+        Ok(())
+    }
+
+    /// A copy of a page as the open transaction sees it (free pages included).
+    fn current(&mut self, id: PageId) -> Result<Page> {
+        if let Some(page) = self.txn.as_ref().and_then(|t| t.pages.get(&id)) {
+            return Ok(page.clone());
+        }
+        let slot = self.fetch(id)?;
+        Ok(self.frames[slot].page.clone())
+    }
+
+    /// The transaction's copy of a data page, made on first use.
+    fn stage(&mut self, id: PageId) -> Result<&mut Page> {
+        if !self.txn_mut().pages.contains_key(&id) {
+            let page = self.current(id)?;
+            refuse_free(&page)?;
+            self.put(page)?;
+        }
+        let page = self.txn_mut().pages.get_mut(&id).expect("just staged");
+        refuse_free(page)?;
+        Ok(page)
+    }
+
+    /// Puts a page into the transaction, counting it against the size limit.
+    fn put(&mut self, page: Page) -> Result<()> {
+        let limit = self.max_txn_pages;
+        let txn = self.txn_mut();
+        if !txn.pages.contains_key(&page.id()) && txn.pages.len() >= limit {
+            return Err(Error::InvalidInput(format!(
+                "the statement changes more than {limit} pages ({} MiB), the most one \
+                 transaction may change; split it",
+                limit * rustdb_common::PAGE_SIZE / (1024 * 1024)
+            )));
+        }
+        txn.pages.insert(page.id(), page);
+        Ok(())
+    }
+
+    /// Puts a committed page into the cache as changed.
+    fn install(&mut self, page: Page) -> Result<()> {
+        self.remove_frame(page.id());
+        self.make_room()?;
+        self.clock += 1;
+        let slot = self.place(page);
+        self.frames[slot].dirty = true;
+        Ok(())
+    }
+
+    /// A page as the database sees it, without caching it (for `verify`).
+    fn peek(&mut self, id: PageId) -> Result<Page> {
+        if let Some(&slot) = self.index.get(&id) {
+            return Ok(self.frames[slot].page.clone());
+        }
+        self.load(id)
+    }
+
+    /// Reads a committed page from the read-only overlay or the file.
+    fn load(&mut self, id: PageId) -> Result<Page> {
+        if let Some(page) = self.overlay.get(&id) {
+            return Ok(page.clone());
+        }
+        let page = self.disk.read_page(id)?;
+        // Formats 1 and 2 had no log, so their Page LSNs mean nothing (they are 0).
+        let logged_format = self.disk.header().format_version >= 3;
+        if logged_format && page.lsn() > self.durable_lsn {
+            return Err(Error::Corrupt(format!(
+                "page {id} has LSN {}, but the log and the last checkpoint end at LSN {}: \
+                 the file holds a change the log never had",
+                page.lsn(),
+                self.durable_lsn
+            )));
+        }
+        Ok(page)
+    }
+
+    /// Returns the frame holding committed page `id`, reading it if needed.
     fn fetch(&mut self, id: PageId) -> Result<usize> {
         self.clock += 1;
         if let Some(&slot) = self.index.get(&id) {
@@ -198,14 +814,27 @@ impl BufferPool {
             return Ok(slot);
         }
         self.stats.misses += 1;
-        let page = self.disk.read_page(id)?;
-        if page.page_type() == PageType::Free {
-            return Err(Error::InvalidInput(format!(
-                "page {id} is free; allocate it before using it"
-            )));
-        }
+        let page = self.load(id)?;
         self.make_room()?;
         Ok(self.place(page))
+    }
+
+    /// Writes a changed frame to the data file, checking the write-ahead rule first.
+    fn write_back(&mut self, slot: usize) -> Result<()> {
+        let durable = self.durable_lsn;
+        let frame = &mut self.frames[slot];
+        if frame.page.lsn() > durable {
+            return Err(Error::Corrupt(format!(
+                "internal error: page {} (LSN {}) would reach the file before the log \
+                 holds it (log ends at LSN {durable})",
+                frame.page.id(),
+                frame.page.lsn()
+            )));
+        }
+        self.disk.write_page(&mut frame.page)?;
+        frame.dirty = false;
+        self.stats.writes += 1;
+        Ok(())
     }
 
     /// If the cache is full, evicts the least recently used page, writing it first if
@@ -215,14 +844,11 @@ impl BufferPool {
             return Ok(());
         }
         let victim = self.least_recently_used();
-        let old = &mut self.frames[victim];
-        if old.dirty {
-            self.disk.write_page(&mut old.page)?;
-            old.dirty = false;
-            self.stats.writes += 1;
+        if self.frames[victim].dirty {
+            self.write_back(victim)?;
         }
-        debug!("evicting page {}", old.page.id());
-        let id = old.page.id();
+        let id = self.frames[victim].page.id();
+        debug!("evicting page {id}");
         self.remove_frame(id);
         self.stats.evictions += 1;
         Ok(())
@@ -251,10 +877,11 @@ impl BufferPool {
         }
     }
 
-    /// Test-only: access to the disk manager, for fault injection.
+    /// Test-only: the process dies here. Nothing more is written, and the files are
+    /// closed (unlike `mem::forget`, which would keep the lock of a real file).
     #[cfg(test)]
-    pub(crate) fn disk_mut(&mut self) -> &mut DiskManager {
-        &mut self.disk
+    pub(crate) fn die(mut self) {
+        self.broken = Some("the process died".into());
     }
 
     /// Test-only: checks that the cache's internal tables agree with each other.
@@ -270,10 +897,14 @@ impl BufferPool {
             );
         }
         for frame in &self.frames {
-            let t = frame.page.page_type();
             assert!(
-                t != PageType::Free && t != PageType::Header,
-                "page {} of type {t:?} is cached",
+                frame.page.page_type() != PageType::Header,
+                "page {} of type Header is cached",
+                frame.page.id()
+            );
+            assert!(
+                frame.page.lsn() <= self.durable_lsn,
+                "page {} holds a change the log does not",
                 frame.page.id()
             );
         }
@@ -291,10 +922,17 @@ impl BufferPool {
 
 impl Drop for BufferPool {
     fn drop(&mut self) {
-        if self.frames.iter().any(|f| f.dirty) {
-            if let Err(e) = self.flush() {
+        self.txn = None;
+        if self.broken.is_some() || self.mode == Mode::ReadOnly {
+            return;
+        }
+        let needed = self.header_dirty
+            || self.frames.iter().any(|f| f.dirty)
+            || self.wal.as_ref().is_some_and(|w| !w.is_empty());
+        if needed {
+            if let Err(e) = self.checkpoint() {
                 warn!(
-                    "could not flush {} on drop: {e}",
+                    "could not checkpoint {} on drop: {e}",
                     self.disk.path().display()
                 );
             }
@@ -302,10 +940,55 @@ impl Drop for BufferPool {
     }
 }
 
+fn refuse_free(page: &Page) -> Result<()> {
+    if page.page_type() == PageType::Free {
+        return Err(Error::InvalidInput(format!(
+            "page {} is free; allocate it before using it",
+            page.id()
+        )));
+    }
+    Ok(())
+}
+
+/// A log must start right after the data file's checkpoint, or earlier (a crash
+/// between a checkpoint's two steps leaves records the file already holds).
+fn check_log_start(log: &Path, first_lsn: Lsn, header: &DatabaseHeader) -> Result<()> {
+    if first_lsn > header.checkpoint_lsn + 1 {
+        return Err(Error::Corrupt(format!(
+            "log {} starts at LSN {first_lsn}, but the data file holds changes only up to \
+             LSN {}: the records in between are missing",
+            log.display(),
+            header.checkpoint_lsn
+        )));
+    }
+    Ok(())
+}
+
+fn report_of(recovered: &Recovered) -> LogReport {
+    LogReport {
+        transactions: recovered.transactions,
+        page_images: recovered.page_images,
+        pages_replayed: 0,
+        ignored_bytes: recovered.ignored_bytes,
+        stopped_because: recovered.stopped_because.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs::{Crash, MemFs};
     use crate::testutil::TempDir;
+
+    const DB: &str = "a.rdb";
+
+    fn mem_pool(fs: &MemFs, capacity: usize) -> BufferPool {
+        BufferPool::create_in(fs, Path::new(DB), capacity).unwrap()
+    }
+
+    fn reopen(fs: &MemFs, capacity: usize) -> BufferPool {
+        BufferPool::open_in(fs, Path::new(DB), capacity).unwrap()
+    }
 
     fn write_tag(pool: &mut BufferPool, id: PageId, tag: u8) {
         pool.write(id, |p| p.content_mut()[0] = tag).unwrap();
@@ -317,55 +1000,197 @@ mod tests {
 
     #[test]
     fn zero_capacity_is_rejected() {
-        let dir = TempDir::new();
-        assert!(BufferPool::create(dir.file("a.rdb"), 0).is_err());
-    }
-
-    // ---- Added in the Phase 2 audit ----
-
-    #[test]
-    fn zero_capacity_is_rejected_on_open_too() {
-        let dir = TempDir::new();
-        let path = dir.file("a.rdb");
-        BufferPool::create(&path, 1).unwrap().close().unwrap();
-        let err = BufferPool::open(&path, 0).err().unwrap();
+        let fs = MemFs::new();
+        assert!(BufferPool::create_in(&fs, Path::new(DB), 0).is_err());
+        mem_pool(&fs, 1).close().unwrap();
+        let err = BufferPool::open_in(&fs, Path::new(DB), 0).err().unwrap();
         assert!(matches!(err, Error::InvalidInput(_)), "{err}");
     }
 
     #[test]
     fn header_is_read_through_header_not_cached() {
-        let dir = TempDir::new();
-        let mut pool = BufferPool::create(dir.file("a.rdb"), 4).unwrap();
+        let fs = MemFs::new();
+        let mut pool = mem_pool(&fs, 4);
         assert!(pool.read(PageId::HEADER, |_| ()).is_err());
+        assert!(pool.write(PageId::HEADER, |_| ()).is_err());
         assert_eq!(pool.header().page_count, 1);
         pool.allocate(PageType::Table).unwrap();
-        assert_eq!(
-            pool.header().page_count,
-            2,
-            "header is current after allocate"
-        );
+        assert_eq!(pool.header().page_count, 2, "current after allocate");
     }
 
     #[test]
     fn freed_page_cannot_be_read_or_written() {
-        let dir = TempDir::new();
-        let mut pool = BufferPool::create(dir.file("a.rdb"), 4).unwrap();
+        let fs = MemFs::new();
+        let mut pool = mem_pool(&fs, 4);
         let a = pool.allocate(PageType::Table).unwrap();
+        write_tag(&mut pool, a, 5);
         pool.free(a).unwrap();
         assert!(matches!(pool.read(a, |_| ()), Err(Error::InvalidInput(_))));
         assert!(matches!(pool.write(a, |_| ()), Err(Error::InvalidInput(_))));
+        assert!(pool
+            .free(a)
+            .unwrap_err()
+            .to_string()
+            .contains("already free"));
         pool.check_consistency();
-        assert_eq!(pool.cached_pages(), 0, "free page was not cached");
         // The free list is intact: the page is handed out again, empty.
         assert_eq!(pool.allocate(PageType::Table).unwrap(), a);
         assert_eq!(read_tag(&mut pool, a), 0);
-        pool.check_consistency();
+        let report = pool.verify().unwrap();
+        assert_eq!(report.free_list_length, 0);
+    }
+
+    #[test]
+    fn a_transaction_sees_its_changes_and_a_rollback_forgets_them() {
+        let fs = MemFs::new();
+        let mut pool = mem_pool(&fs, 4);
+        let a = pool.allocate(PageType::Table).unwrap();
+        write_tag(&mut pool, a, 1);
+        pool.begin().unwrap();
+        write_tag(&mut pool, a, 2);
+        let b = pool.allocate(PageType::Table).unwrap();
+        pool.set_catalog_root(Some(b)).unwrap();
+        assert_eq!(read_tag(&mut pool, a), 2);
+        assert_eq!(pool.page_count(), 3);
+        pool.rollback();
+        assert_eq!(read_tag(&mut pool, a), 1);
+        assert_eq!(pool.page_count(), 2);
+        assert_eq!(pool.catalog_root(), None);
+        assert!(pool.read(b, |_| ()).is_err(), "b was never allocated");
+        // Nothing was logged for the rolled-back transaction.
+        let commits = pool.stats().commits;
+        pool.begin().unwrap();
+        pool.commit().unwrap();
+        assert_eq!(
+            pool.stats().commits,
+            commits,
+            "an empty commit logs nothing"
+        );
+    }
+
+    #[test]
+    fn transactions_do_not_nest_and_need_beginning() {
+        let fs = MemFs::new();
+        let mut pool = mem_pool(&fs, 4);
+        pool.begin().unwrap();
+        assert!(pool
+            .begin()
+            .unwrap_err()
+            .to_string()
+            .contains("already open"));
+        assert!(pool
+            .flush()
+            .unwrap_err()
+            .to_string()
+            .contains("transaction is open"));
+        pool.commit().unwrap();
+        assert!(pool
+            .commit()
+            .unwrap_err()
+            .to_string()
+            .contains("no transaction"));
+        pool.set_explicit_transactions(true);
+        let err = pool.allocate(PageType::Table).unwrap_err();
+        assert!(err.to_string().contains("must be made inside one"), "{err}");
+        pool.begin().unwrap();
+        pool.allocate(PageType::Table).unwrap();
+        pool.commit().unwrap();
+    }
+
+    #[test]
+    fn a_committed_transaction_survives_power_loss() {
+        let fs = MemFs::new();
+        let mut pool = mem_pool(&fs, 4);
+        pool.begin().unwrap();
+        let a = pool.allocate(PageType::Table).unwrap();
+        let b = pool.allocate(PageType::Index).unwrap();
+        write_tag(&mut pool, a, 7);
+        write_tag(&mut pool, b, 8);
+        pool.set_catalog_root(Some(a)).unwrap();
+        pool.commit().unwrap();
+        // Only the log was forced to disk; the data file still has page 0 alone.
+        assert_eq!(fs.read(DB).unwrap().len(), rustdb_common::PAGE_SIZE);
+        std::mem::forget(pool); // the process dies: no drop, no checkpoint
+        fs.crash(Crash::LoseAll);
+
+        let mut pool = reopen(&fs, 4);
+        let log = pool.log_report().clone();
+        assert_eq!((log.transactions, log.page_images), (1, 3));
+        assert_eq!(log.pages_replayed, 2);
+        assert_eq!(read_tag(&mut pool, a), 7);
+        assert_eq!(read_tag(&mut pool, b), 8);
+        assert_eq!(pool.catalog_root(), Some(a));
+        pool.verify().unwrap();
+        // Recovery checkpointed: the log is empty and the next open replays nothing.
+        drop(pool);
+        let pool = reopen(&fs, 4);
+        assert_eq!(pool.log_report().transactions, 0);
+    }
+
+    #[test]
+    fn an_uncommitted_transaction_leaves_no_trace() {
+        let fs = MemFs::new();
+        let mut pool = mem_pool(&fs, 1);
+        let a = pool.allocate(PageType::Table).unwrap();
+        write_tag(&mut pool, a, 1);
+        pool.flush().unwrap();
+        let before = fs.read(DB).unwrap();
+        pool.begin().unwrap();
+        write_tag(&mut pool, a, 2);
+        for _ in 0..10 {
+            let p = pool.allocate(PageType::Table).unwrap();
+            write_tag(&mut pool, p, 9);
+        }
+        // The cache holds one page, but no staged page was evicted to the file.
+        assert_eq!(fs.read(DB).unwrap(), before);
+        std::mem::forget(pool);
+        fs.crash(Crash::KeepAll);
+        let mut pool = reopen(&fs, 1);
+        assert_eq!(read_tag(&mut pool, a), 1);
+        assert_eq!(pool.page_count(), 2);
+    }
+
+    #[test]
+    fn a_transaction_larger_than_the_limit_is_refused_and_changes_nothing() {
+        let fs = MemFs::new();
+        let mut pool = mem_pool(&fs, 8);
+        let pages: Vec<PageId> = (0..4)
+            .map(|_| pool.allocate(PageType::Table).unwrap())
+            .collect();
+        pool.set_max_transaction_pages(3);
+        pool.begin().unwrap();
+        for &p in &pages[..3] {
+            write_tag(&mut pool, p, 1);
+        }
+        write_tag(&mut pool, pages[0], 2); // the same page again does not count
+        let err = pool.write(pages[3], |_| ()).unwrap_err();
+        assert!(err.to_string().contains("more than 3 pages"), "{err}");
+        pool.rollback();
+        assert!(pages.iter().all(|&p| read_tag(&mut pool, p) == 0));
+        // As a transaction of its own, the failed change rolls itself back.
+        assert!(pool.allocate(PageType::Table).is_ok());
+    }
+
+    #[test]
+    fn a_large_log_triggers_a_checkpoint() {
+        let fs = MemFs::new();
+        let mut pool = mem_pool(&fs, 4);
+        pool.set_checkpoint_bytes(3 * 4200);
+        let a = pool.allocate(PageType::Table).unwrap();
+        for tag in 0..10 {
+            write_tag(&mut pool, a, tag);
+        }
+        assert!(pool.stats().checkpoints >= 3, "{:?}", pool.stats());
+        assert!(pool.wal.as_ref().unwrap().size() <= 3 * 4200);
+        std::mem::forget(pool);
+        fs.crash(Crash::LoseAll);
+        assert_eq!(read_tag(&mut reopen(&fs, 4), a), 9);
     }
 
     #[test]
     fn flush_writes_each_changed_page_once() {
-        let dir = TempDir::new();
-        let mut pool = BufferPool::create(dir.file("a.rdb"), 8).unwrap();
+        let fs = MemFs::new();
+        let mut pool = mem_pool(&fs, 8);
         let ids: Vec<_> = (0..3)
             .map(|_| pool.allocate(PageType::Table).unwrap())
             .collect();
@@ -383,23 +1208,21 @@ mod tests {
 
     #[test]
     fn failed_flush_keeps_changes_and_can_be_retried() {
-        let dir = TempDir::new();
-        let path = dir.file("a.rdb");
-        let mut pool = BufferPool::create(&path, 8).unwrap();
+        let fs = MemFs::new();
+        let mut pool = mem_pool(&fs, 8);
         let ids: Vec<_> = (0..3)
             .map(|_| pool.allocate(PageType::Table).unwrap())
             .collect();
         for id in &ids {
             write_tag(&mut pool, *id, 0x55);
         }
-        pool.disk.inject_fault(1, false); // first page write succeeds, the rest fail
+        fs.fail_after(1); // the first page write succeeds, the rest fail
         assert!(pool.flush().is_err());
         assert_eq!(pool.frames.iter().filter(|f| f.dirty).count(), 2);
-        pool.disk.clear_fault();
+        fs.fail_never();
         pool.flush().unwrap();
         pool.close().unwrap();
-
-        let mut pool = BufferPool::open(&path, 8).unwrap();
+        let mut pool = reopen(&fs, 8);
         for id in &ids {
             assert_eq!(read_tag(&mut pool, *id), 0x55);
         }
@@ -407,49 +1230,317 @@ mod tests {
 
     #[test]
     fn close_reports_write_errors() {
-        let dir = TempDir::new();
-        let mut pool = BufferPool::create(dir.file("a.rdb"), 4).unwrap();
+        let fs = MemFs::new();
+        let mut pool = mem_pool(&fs, 4);
         let a = pool.allocate(PageType::Table).unwrap();
         write_tag(&mut pool, a, 1);
-        pool.disk.inject_fault(0, false);
+        fs.fail_after(0);
         let err = pool.close().unwrap_err();
         assert!(err.to_string().contains("simulated crash"), "{err}");
     }
 
     #[test]
     fn failed_eviction_leaves_cache_unchanged() {
-        let dir = TempDir::new();
-        let path = dir.file("a.rdb");
-        let mut pool = BufferPool::create(&path, 1).unwrap();
+        let fs = MemFs::new();
+        let mut pool = mem_pool(&fs, 1);
         let a = pool.allocate(PageType::Table).unwrap();
-        let b = pool.allocate(PageType::Table).unwrap(); // a evicted (clean)
+        let b = pool.allocate(PageType::Table).unwrap(); // a evicted
         write_tag(&mut pool, b, 9); // b cached and dirty
 
-        pool.disk.inject_fault(0, false);
+        fs.fail_after(0);
         assert!(pool.read(a, |_| ()).is_err(), "evicting dirty b fails");
         pool.check_consistency();
         assert_eq!(pool.cached_pages(), 1);
         assert!(pool.frames[0].dirty && pool.frames[0].page.id() == b);
 
-        pool.disk.clear_fault();
+        fs.fail_never();
         assert_eq!(read_tag(&mut pool, a), 0);
         pool.close().unwrap();
-        let mut pool = BufferPool::open(&path, 1).unwrap();
+        let mut pool = reopen(&fs, 1);
         assert_eq!(read_tag(&mut pool, b), 9, "b's change was not lost");
     }
 
     #[test]
-    fn failed_eviction_during_allocate_allocates_nothing() {
-        let dir = TempDir::new();
-        let mut pool = BufferPool::create(dir.file("a.rdb"), 1).unwrap();
+    fn a_failure_after_the_log_write_stops_the_pool_and_reopening_recovers() {
+        let fs = MemFs::new();
+        let mut pool = mem_pool(&fs, 1);
         let a = pool.allocate(PageType::Table).unwrap();
         write_tag(&mut pool, a, 3);
-        pool.disk.inject_fault(0, false);
+        pool.begin().unwrap();
+        let b = pool.allocate(PageType::Table).unwrap();
+        write_tag(&mut pool, b, 4);
+        // Log write and sync succeed; evicting dirty page a to make room fails.
+        fs.fail_after(2);
+        let err = pool.commit().unwrap_err();
+        assert!(err.to_string().contains("simulated crash"), "{err}");
+        fs.fail_never();
+        let err = pool.read(a, |_| ()).unwrap_err();
+        assert!(err.to_string().contains("open it again"), "{err}");
+        drop(pool); // a stopped pool does not checkpoint
+        let mut pool = reopen(&fs, 1);
+        assert_eq!(read_tag(&mut pool, a), 3);
+        assert_eq!(
+            read_tag(&mut pool, b),
+            4,
+            "the committed transaction is back"
+        );
+    }
+
+    #[test]
+    fn a_page_newer_than_the_log_is_damage() {
+        let fs = MemFs::new();
+        let mut pool = mem_pool(&fs, 4);
+        let a = pool.allocate(PageType::Table).unwrap();
+        pool.close().unwrap();
+        let mut disk = DiskManager::open_in(&fs, Path::new(DB)).unwrap();
+        let mut page = disk.read_page(a).unwrap();
+        page.set_lsn(1000);
+        disk.write_page(&mut page).unwrap();
+        drop(disk);
+        let mut pool = reopen(&fs, 4);
+        let err = pool.read(a, |_| ()).unwrap_err();
+        assert!(
+            err.to_string().contains("a change the log never had"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn the_log_must_belong_to_the_file_and_start_after_its_checkpoint() {
+        let fs = MemFs::new();
+        let mut pool = mem_pool(&fs, 4);
+        let a = pool.allocate(PageType::Table).unwrap();
+        write_tag(&mut pool, a, 1);
+        pool.close().unwrap();
+        let log = wal_path(Path::new(DB));
+        let good = fs.read(&log).unwrap();
+
+        // A cleanly closed database opens without its log, and makes a new one.
+        fs.remove(&log);
+        assert_eq!(read_tag(&mut reopen(&fs, 4), a), 1);
+        // Another database's log is refused.
+        let other = MemFs::new();
+        mem_pool(&other, 4).close().unwrap();
+        fs.write(&log, other.read(&log).unwrap());
+        let err = BufferPool::open_in(&fs, Path::new(DB), 4).err().unwrap();
+        assert!(err.to_string().contains("another database"), "{err}");
+        // A log that starts after records the file lacks.
+        let mut gap = good.clone();
+        gap[24..32].copy_from_slice(&99u64.to_le_bytes());
+        let crc = crate::crc32::checksum(&gap[..60]);
+        gap[60..64].copy_from_slice(&crc.to_le_bytes());
+        fs.write(&log, gap);
+        let err = BufferPool::open_in(&fs, Path::new(DB), 4).err().unwrap();
+        assert!(
+            err.to_string().contains("records in between are missing"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn an_empty_log_left_behind_by_a_checkpoint_does_not_reuse_lsns() {
+        // A checkpoint empties the log by rewriting its header and cutting it short.
+        // A crash can keep the cut and lose the header: an empty log whose first LSN
+        // is older than the data file's checkpoint. New commits must still get LSNs
+        // after the checkpoint, or recovery would skip them as older than the pages.
+        let fs = MemFs::new();
+        let mut pool = mem_pool(&fs, 4);
+        let a = pool.allocate(PageType::Table).unwrap();
+        for tag in 1..=5 {
+            write_tag(&mut pool, a, tag);
+        }
+        pool.close().unwrap();
+        let log = wal_path(Path::new(DB));
+        let mut stale = fs.read(&log).unwrap();
+        assert_eq!(stale.len(), 64, "the checkpoint emptied the log");
+        stale[24..32].copy_from_slice(&1u64.to_le_bytes()); // the old first LSN
+        let crc = crate::crc32::checksum(&stale[..60]);
+        stale[60..64].copy_from_slice(&crc.to_le_bytes());
+        fs.write(&log, stale);
+
+        let mut pool = reopen(&fs, 4);
+        let checkpoint = pool.header().checkpoint_lsn;
+        assert!(checkpoint > 5);
+        write_tag(&mut pool, a, 6);
+        assert!(pool.read(a, |p| p.lsn()).unwrap() > checkpoint);
+        pool.die();
+        fs.crash(Crash::LoseAll);
+        let mut pool = reopen(&fs, 4);
+        assert_eq!(read_tag(&mut pool, a), 6, "the committed change was lost");
+        pool.verify().unwrap();
+    }
+
+    #[test]
+    fn read_only_opening_applies_the_log_in_memory_and_writes_nothing() {
+        let fs = MemFs::new();
+        let mut pool = mem_pool(&fs, 4);
+        let a = pool.allocate(PageType::Table).unwrap();
+        write_tag(&mut pool, a, 1);
+        pool.flush().unwrap();
+        write_tag(&mut pool, a, 2);
+        let b = pool.allocate(PageType::Table).unwrap();
+        std::mem::forget(pool);
+        fs.crash(Crash::LoseAll);
+        let log = wal_path(Path::new(DB));
+        let (data, log_bytes) = (fs.read(DB).unwrap(), fs.read(&log).unwrap());
+
+        let mut pool = BufferPool::open_read_only_in(&fs, Path::new(DB), 4).unwrap();
+        assert!(pool.is_read_only());
+        assert_eq!(pool.log_report().transactions, 2);
+        assert_eq!(read_tag(&mut pool, a), 2);
+        assert_eq!(pool.page_count(), 3);
+        assert_eq!(read_tag(&mut pool, b), 0);
+        assert_eq!(pool.verify().unwrap().page_count, 3);
+        assert!(pool.begin().unwrap_err().to_string().contains("read-only"));
+        assert!(pool.write(a, |_| ()).is_err());
+        pool.close().unwrap();
+        assert_eq!(fs.read(DB).unwrap(), data);
+        assert_eq!(fs.read(&log).unwrap(), log_bytes);
+        // A normal open then replays the same.
+        assert_eq!(read_tag(&mut reopen(&fs, 4), a), 2);
+    }
+
+    #[test]
+    fn an_upgrade_adds_the_log_and_the_id_last() {
+        let fs = MemFs::new();
+        let mut pool = mem_pool(&fs, 4);
+        let a = pool.allocate(PageType::Table).unwrap();
+        write_tag(&mut pool, a, 6);
+        pool.close().unwrap();
+        // Turn it into a format 2 file: version 2, no id, no log, no page LSNs.
+        let mut disk = DiskManager::open_in(&fs, Path::new(DB)).unwrap();
+        let mut page = disk.read_page(a).unwrap();
+        page.set_lsn(0);
+        disk.write_page(&mut page).unwrap();
+        let mut header = *disk.header();
+        header.format_version = 2;
+        header.database_id = 0;
+        header.checkpoint_lsn = 0;
+        disk.set_header(header);
+        disk.write_header(0).unwrap();
+        drop(disk);
+        fs.remove(wal_path(Path::new(DB)));
+        let err = BufferPool::open_in(&fs, Path::new(DB), 4).err().unwrap();
+        assert!(err.to_string().contains("rustdb upgrade"), "{err}");
+
+        let mut pool = BufferPool::open_for_upgrade_in(&fs, Path::new(DB), 4).unwrap();
+        let b = pool.allocate(PageType::Table).unwrap(); // not logged: no log yet
+        write_tag(&mut pool, b, 7);
+        pool.finish_upgrade(&fs).unwrap();
+        assert_ne!(pool.header().database_id, 0);
+        write_tag(&mut pool, b, 8); // logged now
+        std::mem::forget(pool);
+        fs.crash(Crash::LoseAll);
+        let mut pool = reopen(&fs, 4);
+        assert_eq!(pool.header().format_version, FORMAT_VERSION);
+        assert_eq!((read_tag(&mut pool, a), read_tag(&mut pool, b)), (6, 8));
+    }
+
+    /// Writes damage around the pool, as a bug or a bad disk could.
+    fn damage(fs: &MemFs, pages: u32, f: impl FnOnce(&mut DiskManager)) {
+        let mut pool = mem_pool(fs, 8);
+        for _ in 0..pages {
+            pool.allocate(PageType::Table).unwrap();
+        }
+        pool.close().unwrap();
+        let mut disk = DiskManager::open_in(fs, Path::new(DB)).unwrap();
+        f(&mut disk);
+        let lsn = disk.header_lsn();
+        disk.write_header(lsn).unwrap();
+    }
+
+    fn free_page_pointing_to(id: u32, next: u32) -> Page {
+        let mut page = Page::new(PageId(id), PageType::Free);
+        put_u32(page.content_mut(), NEXT_FREE_AT, next);
+        page
+    }
+
+    fn set_first_free(disk: &mut DiskManager, first: u32) {
+        let mut header = *disk.header();
+        header.first_free = Some(PageId(first));
+        disk.set_header(header);
+    }
+
+    #[test]
+    fn a_looping_free_list_is_reported_and_never_hands_a_page_out_twice() {
+        let fs = MemFs::new();
+        damage(&fs, 3, |disk| {
+            disk.write_unchecked(&mut free_page_pointing_to(2, 3))
+                .unwrap();
+            disk.write_unchecked(&mut free_page_pointing_to(3, 2))
+                .unwrap();
+            set_first_free(disk, 2);
+        });
+        let mut pool = reopen(&fs, 8);
+        let err = pool.verify().unwrap_err();
+        assert!(err.to_string().contains("twice"), "{err}");
+        let a = pool.allocate(PageType::Table).unwrap();
+        let b = pool.allocate(PageType::Table).unwrap();
+        assert_eq!((a, b), (PageId(2), PageId(3)));
+        assert!(matches!(
+            pool.allocate(PageType::Table),
+            Err(Error::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn a_free_list_pointing_at_a_page_in_use_is_refused() {
+        let fs = MemFs::new();
+        damage(&fs, 2, |disk| set_first_free(disk, 1));
+        let mut pool = reopen(&fs, 8);
+        let err = pool.allocate(PageType::Table).unwrap_err();
+        assert!(err.to_string().contains("which has type Table"), "{err}");
+        assert_eq!(pool.header().first_free, Some(PageId(1)), "unchanged");
+        assert_eq!(pool.page_count(), 3, "nothing allocated");
+        assert!(pool.verify().is_err());
+    }
+
+    #[test]
+    fn a_free_page_pointing_outside_the_file_is_refused() {
+        let fs = MemFs::new();
+        damage(&fs, 2, |disk| {
+            disk.write_unchecked(&mut free_page_pointing_to(2, 99))
+                .unwrap();
+            set_first_free(disk, 2);
+        });
+        let mut pool = reopen(&fs, 8);
+        let err = pool.verify().unwrap_err();
+        assert!(err.to_string().contains("outside the file"), "{err}");
         assert!(pool.allocate(PageType::Table).is_err());
-        pool.disk.clear_fault();
-        assert_eq!(pool.page_count(), 2, "no page was allocated and lost");
-        pool.check_consistency();
-        assert_eq!(pool.allocate(PageType::Table).unwrap(), PageId(2));
+    }
+
+    #[test]
+    fn an_orphaned_free_page_is_reported_not_fatal() {
+        let fs = MemFs::new();
+        damage(&fs, 3, |disk| {
+            disk.write_unchecked(&mut free_page_pointing_to(2, 0))
+                .unwrap();
+        });
+        let mut pool = reopen(&fs, 8);
+        let report = pool.verify().unwrap();
+        assert_eq!(report.orphaned_free_pages, vec![PageId(2)]);
+        assert_eq!(report.free_list_length, 0);
+        assert_eq!(pool.allocate(PageType::Table).unwrap(), PageId(4));
+    }
+
+    #[test]
+    fn a_free_catalog_root_is_refused_and_reported() {
+        let fs = MemFs::new();
+        let mut pool = mem_pool(&fs, 8);
+        let a = pool.allocate(PageType::Table).unwrap();
+        let b = pool.allocate(PageType::Table).unwrap();
+        pool.free(b).unwrap();
+        assert!(pool.set_catalog_root(Some(b)).is_err());
+        assert!(pool.set_catalog_root(Some(PageId(9))).is_err());
+        assert!(pool.set_catalog_root(Some(PageId::HEADER)).is_err());
+        pool.set_catalog_root(Some(a)).unwrap();
+        pool.close().unwrap();
+        let mut disk = DiskManager::open_in(&fs, Path::new(DB)).unwrap();
+        disk.write_unchecked(&mut free_page_pointing_to(1, 0))
+            .unwrap();
+        drop(disk);
+        let err = reopen(&fs, 8).verify().unwrap_err();
+        assert!(err.to_string().contains("catalog root"), "{err}");
     }
 
     /// Small deterministic random-number generator (xorshift), so the test needs no
@@ -468,96 +1559,102 @@ mod tests {
     }
 
     #[test]
-    fn random_operations_match_a_simple_model() {
-        // The model is a map of page number -> expected content. After every random
-        // operation the pool must agree with it and stay internally consistent.
-        let dir = TempDir::new();
-        let path = dir.file("a.rdb");
-        let mut pool = BufferPool::create(&path, 3).unwrap();
+    fn random_transactions_match_a_simple_model() {
+        // The model is a map of page number -> content, for committed data. Random
+        // transactions commit or roll back; restarts are clean or crashes.
+        let fs = MemFs::new();
+        let mut pool = mem_pool(&fs, 3);
         let mut model: HashMap<PageId, Vec<u8>> = HashMap::new();
         let mut rng = Rng(0x2545_F491_4F6C_DD1D);
-
-        for step in 0..2000 {
-            let live: Vec<PageId> = {
-                let mut v: Vec<_> = model.keys().copied().collect();
-                v.sort();
-                v
-            };
-            match rng.below(10) {
-                0..=1 => {
-                    let id = pool.allocate(PageType::Table).unwrap();
-                    assert!(
-                        !model.contains_key(&id),
-                        "step {step}: {id} handed out twice"
-                    );
-                    model.insert(id, vec![0; crate::PAGE_CONTENT_SIZE]);
+        for step in 0..1500 {
+            let mut changed = model.clone();
+            pool.begin().unwrap();
+            for _ in 0..1 + rng.below(4) {
+                let mut live: Vec<PageId> = changed.keys().copied().collect();
+                live.sort();
+                match rng.below(10) {
+                    0..=1 => {
+                        let id = pool.allocate(PageType::Table).unwrap();
+                        assert!(!changed.contains_key(&id), "step {step}: {id} twice");
+                        changed.insert(id, vec![0; crate::PAGE_CONTENT_SIZE]);
+                    }
+                    2..=5 if !live.is_empty() => {
+                        let id = live[rng.below(live.len())];
+                        let at = rng.below(crate::PAGE_CONTENT_SIZE);
+                        let value = rng.next() as u8;
+                        pool.write(id, |p| p.content_mut()[at] = value).unwrap();
+                        changed.get_mut(&id).unwrap()[at] = value;
+                    }
+                    6..=7 if !live.is_empty() => {
+                        let id = live[rng.below(live.len())];
+                        let content = pool.read(id, |p| p.content().to_vec()).unwrap();
+                        assert!(content == changed[&id], "step {step}: page {id} differs");
+                    }
+                    8 if !live.is_empty() => {
+                        let id = live[rng.below(live.len())];
+                        pool.free(id).unwrap();
+                        changed.remove(&id);
+                    }
+                    _ => {}
                 }
-                2..=4 if !live.is_empty() => {
-                    let id = live[rng.below(live.len())];
-                    let at = rng.below(crate::PAGE_CONTENT_SIZE);
-                    let value = rng.next() as u8;
-                    pool.write(id, |p| p.content_mut()[at] = value).unwrap();
-                    model.get_mut(&id).unwrap()[at] = value;
-                }
-                5..=7 if !live.is_empty() => {
-                    let id = live[rng.below(live.len())];
-                    let content = pool.read(id, |p| p.content().to_vec()).unwrap();
-                    assert!(content == model[&id], "step {step}: page {id} differs");
-                }
-                8 if !live.is_empty() => {
-                    let id = live[rng.below(live.len())];
-                    pool.free(id).unwrap();
-                    model.remove(&id);
-                }
-                9 => {
+            }
+            if rng.below(5) == 0 {
+                pool.rollback();
+            } else {
+                pool.commit().unwrap();
+                model = changed;
+            }
+            match rng.below(40) {
+                0 => {
                     pool.close().unwrap();
-                    pool = BufferPool::open(&path, 3).unwrap();
+                    pool = reopen(&fs, 3);
+                }
+                1 => {
+                    std::mem::forget(pool);
+                    fs.crash(Crash::Random(step));
+                    pool = reopen(&fs, 3);
                 }
                 _ => {}
             }
             pool.check_consistency();
         }
-
         pool.close().unwrap();
-        let mut pool = BufferPool::open(&path, 3).unwrap();
+        let mut pool = reopen(&fs, 3);
         for (id, expected) in &model {
             let content = pool.read(*id, |p| p.content().to_vec()).unwrap();
             assert!(&content == expected, "page {id} differs after reopen");
         }
         let report = pool.verify().unwrap();
-        assert_eq!(
-            report
-                .pages_by_type
-                .get(&PageType::Table)
-                .copied()
-                .unwrap_or(0) as usize,
-            model.len()
-        );
+        let tables = report
+            .pages_by_type
+            .get(&PageType::Table)
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(tables as usize, model.len());
         assert!(report.orphaned_free_pages.is_empty());
     }
 
     #[test]
     fn repeated_reads_hit_the_cache() {
-        let dir = TempDir::new();
-        let mut pool = BufferPool::create(dir.file("a.rdb"), 4).unwrap();
+        let fs = MemFs::new();
+        let mut pool = mem_pool(&fs, 4);
         let id = pool.allocate(PageType::Table).unwrap();
+        let before = pool.stats();
         read_tag(&mut pool, id);
         read_tag(&mut pool, id);
-        assert_eq!(pool.stats().hits, 2);
-        assert_eq!(pool.stats().misses, 0);
+        assert_eq!(pool.stats().hits, before.hits + 2);
+        assert_eq!(pool.stats().misses, before.misses);
     }
 
     #[test]
     fn least_recently_used_page_is_evicted() {
-        let dir = TempDir::new();
-        let mut pool = BufferPool::create(dir.file("a.rdb"), 2).unwrap();
+        let fs = MemFs::new();
+        let mut pool = mem_pool(&fs, 2);
         let a = pool.allocate(PageType::Table).unwrap();
         let b = pool.allocate(PageType::Table).unwrap();
         read_tag(&mut pool, a); // a is now more recent than b
         let c = pool.allocate(PageType::Table).unwrap(); // evicts b
         assert_eq!(pool.cached_pages(), 2);
-        assert_eq!(pool.stats().evictions, 1);
-
         let misses = pool.stats().misses;
         read_tag(&mut pool, a);
         read_tag(&mut pool, c);
@@ -568,8 +1665,8 @@ mod tests {
 
     #[test]
     fn evicted_dirty_page_is_written_first() {
-        let dir = TempDir::new();
-        let mut pool = BufferPool::create(dir.file("a.rdb"), 1).unwrap();
+        let fs = MemFs::new();
+        let mut pool = mem_pool(&fs, 1);
         let a = pool.allocate(PageType::Table).unwrap();
         write_tag(&mut pool, a, 7);
         let b = pool.allocate(PageType::Table).unwrap(); // evicts a
@@ -580,40 +1677,30 @@ mod tests {
     }
 
     #[test]
-    fn header_page_cannot_be_written() {
-        let dir = TempDir::new();
-        let mut pool = BufferPool::create(dir.file("a.rdb"), 2).unwrap();
-        assert!(pool.write(PageId::HEADER, |_| ()).is_err());
-    }
-
-    #[test]
-    fn freeing_a_cached_page_drops_it() {
-        let dir = TempDir::new();
-        let mut pool = BufferPool::create(dir.file("a.rdb"), 4).unwrap();
-        let a = pool.allocate(PageType::Table).unwrap();
-        let b = pool.allocate(PageType::Table).unwrap();
-        write_tag(&mut pool, a, 1);
-        write_tag(&mut pool, b, 2);
-        pool.free(a).unwrap();
-        assert_eq!(pool.cached_pages(), 1);
-        assert_eq!(read_tag(&mut pool, b), 2);
-        assert_eq!(pool.allocate(PageType::Table).unwrap(), a);
-        assert_eq!(read_tag(&mut pool, a), 0, "reused page starts empty");
-        let report = pool.verify().unwrap();
-        assert_eq!(report.free_list_length, 0);
-    }
-
-    #[test]
-    fn drop_flushes_changes() {
-        let dir = TempDir::new();
-        let path = dir.file("a.rdb");
+    fn drop_checkpoints() {
+        let fs = MemFs::new();
         let id;
         {
-            let mut pool = BufferPool::create(&path, 4).unwrap();
+            let mut pool = mem_pool(&fs, 4);
             id = pool.allocate(PageType::Table).unwrap();
             write_tag(&mut pool, id, 42);
         }
-        let mut pool = BufferPool::open(&path, 4).unwrap();
+        let mut pool = reopen(&fs, 4);
+        assert_eq!(pool.log_report().transactions, 0, "nothing left to replay");
         assert_eq!(read_tag(&mut pool, id), 42);
+    }
+
+    #[test]
+    fn real_files_work_the_same() {
+        let dir = TempDir::new();
+        let path = dir.file("a.rdb");
+        let mut pool = BufferPool::create(&path, 4).unwrap();
+        let a = pool.allocate(PageType::Table).unwrap();
+        write_tag(&mut pool, a, 3);
+        assert!(wal_path(&path).exists());
+        pool.die(); // no checkpoint: the data is only in the log
+        let mut pool = BufferPool::open(&path, 4).unwrap();
+        assert_eq!(pool.log_report().transactions, 2);
+        assert_eq!(read_tag(&mut pool, a), 3);
     }
 }

@@ -113,6 +113,7 @@ fn upgrade_builds_primary_key_indexes_and_keeps_every_row() {
         (report.from_version, report.to_version),
         (1, FORMAT_VERSION)
     );
+    assert!(rustdb_storage::wal_path(&path).exists());
     assert_eq!(report.indexes_built, 3);
     assert_eq!(report.rows_indexed, 189 + 380 + 5);
 
@@ -195,6 +196,69 @@ fn a_damaged_format_1_file_is_not_upgraded() {
     let after = std::fs::read(&path).unwrap();
     let version = u32::from_le_bytes([after[32], after[33], after[34], after[35]]);
     assert_eq!(version, 1, "a failed upgrade must leave the old version");
+}
+
+fn fixture_2(dir: &TempDir) -> PathBuf {
+    let path = dir.file("old2.rdb");
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/format2.rdb");
+    std::fs::copy(src, &path).unwrap();
+    path
+}
+
+#[test]
+fn a_format_2_file_is_refused_then_upgraded_with_its_indexes() {
+    let dir = TempDir::new();
+    let path = fixture_2(&dir);
+    let wal = rustdb_storage::wal_path(&path);
+    let before = std::fs::read(&path).unwrap();
+    let err = Database::open(&path)
+        .err()
+        .expect("a format 2 file was opened");
+    assert!(err.to_string().contains("uses file format 2"), "{err}");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "the file was changed"
+    );
+    assert!(!wal.exists(), "a log was created for a refused file");
+
+    // Read-only, it opens as it is and nothing is written.
+    let mut db = Database::open_read_only(&path).unwrap();
+    assert_eq!(db.format_version(), 2);
+    assert_eq!(db.check_tables().unwrap().rows, 604);
+    drop(db);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(!wal.exists());
+
+    let report = Database::upgrade(&path).unwrap();
+    assert_eq!(
+        (report.from_version, report.to_version),
+        (2, FORMAT_VERSION)
+    );
+    assert_eq!(
+        report.indexes_built, 0,
+        "format 2 has its PRIMARY KEY indexes"
+    );
+    assert!(wal.exists(), "the upgrade creates the log");
+
+    let mut db = Database::open(&path).unwrap();
+    assert_eq!(db.format_version(), FORMAT_VERSION);
+    assert_ne!(db.header().database_id, 0);
+    let check = db.check_tables().unwrap();
+    assert_eq!((check.tables, check.rows), (4, 604));
+    assert_eq!((check.indexes, check.index_entries), (5, 1143));
+    assert_eq!(check.unreachable_pages, 0);
+    assert_eq!(db.verify().unwrap().free_list_length, 2);
+    assert!(db.index("orders_customer").is_ok());
+    assert!(db.index("customers_name").unwrap().unique);
+    // It takes writes, which reuse the freed pages, and they survive a reopen.
+    db.create_table("fresh", vec![Column::new("x", DataType::Integer)])
+        .unwrap();
+    db.insert("fresh", vec![1.into()]).unwrap();
+    db.close().unwrap();
+    let mut db = Database::open(&path).unwrap();
+    assert_eq!(all_rows(&mut db, "fresh").len(), 1);
+    db.check_tables().unwrap();
 }
 
 // ---- upkeep on insert, update and delete ----

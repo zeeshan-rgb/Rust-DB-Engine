@@ -244,3 +244,85 @@ pushed and CI-checked; the owner approves the finished phase.
    the size limit.
 4. Crash tests on random SQL workloads, the killed-process acceptance test, mutation
    checks, the benchmark, the specification and docs; owner approval.
+
+## 14. As built (2026-12-22)
+
+All four steps were built in one go, as planned. Where the code differs from the
+sections above, or adds to them:
+
+- **Files** (`rustdb-storage/src/fs.rs`): the storage crate reads and writes through a
+  small `FileIo` / `FileSystem` interface. `OsFs` is the real disk (with the
+  operating-system lock); `MemFs` is the simulated disk of D10. It counts every write,
+  length change and sync, can fail from a chosen step on, and simulates a power loss
+  four ways: keep every unsynced write, lose them all, keep a random part with the last
+  ones possibly torn in 512-byte sectors, or lose the first unsynced write of each file
+  and keep the rest (a disk that reordered them).
+- **Catalog after a rollback** (§3): `Database` keeps a copy of its in-memory catalog
+  when a transaction begins and puts it back on rollback, instead of reading the
+  catalog again. `Database::begin`, `commit`, `rollback` and `atomic` exist for the
+  executor and for Phase 7.
+- **Changes outside a transaction**: `Database` tells its buffer pool to refuse them,
+  so a changing call that forgot its transaction is an error in the tests, not a
+  silent auto-commit. The buffer pool used on its own still auto-commits each call.
+- **The upgrade** (D9) is not logged: it runs in an "upgrade" mode with no log, writes
+  every page, then creates the log with a new database id, and writes version 3 into
+  page 0 last. An error part way rolls back cleanly; a crash part way can leave the
+  old file unreadable, so the command's help keeps saying to back the file up first.
+  Format 2 files get no PRIMARY KEY indexes built (they have them).
+- **Read-only tools** (D8) open files of versions 1 and 2 too (`info` shows them);
+  `check` and `tables` still refuse them with the upgrade hint, as in Phase 5.
+- **Page LSN check** (format §5 rule 4) is made when a page is read, not once on open,
+  and only in version 3 files.
+- **A missing log** is created empty on open (a copy of a closed database), as D7
+  allows; the format document says what that cannot detect.
+- **One defect found by the tests and fixed before the first commit:** a crash in the
+  middle of a checkpoint's log restart can keep the cut and lose the new header, which
+  leaves an empty log that starts at an older LSN. Opening it took the "nothing to
+  recover" path, so new commits reused LSNs below the data file's, and recovery after
+  the next crash would have skipped them. Recovery now restarts such a log after the
+  checkpoint. Found while explaining why a mutant survived; a direct test and the
+  crash tests (which now commit once more after every recovery, before anything
+  checkpoints) cover it.
+
+### Tests
+
+- Log: round trips, a flipped byte anywhere in a record, a log cut at every byte,
+  records out of sequence or miscounted, bad headers, another database's log.
+- Buffer pool: staging, rollback, the size limit, power loss after commit, a failure
+  after the log write, checkpoints by size, read-only replay, the upgrade path, damaged
+  free lists, and 1,500 random transactions against a model with clean restarts and
+  random crashes.
+- Storage crash tests: a fixed workload crashed at **every** write and sync, four ways
+  each, with a large cache and with a one-page cache plus a tiny checkpoint limit; then
+  a crash at every step of the recovery itself. After each: the state equals the one
+  after some whole number of commits, never fewer than returned; a second recovery
+  changes nothing; a commit made right after recovery survives the next crash.
+- SQL: statements that fail part way (division by zero, a later duplicate key, the
+  size limit, a disk error) change nothing in the file or the catalog; a read-only
+  open reads the log and writes nothing; 80 crashes spread over a random SQL workload
+  (inserts, updates that move rows, deletes, index and table changes) keep whole
+  statements and pass `check_tables`.
+- A real `rustdb` process killed after 40 confirmed statements: `rustdb check` reads
+  the 40 transactions from the log, and the file holds 40 or more whole statements
+  with no gap.
+- Upgrade: the format 1 test file and a new format 2 test file
+  (`crates/rustdb-catalog/tests/data/format2.*`, made with the Phase 5 build).
+
+### Mutation check
+
+20 deliberate bugs, each run against the tests that should catch it. 19 were caught:
+committing before the log fsync, keeping images after the last commit, the cache
+holding a staged page, a checkpoint that empties the log before syncing the data file
+or never syncs it, log checksums or the LSN sequence not checked, another database's
+log accepted, recovery skipping the page 0 image, a commit ignoring a changed header,
+the checkpoint LSN not recorded, a log that starts too late accepted, a page newer
+than the log accepted, the size limit one page late, a failure after the log write
+not stopping the pool, a read-only open ignoring the log, a stale empty log kept (the
+defect above), a rollback keeping the changed catalog, and a statement that is not
+one transaction.
+
+**Survived: applying an image without the redo test.** No test can catch it, because
+it changes no result in this design: recovery applies only the newest image of each
+page, and the log holds every change made since the last checkpoint, so a page in the
+data file is never newer than its newest image. The redo test stays as a safeguard
+(format §5 rule 3) and costs one comparison per page.

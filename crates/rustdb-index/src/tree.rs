@@ -15,8 +15,8 @@
 //! - deleting only removes the entry; nodes are never merged (decision D7). An empty
 //!   leaf stays in the tree and takes later entries in its range.
 //!
-//! Every page change goes through the BufferPool. Nothing here is crash-atomic before
-//! Phase 6: a split writes several pages.
+//! Every page change goes through the BufferPool. A split writes several pages; they
+//! are part of the caller's transaction (Phase 6), so a crash keeps all or none.
 
 use std::cmp::Ordering;
 use std::collections::{HashSet, VecDeque};

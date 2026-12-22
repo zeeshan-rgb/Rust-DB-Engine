@@ -1,12 +1,14 @@
-//! Phase 5 benchmark (docs/phase5/BENCHMARKS.md):
+//! Phase 5 and 6 benchmark (docs/phase5/BENCHMARKS.md, docs/phase6/BENCHMARKS.md):
 //!
 //! ```text
 //! cargo run --release -p rustdb-execution --example index_bench
 //! cargo run --release -p rustdb-execution --example index_bench load 10000
+//! cargo run --release -p rustdb-execution --example index_bench commits 1000
 //! ```
 //!
-//! The second form only loads rows. It uses nothing newer than Phase 4, so the same
-//! file also runs on a build from before the indexes.
+//! The second form only loads rows; the third runs that many one-row INSERT
+//! statements, each its own transaction (one log fsync each since Phase 6). Both use
+//! nothing newer than Phase 4, so the same file also runs on older builds.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -72,13 +74,26 @@ fn main() {
     s.open(dir.join("bench.rdb")).unwrap();
 
     if let [word, n] = args.as_slice() {
-        assert_eq!(word, "load", "usage: index_bench [load N]");
         let n: i64 = n.parse().unwrap();
         run(
             &mut s,
             "CREATE TABLE t (id INTEGER PRIMARY KEY, customer INTEGER, amount INTEGER)",
         );
-        println!("load {n} rows: {:.2?}", load(&mut s, "t", n));
+        match word.as_str() {
+            "load" => println!("load {n} rows: {:.2?}", load(&mut s, "t", n)),
+            "commits" => {
+                let start = Instant::now();
+                for i in 0..n {
+                    run(&mut s, &format!("INSERT INTO t VALUES ({i}, {i}, {i})"));
+                }
+                let taken = start.elapsed();
+                println!(
+                    "{n} one-row INSERT statements: {taken:.2?} ({:.2?} each)",
+                    taken / n as u32
+                );
+            }
+            _ => panic!("usage: index_bench [load N | commits N]"),
+        }
     } else {
         // The same rows twice: `plain` has no index, `orders` has two.
         run(

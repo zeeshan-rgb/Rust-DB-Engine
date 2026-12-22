@@ -9,7 +9,7 @@ Status: draft for Phase 1 approval.
     Core engine       SQL parser, binder, planner, executor,
                       transaction manager, index manager, catalog
     Storage engine    buffer pool, page manager, WAL, disk I/O
-    Files             <name>.rdb (data), <name>.rdb-wal (log, Phase 6)
+    Files             <name>.rdb (data), <name>.rdb-wal (log, since Phase 6)
 
 ## Crates
 
@@ -18,20 +18,20 @@ Crates are added when their phase starts.
 | Crate              | Responsibility                       | Phase |
 |--------------------|--------------------------------------|-------|
 | rustdb-common      | Errors, logging, shared constants    | 1     |
-| rustdb-storage     | File header, pages, buffer pool      | 2     |
+| rustdb-storage     | File header, pages, buffer pool; WAL, recovery, checkpoints (Phase 6, inside the buffer pool: [design D3](phase6/WAL_DESIGN.md)) | 2, 6 |
 | rustdb-cli         | Command-line program (`rustdb`)      | 1     |
 | rustdb-catalog     | Types, rows, table metadata          | 3     |
 | rustdb-sql         | Lexer, parser, AST                   | 4     |
 | rustdb-execution   | Binder, planner, executor            | 4     |
 | rustdb-index       | B+Tree                               | 5     |
-| rustdb-transaction | WAL, recovery, transactions, locking | 6-7   |
+| rustdb-transaction | Transactions between users, locking  | 7     |
 | rustdb-protocol    | Wire format                          | 9     |
 | rustdb-server      | Network server                       | 9     |
 
 ## Dependency rules
 
 - Dependencies point downward only: cli -> execution -> catalog -> storage -> common.
-- Only rustdb-storage (and later rustdb-transaction, for the WAL) touches data files.
+- Only rustdb-storage touches data files and their logs.
 - No other database is used inside RustDB.
 - Third-party crates are allowed for networking, logging, testing and serialization
   of non-core data. The storage format, SQL execution, indexes and transactions are our own.
@@ -47,6 +47,6 @@ Crates are added when their phase starts.
 | Decision          | Choice |
 |-------------------|--------|
 | Database files    | One file per database. `CREATE DATABASE x` creates `x.rdb`. |
-| Page header       | 24 bytes, including an 8-byte log sequence number reserved for Phase 6. |
+| Page header       | 24 bytes, including an 8-byte log sequence number (set by the log since Phase 6). |
 | Recovery log      | Redo-only write-ahead log with a single writer at a time. Changes from unfinished transactions never reach the data file, so recovery only replays committed changes. More concurrency may come later, after recovery is proven. |
 | Licence           | MIT OR Apache-2.0, at the user's option. |

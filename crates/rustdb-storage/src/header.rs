@@ -10,12 +10,19 @@
 //! | 16             | 40          | 4    | page count                 |
 //! | 20             | 44          | 4    | first free page (0 = none) |
 //! | 24             | 48          | 4    | catalog root (0 = none)    |
-//! | 28..4072       | 52..4096    |      | reserved, must be zero     |
+//! | 28             | 52          | 8    | database id (format 3)     |
+//! | 36             | 60          | 8    | checkpoint LSN (format 3)  |
+//! | 44..4072       | 68..4096    |      | reserved, must be zero     |
+//!
+//! The database id ties the file to its write-ahead log; the checkpoint LSN says that
+//! every logged change up to it is in the file (Phase 6 design note §5, §7). In
+//! formats 1 and 2 both fields are part of the reserved area, so they are zero.
 
 use rustdb_common::{Error, Result, FORMAT_VERSION, OLDEST_UPGRADABLE_VERSION, PAGE_SIZE};
 
 use crate::bytes::{get_u32, put_u32};
-use crate::page::{Page, PageId, PageType};
+use crate::bytes::{get_u64, put_u64};
+use crate::page::{Lsn, Page, PageId, PageType};
 
 /// Identifies a RustDB file.
 pub const MAGIC: [u8; 8] = *b"RUSTDB\0\0";
@@ -26,8 +33,10 @@ const PAGE_SIZE_AT: usize = 12;
 const PAGE_COUNT_AT: usize = 16;
 const FIRST_FREE_AT: usize = 20;
 const CATALOG_ROOT_AT: usize = 24;
+const DATABASE_ID_AT: usize = 28;
+const CHECKPOINT_LSN_AT: usize = 36;
 /// First byte of the reserved area; everything from here to the end must be zero.
-const RESERVED_FROM: usize = 28;
+const RESERVED_FROM: usize = 44;
 
 /// What page 0 says about the whole file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,16 +50,23 @@ pub struct DatabaseHeader {
     pub first_free: Option<PageId>,
     /// First page of the table catalog (used from Phase 3).
     pub catalog_root: Option<PageId>,
+    /// Random number shared with the write-ahead log (format 3; 0 in older files).
+    pub database_id: u64,
+    /// Every logged change up to this LSN is in the data file (format 3).
+    pub checkpoint_lsn: Lsn,
 }
 
 impl DatabaseHeader {
-    /// Header of a brand-new file that only contains page 0.
+    /// Header of a brand-new file that only contains page 0, with a new random
+    /// database id.
     pub fn new() -> DatabaseHeader {
         DatabaseHeader {
             format_version: FORMAT_VERSION,
             page_count: 1,
             first_free: None,
             catalog_root: None,
+            database_id: new_database_id(),
+            checkpoint_lsn: 0,
         }
     }
 
@@ -64,6 +80,8 @@ impl DatabaseHeader {
         put_u32(c, PAGE_COUNT_AT, self.page_count);
         put_u32(c, FIRST_FREE_AT, self.first_free.map_or(0, |p| p.0));
         put_u32(c, CATALOG_ROOT_AT, self.catalog_root.map_or(0, |p| p.0));
+        put_u64(c, DATABASE_ID_AT, self.database_id);
+        put_u64(c, CHECKPOINT_LSN_AT, self.checkpoint_lsn);
         page
     }
 
@@ -108,11 +126,23 @@ impl DatabaseHeader {
         }
         let first_free = optional_page(c, FIRST_FREE_AT, page_count, "first free page")?;
         let catalog_root = optional_page(c, CATALOG_ROOT_AT, page_count, "catalog root")?;
+        let database_id = get_u64(c, DATABASE_ID_AT);
+        let checkpoint_lsn = get_u64(c, CHECKPOINT_LSN_AT);
+        if version >= 3 && database_id == 0 {
+            return Err(Error::Corrupt("the database id in page 0 is 0".into()));
+        }
+        if version < 3 && (database_id != 0 || checkpoint_lsn != 0) {
+            return Err(Error::Corrupt(
+                "reserved bytes in the database header are not zero".into(),
+            ));
+        }
         Ok(DatabaseHeader {
             format_version: version,
             page_count,
             first_free,
             catalog_root,
+            database_id,
+            checkpoint_lsn,
         })
     }
 }
@@ -120,6 +150,19 @@ impl DatabaseHeader {
 impl Default for DatabaseHeader {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// A random, non-zero 64-bit number. The standard library seeds every `RandomState`
+/// from the operating system's random source, so no extra library is needed.
+pub fn new_database_id() -> u64 {
+    use std::hash::BuildHasher;
+    loop {
+        let state = std::collections::hash_map::RandomState::new();
+        let id = state.hash_one(std::time::SystemTime::now());
+        if id != 0 {
+            return id;
+        }
     }
 }
 
@@ -145,6 +188,8 @@ mod tests {
             page_count: 10,
             first_free: Some(PageId(4)),
             catalog_root: Some(PageId(1)),
+            database_id: 77,
+            checkpoint_lsn: 12,
         };
         assert_eq!(
             DatabaseHeader::from_page(&header.to_page()).unwrap(),
@@ -189,9 +234,27 @@ mod tests {
     fn upgradable_version_is_read_with_its_number() {
         let mut header = DatabaseHeader::new();
         header.format_version = OLDEST_UPGRADABLE_VERSION;
+        header.database_id = 0;
         let read = DatabaseHeader::from_page(&header.to_page()).unwrap();
         assert_eq!(read.format_version, 1);
-        assert_eq!(DatabaseHeader::new().format_version, 2);
+        assert_eq!(DatabaseHeader::new().format_version, 3);
+        // Formats 1 and 2 had no id: those bytes were reserved.
+        header.database_id = 5;
+        let err = DatabaseHeader::from_page(&header.to_page()).unwrap_err();
+        assert!(err.to_string().contains("reserved bytes"), "{err}");
+    }
+
+    #[test]
+    fn a_format_3_header_needs_a_database_id() {
+        let mut header = DatabaseHeader::new();
+        assert_ne!(header.database_id, 0);
+        assert_ne!(header.database_id, DatabaseHeader::new().database_id);
+        header.database_id = 0;
+        let err = DatabaseHeader::from_page(&header.to_page()).unwrap_err();
+        assert!(
+            err.to_string().contains("database id in page 0 is 0"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -216,6 +279,8 @@ mod tests {
             page_count: u32::MAX,
             first_free: Some(PageId(u32::MAX - 1)),
             catalog_root: None,
+            database_id: u64::MAX,
+            checkpoint_lsn: u64::MAX,
         };
         assert_eq!(
             DatabaseHeader::from_page(&header.to_page()).unwrap(),

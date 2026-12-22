@@ -10,8 +10,9 @@
 //! - [`index`]: index upkeep, index scans and the format upgrade (Phase 5)
 //! - [`Database`]: one handle that ties it together (used by Phase 4)
 //!
-//! All page changes go through the Phase 2 `BufferPool`. Nothing here is crash-atomic
-//! or transactional; that arrives with the WAL (Phase 6) and transactions (Phase 7).
+//! All page changes go through the `BufferPool`, inside its transactions: every
+//! changing `Database` call is atomic and survives crashes once it returns (Phase 6).
+//! Isolation between several users arrives in Phase 7.
 
 pub mod catalog;
 pub mod database;

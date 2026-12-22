@@ -43,7 +43,10 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use rustdb_common::{Error, Result, FORMAT_VERSION};
+use rustdb_common::{Error, Result};
+
+/// Indexes, and their catalog records, exist from file format 2 on.
+pub(crate) const FIRST_FORMAT_WITH_INDEXES: u32 = 2;
 use rustdb_storage::{BufferPool, PageId};
 
 use crate::heap::{Chain, Cursor, RowId};
@@ -117,7 +120,7 @@ pub struct IndexInfo {
 }
 
 /// All table definitions, kept in memory and written through to the catalog pages.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Catalog {
     tables: BTreeMap<String, TableInfo>,
     indexes: BTreeMap<String, IndexInfo>,
@@ -142,7 +145,7 @@ impl Catalog {
         let mut cursor = Cursor::new(Chain::CATALOG, root);
         while let Some((rid, bytes)) = cursor.next(pool)? {
             if bytes.len() >= 4 && bytes[..4] == INDEX_MARKER.to_le_bytes() {
-                if pool.header().format_version < FORMAT_VERSION {
+                if pool.header().format_version < FIRST_FORMAT_WITH_INDEXES {
                     return Err(Error::Corrupt(format!(
                         "catalog record {rid} is an index, but the file uses format {}, \
                          which has no indexes",
@@ -399,8 +402,8 @@ impl Catalog {
         );
 
         // Order: catalog page if needed, the table's first page, then the catalog
-        // record. This is only the order of changes in the buffer pool, not a crash
-        // guarantee: pages reach the disk in eviction order until Phase 6.
+        // record. Since Phase 6 the order does not matter for crashes: all of it is
+        // one transaction, committed or lost together.
         let catalog_last = match self.last_page {
             Some(page) => page,
             None => {
@@ -425,7 +428,7 @@ impl Catalog {
     /// Removes a table and frees all its pages.
     pub fn drop_table(&mut self, pool: &mut BufferPool, name: &str) -> Result<()> {
         let info = self.get(name)?.clone();
-        // Remove the catalog record first, then free the pages (not crash-safe before
+        // Remove the catalog record first, then free the pages (one transaction since
         // Phase 6; see create_table).
         if !Chain::CATALOG.delete(pool, info.catalog_rid)? {
             return Err(Error::Corrupt(format!(

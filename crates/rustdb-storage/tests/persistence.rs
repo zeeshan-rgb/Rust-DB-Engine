@@ -1,4 +1,5 @@
-//! Phase 2 acceptance tests: data survives a restart, and damaged files are rejected.
+//! Phase 2 acceptance tests, updated for Phase 6: data survives a restart, and damaged
+//! files are rejected.
 
 use std::fs::OpenOptions;
 use std::io::{Seek, SeekFrom, Write};
@@ -161,7 +162,11 @@ fn truncated_file_is_rejected() {
     let file = OpenOptions::new().write(true).open(&path).unwrap();
     file.set_len(3 * PAGE_SIZE as u64).unwrap();
     drop(file);
-    assert_corrupt(DiskManager::open(&path), "header says 4 pages");
+    // Format 3 checks the length after recovery, which the log may change.
+    assert_corrupt(
+        BufferPool::open(&path, 4).map(|_| ()),
+        "header says 4 pages",
+    );
 }
 
 #[test]
@@ -172,7 +177,10 @@ fn partial_page_is_rejected() {
     let file = OpenOptions::new().write(true).open(&path).unwrap();
     file.set_len(2 * PAGE_SIZE as u64 + 100).unwrap();
     drop(file);
-    assert_corrupt(DiskManager::open(&path), "not a multiple of the page size");
+    assert_corrupt(
+        BufferPool::open(&path, 4).map(|_| ()),
+        "header says 2 pages (8192 bytes) but the file is 8292 bytes",
+    );
 }
 
 #[test]
@@ -217,8 +225,8 @@ fn invalid_page_headers_with_valid_checksums_are_rejected() {
             "newer format version",
             0,
             32,
-            &[3, 0, 0, 0],
-            "unsupported file format version 3",
+            &[4, 0, 0, 0],
+            "unsupported file format version 4",
         ),
         (
             "other page size",
@@ -249,18 +257,23 @@ fn invalid_page_headers_with_valid_checksums_are_rejected() {
 }
 
 #[test]
-fn page_lsn_survives_restart() {
+fn page_lsn_is_set_by_the_log_and_survives_restart() {
     let dir = TempDir::new();
     let path = dir.file("a.rdb");
     let ids = build_db(&path, 2);
+    let (lsn0, lsn1);
     {
         let mut pool = BufferPool::open(&path, 4).unwrap();
+        lsn0 = pool.read(ids[0], |p| p.lsn()).unwrap();
+        // A caller cannot choose the LSN: the commit stamps the logged one.
         pool.write(ids[1], |p| p.set_lsn(u64::MAX - 7)).unwrap();
+        lsn1 = pool.read(ids[1], |p| p.lsn()).unwrap();
         pool.close().unwrap();
     }
+    assert!(lsn0 > 0 && lsn1 > lsn0, "{lsn0} {lsn1}");
     let mut pool = BufferPool::open(&path, 4).unwrap();
-    assert_eq!(pool.read(ids[0], |p| p.lsn()).unwrap(), 0);
-    assert_eq!(pool.read(ids[1], |p| p.lsn()).unwrap(), u64::MAX - 7);
+    assert_eq!(pool.read(ids[0], |p| p.lsn()).unwrap(), lsn0);
+    assert_eq!(pool.read(ids[1], |p| p.lsn()).unwrap(), lsn1);
 }
 
 #[test]

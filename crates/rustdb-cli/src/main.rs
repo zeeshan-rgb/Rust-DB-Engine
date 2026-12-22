@@ -3,9 +3,10 @@
 use std::io::IsTerminal;
 use std::process::ExitCode;
 
+use rustdb_catalog::Database;
 use rustdb_cli::shell::{Options, Output, Shell, StdOutput};
 use rustdb_execution::Session;
-use rustdb_storage::{DiskManager, PageType};
+use rustdb_storage::{BufferPool, LogReport, PageType};
 
 const HELP: &str = "\
 RustDB - a relational database written in Rust
@@ -14,11 +15,15 @@ Usage: rustdb <COMMAND>
 
 Commands:
   create <FILE>   Create a new, empty database file
-  info <FILE>     Show the database header
+  info <FILE>     Show the database header and its log
   check <FILE>    Read every page and report damage
   tables <FILE>   List the tables, their columns and their indexes
-  upgrade <FILE>  Convert a file of an older format (1) to the current one (2):
-                  builds the PRIMARY KEY indexes; back the file up first
+  upgrade <FILE>  Convert a file of an older format (1 or 2) to the current
+                  one (3): adds the write-ahead log (and, from format 1, the
+                  PRIMARY KEY indexes); back the file up first
+
+info, check and tables write nothing: changes still in the log (after a
+crash) are applied in memory only.
   sql [FILE]      Run SQL against FILE (created if missing): interactive at a
                   terminal, or a script piped in (rustdb sql db.rdb < script.sql)
 
@@ -77,18 +82,50 @@ fn page_or_none(page: Option<rustdb_storage::PageId>) -> String {
     page.map_or_else(|| "none".to_string(), |p| p.to_string())
 }
 
+/// Opens a file of the current format read-only; an older format gets the upgrade
+/// hint, as a normal open gives it.
+fn open_read_only(file: &str) -> rustdb_common::Result<Database> {
+    let db = Database::open_read_only(file)?;
+    if db.format_version() != rustdb_common::FORMAT_VERSION {
+        return Err(rustdb_common::Error::InvalidInput(format!(
+            "{file} uses file format {}; run `rustdb upgrade {file}` to convert it to format {}",
+            db.format_version(),
+            rustdb_common::FORMAT_VERSION
+        )));
+    }
+    Ok(db)
+}
+
+/// Lines about what the log held, if it held anything.
+fn print_log(log: &LogReport) {
+    if log.transactions > 0 {
+        println!(
+            "log:       {} committed transactions ({} page images) not yet in the file; \
+             the next normal open writes them",
+            log.transactions, log.page_images
+        );
+    }
+    if log.ignored_bytes > 0 {
+        println!(
+            "warning:   the log ends with {} bytes of an unfinished transaction (cut off by \
+             a crash); they are ignored",
+            log.ignored_bytes
+        );
+    }
+}
+
 fn run(action: Action) -> rustdb_common::Result<()> {
     match action {
         Action::Version => println!("{}", version_line()),
         Action::Help => println!("{HELP}"),
         Action::Create(file) => {
-            DiskManager::create(&file)?;
+            Database::create(&file)?.close()?;
             println!("created {file}");
         }
         Action::Info(file) => {
             // Also shows a file that needs `rustdb upgrade`.
-            let disk = DiskManager::open_for_upgrade(&file)?;
-            let h = disk.header();
+            let pool = BufferPool::open_read_only(&file, 16)?;
+            let h = pool.header();
             println!("file:           {file}");
             if h.format_version == rustdb_common::FORMAT_VERSION {
                 println!("format version: {}", h.format_version);
@@ -103,11 +140,26 @@ fn run(action: Action) -> rustdb_common::Result<()> {
             println!("pages:          {}", h.page_count);
             println!("first free:     {}", page_or_none(h.first_free));
             println!("catalog root:   {}", page_or_none(h.catalog_root));
+            if h.format_version >= 3 {
+                println!("database id:    {:016x}", h.database_id);
+                println!("checkpoint LSN: {}", h.checkpoint_lsn);
+                let log = pool.log_report();
+                println!(
+                    "log:            {} committed transactions not yet in the file{}",
+                    log.transactions,
+                    if log.ignored_bytes > 0 {
+                        format!(", {} bytes of an unfinished one", log.ignored_bytes)
+                    } else {
+                        String::new()
+                    }
+                );
+            }
         }
         Action::Check(file) => {
             // Pages first (Phase 2), then tables and rows (Phase 3).
-            let report = DiskManager::open(&file)?.verify()?;
-            let tables = rustdb_catalog::Database::open(&file)?.check_tables()?;
+            let mut db = open_read_only(&file)?;
+            let report = db.verify()?;
+            let tables = db.check_tables()?;
             let count = |t| report.pages_by_type.get(&t).copied().unwrap_or(0);
             println!("{file}: OK");
             println!("tables:    {}", tables.tables);
@@ -119,6 +171,7 @@ fn run(action: Action) -> rustdb_common::Result<()> {
             println!("indexes:   {}", tables.indexes);
             println!("entries:   {}", tables.index_entries);
             println!("free:      {}", report.free_list_length);
+            print_log(db.log_report());
             if !report.orphaned_free_pages.is_empty() {
                 println!(
                     "warning:   {} free pages are not on the free list (left by an \
@@ -136,7 +189,7 @@ fn run(action: Action) -> rustdb_common::Result<()> {
             }
         }
         Action::Tables(file) => {
-            let mut db = rustdb_catalog::Database::open(&file)?;
+            let mut db = open_read_only(&file)?;
             let names: Vec<String> = db.tables().iter().map(|t| t.name.clone()).collect();
             if names.is_empty() {
                 println!("{file}: no tables");
@@ -165,14 +218,20 @@ fn run(action: Action) -> rustdb_common::Result<()> {
             }
         }
         Action::Upgrade(file) => {
-            let r = rustdb_catalog::Database::upgrade(&file)?;
+            let r = Database::upgrade(&file)?;
             println!(
                 "{file}: upgraded from format {} to format {}",
                 r.from_version, r.to_version
             );
+            if r.from_version < 2 {
+                println!(
+                    "built {} PRIMARY KEY indexes over {} rows",
+                    r.indexes_built, r.rows_indexed
+                );
+            }
             println!(
-                "built {} PRIMARY KEY indexes over {} rows",
-                r.indexes_built, r.rows_indexed
+                "created the write-ahead log {}",
+                rustdb_storage::wal_path(std::path::Path::new(&file)).display()
             );
         }
         Action::Sql(_) | Action::Unknown(_) => unreachable!("handled in main"),
@@ -310,6 +369,6 @@ mod tests {
 
     #[test]
     fn version_line_mentions_format() {
-        assert!(version_line().contains("file format v2"));
+        assert!(version_line().contains("file format v3"));
     }
 }

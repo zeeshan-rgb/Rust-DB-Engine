@@ -6,7 +6,8 @@ SQL engine, indexes and transactions.
 [![CI](https://github.com/zeeshan-rgb/Rust-DB-Engine/actions/workflows/ci.yml/badge.svg)](https://github.com/zeeshan-rgb/Rust-DB-Engine/actions/workflows/ci.yml)
 
 Status: **Phase 4 (SQL engine), Phase 4b (GROUP BY and aggregates, joins,
-subqueries) and Phase 5 (indexes) complete**.
+subqueries) and Phase 5 (indexes) complete; Phase 6 (write-ahead log and crash
+recovery) built, awaiting the owner's approval**.
 RustDB stores tables and rows in
 its own file format, keeps them across restarts and detects damage, and runs SQL
 (CREATE/DROP TABLE, INSERT ... VALUES and INSERT ... SELECT, SELECT with
@@ -14,8 +15,12 @@ INNER/LEFT/CROSS joins, WHERE, GROUP BY, HAVING, COUNT/SUM/MIN/MAX, ORDER BY and
 LIMIT, subqueries with IN, EXISTS and as values, IN lists, UPDATE, DELETE) from the
 `rustdb sql` shell. Since Phase 5 every PRIMARY KEY has a B+Tree index, `CREATE [UNIQUE] INDEX`, `DROP INDEX`,
 `REINDEX` and `EXPLAIN` work, unique keys are checked through the indexes, and queries
-on one table use them ([benchmark](docs/phase5/BENCHMARKS.md)). There is no crash
-atomicity and there are no transactions yet (Phases 6 and 7). The SQL supported is in
+on one table use them ([benchmark](docs/phase5/BENCHMARKS.md)). Since Phase 6 every
+statement is a transaction: a write-ahead log (`<name>.rdb-wal`, next to the database)
+is forced to disk before a statement returns, so a statement that returned survives a
+crash or power loss, and one that did not finish leaves nothing
+([design](docs/phase6/WAL_DESIGN.md), [benchmark](docs/phase6/BENCHMARKS.md)).
+`BEGIN`/`COMMIT` and several users at once come in Phase 7. The SQL supported is in
 [docs/RUSTDB_SQL_SPECIFICATION.md](docs/RUSTDB_SQL_SPECIFICATION.md).
 
 ## Build and test
@@ -26,7 +31,7 @@ atomicity and there are no transactions yet (Phases 6 and 7). The SQL supported 
     cargo run -p rustdb-cli -- create company.rdb
     cargo run -p rustdb-cli -- info company.rdb
     cargo run -p rustdb-cli -- check company.rdb
-    # files made before Phase 5 step 2 (format 1): back up, then convert once
+    # files made before Phase 6 (format 1 or 2): back up, then convert once
     cargo run -p rustdb-cli -- upgrade old.rdb
 
     # a database with two tables, made through the Rust API
