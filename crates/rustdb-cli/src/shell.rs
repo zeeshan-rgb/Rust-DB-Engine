@@ -14,6 +14,10 @@
 //!
 //! The shell's exit status ([`Shell::run`]'s result) is failure if any statement or
 //! command failed.
+//!
+//! Transactions (Phase 7 D9): the prompt shows an open one (`rustdb (transaction)> `).
+//! A transaction still open when the input ends (or at `.quit`, or when a script
+//! stops at an error) is rolled back, with a message on stderr.
 
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -93,6 +97,8 @@ pub const HELP: &str = "\
 .quit             Leave the shell (also .exit)
 
 SQL statements end with ';' and may span lines. '--' starts a comment.
+BEGIN; ... COMMIT; keeps several statements together (ROLLBACK drops them). A
+transaction still open when the shell ends is rolled back.
 ";
 
 /// The shell: a session plus the reading loop.
@@ -127,6 +133,8 @@ impl Shell {
             if self.options.prompt {
                 out.out(if has_text(&buffer) {
                     "   ...> "
+                } else if self.session.in_transaction() {
+                    "rustdb (transaction)> "
                 } else {
                     "rustdb> "
                 });
@@ -176,7 +184,20 @@ impl Shell {
         if self.options.prompt {
             out.out("\n");
         }
+        self.roll_back_open_transaction(out);
         !self.failed
+    }
+
+    /// Rolls back a transaction left open at the end of the input (decision D9).
+    fn roll_back_open_transaction(&mut self, out: &mut dyn Output) {
+        if !self.session.in_transaction() {
+            return;
+        }
+        match self.session.execute("ROLLBACK").pop() {
+            Some(Ok(_)) => out.err("rolled back the open transaction\n"),
+            Some(Err(e)) => self.fail(out, &format!("could not roll back: {e}"), None),
+            None => {}
+        }
     }
 
     /// Closes the open database, writing everything to its file.
@@ -188,7 +209,13 @@ impl Shell {
         for result in self.session.execute(sql) {
             match result {
                 Ok(result) => out.out(&render(&result)),
-                Err(e) => self.error(out, e, start),
+                Err(e) => {
+                    self.error(out, e, start);
+                    // A failed statement is undone on its own (Phase 7 §6).
+                    if !self.options.stop_on_error && self.session.in_transaction() {
+                        out.err("the transaction is still open: COMMIT or ROLLBACK\n");
+                    }
+                }
             }
         }
     }
@@ -243,6 +270,11 @@ impl Shell {
     }
 
     fn open(&mut self, file: &str, out: &mut dyn Output) -> rustdb_common::Result<()> {
+        if self.session.in_transaction() {
+            return Err(Error::InvalidInput(
+                "a transaction is open: COMMIT or ROLLBACK it before .open".into(),
+            ));
+        }
         let existed = Path::new(file).exists();
         self.session.open(file)?;
         let verb = if existed { "opened" } else { "created" };

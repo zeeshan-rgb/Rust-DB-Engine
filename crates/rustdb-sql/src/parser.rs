@@ -41,9 +41,17 @@
 //! explain      := EXPLAIN statement        (not EXPLAIN again)
 //! ```
 //!
-//! `UNIQUE`, `INDEX`, `REINDEX` and `EXPLAIN` are not reserved words: like type
-//! names, they are recognised only where they stand above, so tables and columns
-//! called `index` (made before Phase 5) can still be named.
+//! Transactions (Phase 7):
+//!
+//! ```text
+//! begin    := BEGIN [TRANSACTION] | START TRANSACTION
+//! commit   := COMMIT [TRANSACTION] | END
+//! rollback := ROLLBACK [TRANSACTION]
+//! ```
+//!
+//! `UNIQUE`, `INDEX`, `REINDEX`, `EXPLAIN` and the transaction words are not reserved
+//! words: like type names, they are recognised only where they stand above, so tables
+//! and columns called `index` or `end` (made before) can still be named.
 //!
 //! Comparisons do not chain: `a = b = c` is an error, not `(a = b) = c`.
 //! Every error is `Error::Syntax("line:column: expected X, found Y")`.
@@ -212,8 +220,11 @@ impl Parser {
     // ----- statements -----
 
     fn statement(&mut self) -> Result<Statement> {
-        const STATEMENT: &str =
-            "a statement (SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, REINDEX, EXPLAIN)";
+        const STATEMENT: &str = "a statement (SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, \
+             REINDEX, EXPLAIN, BEGIN, COMMIT, ROLLBACK)";
+        if let Some(statement) = self.transaction_control()? {
+            return Ok(statement);
+        }
         if self.eat_word("explain") {
             if self.at_word("explain") {
                 return Err(self.unexpected("a statement to explain (not EXPLAIN again)"));
@@ -236,6 +247,28 @@ impl Parser {
             Keyword::Delete => self.delete(),
             _ => Err(self.unexpected(STATEMENT)),
         }
+    }
+
+    /// `BEGIN`, `START TRANSACTION`, `COMMIT`, `END` or `ROLLBACK`, if one starts here.
+    fn transaction_control(&mut self) -> Result<Option<Statement>> {
+        let statement = if self.eat_word("begin") {
+            Statement::Begin
+        } else if self.eat_word("start") {
+            if !self.eat_word("transaction") {
+                return Err(self.unexpected("TRANSACTION"));
+            }
+            return Ok(Some(Statement::Begin));
+        } else if self.eat_word("commit") {
+            Statement::Commit
+        } else if self.eat_word("end") {
+            return Ok(Some(Statement::Commit));
+        } else if self.eat_word("rollback") {
+            Statement::Rollback
+        } else {
+            return Ok(None);
+        };
+        self.eat_word("transaction");
+        Ok(Some(statement))
     }
 
     fn create(&mut self) -> Result<Statement> {
@@ -1532,6 +1565,42 @@ mod tests {
     }
 
     #[test]
+    fn transaction_statements() {
+        for (sql, expected) in [
+            ("begin", Statement::Begin),
+            ("BEGIN TRANSACTION", Statement::Begin),
+            ("start transaction", Statement::Begin),
+            ("commit", Statement::Commit),
+            ("Commit Transaction", Statement::Commit),
+            ("end", Statement::Commit),
+            ("rollback", Statement::Rollback),
+            ("rollback transaction", Statement::Rollback),
+        ] {
+            assert_eq!(one(sql), expected, "{sql}");
+            assert_eq!(round_trip(sql), expected.to_string());
+        }
+        let all = parse("BEGIN; INSERT INTO t VALUES (1); COMMIT;").unwrap();
+        assert_eq!(all.len(), 3);
+        assert!(all[0].is_transaction_control() && all[2].is_transaction_control());
+        assert!(!all[1].is_transaction_control() && !all[1].is_read_only());
+        assert!(one("select a from t").is_read_only());
+        // The words stay usable as names.
+        assert_eq!(
+            round_trip("select begin, end, commit from transaction").to_lowercase(),
+            "select begin, end, commit from transaction"
+        );
+        for (sql, error) in [
+            ("start", "expected TRANSACTION, found end of input"),
+            ("start work", "expected TRANSACTION, found name work"),
+            ("begin work", "expected ';' or end of input"),
+            ("commit now", "expected ';' or end of input"),
+        ] {
+            let e = parse(sql).unwrap_err().to_string();
+            assert!(e.contains(error), "{sql}: {e}");
+        }
+    }
+
+    #[test]
     fn index_statement_errors() {
         for (sql, expected) in [
             ("create unique table t (a integer)", "1:15: expected INDEX, found TABLE"),
@@ -1548,7 +1617,7 @@ mod tests {
             ("explain", "expected a statement"),
             ("explain explain select 1", "not EXPLAIN again"),
             ("explain select 1 2", "1:18: expected FROM, found number 2"),
-            ("index i", "expected a statement (SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, REINDEX, EXPLAIN)"),
+            ("index i", "expected a statement (SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, REINDEX, EXPLAIN, BEGIN, COMMIT, ROLLBACK)"),
         ] {
             let err = parse(sql).unwrap_err().to_string();
             assert!(err.contains(expected), "{sql}: {err}");

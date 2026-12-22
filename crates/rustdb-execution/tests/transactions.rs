@@ -1,4 +1,6 @@
 //! Phase 6: every statement is one transaction (design note §4, decision D2).
+//! Phase 7: `BEGIN` groups statements; a failed statement inside undoes only itself;
+//! keys may move between the rows of one UPDATE.
 //!
 //! A statement that fails leaves nothing behind, and a crash at any moment leaves the
 //! database as it was after some number of whole statements, never fewer than those
@@ -343,4 +345,88 @@ fn a_crash_at_any_moment_keeps_whole_statements() {
         "crashes landed after only {} different statements",
         seen_states.len()
     );
+}
+
+#[test]
+fn keys_move_between_rows_that_also_move_to_other_pages() {
+    let fs = MemFs::new();
+    let mut db = mem_db(
+        &fs,
+        &[
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, code INTEGER, pad TEXT)",
+            "CREATE UNIQUE INDEX t_code ON t (code)",
+        ],
+    );
+    for id in 1..=60 {
+        ok(
+            &mut db,
+            &format!("INSERT INTO t VALUES ({id}, {}, 'p')", 1000 + id),
+        );
+    }
+    // Every key and code moves to the next row's, and every row grows past what its
+    // page can hold, so rows move (new row ids) while their keys move.
+    let pad = "x".repeat(300);
+    ok(
+        &mut db,
+        &format!("UPDATE t SET id = id + 1, code = code - 1, pad = '{pad}'"),
+    );
+    db.check_tables().unwrap();
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT MIN(id), MAX(id), MIN(code), MAX(code) FROM t"
+        ),
+        vec!["2,61,1000,1059"]
+    );
+    // Swap the first and last code inside a transaction, with a failed statement in
+    // between that must not disturb it.
+    ok(&mut db, "BEGIN");
+    ok(
+        &mut db,
+        "UPDATE t SET code = 2059 - code WHERE id = 2 OR id = 61",
+    );
+    let err = run(&mut db, "UPDATE t SET code = 1002 WHERE id = 3").unwrap_err();
+    assert!(matches!(err, Error::Constraint(_)), "{err}");
+    ok(&mut db, "COMMIT");
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT id, code FROM t WHERE id = 2 OR id = 61 ORDER BY id"
+        ),
+        vec!["2,1059", "61,1000"]
+    );
+    db.check_tables().unwrap();
+    db.close().unwrap();
+    let mut db = Database::open_in(&fs, Path::new(DB), 64).unwrap();
+    db.check_tables().unwrap();
+    assert_eq!(rows(&mut db, "SELECT COUNT(*) FROM t"), vec!["60"]);
+}
+
+#[test]
+fn begin_groups_statements_and_rollback_drops_them_all() {
+    let fs = MemFs::new();
+    let mut db = mem_db(&fs, &["CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)"]);
+    ok(&mut db, "INSERT INTO t VALUES (1, 1)");
+    let before = state(&mut db);
+    ok(&mut db, "BEGIN");
+    for id in 2..200 {
+        ok(&mut db, &format!("INSERT INTO t VALUES ({id}, {id})"));
+    }
+    ok(&mut db, "CREATE TABLE u (id INTEGER PRIMARY KEY)");
+    ok(&mut db, "UPDATE t SET v = 0");
+    ok(&mut db, "ROLLBACK");
+    assert_eq!(state(&mut db), before);
+    // Committed: one fsync for the whole transaction.
+    let syncs = fs.steps();
+    ok(&mut db, "BEGIN");
+    for id in 2..50 {
+        ok(&mut db, &format!("INSERT INTO t VALUES ({id}, {id})"));
+    }
+    let during = fs.steps();
+    assert_eq!(during, syncs, "nothing written before COMMIT");
+    ok(&mut db, "COMMIT");
+    assert!(fs.steps() > during);
+    drop(db);
+    let mut db = Database::open_in(&fs, Path::new(DB), 64).unwrap();
+    assert_eq!(rows(&mut db, "SELECT COUNT(*) FROM t"), vec!["49"]);
 }

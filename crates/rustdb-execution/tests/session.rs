@@ -297,17 +297,11 @@ fn update_checks_every_row_before_writing_any() {
             true,
             "people.id = 9: the UPDATE gives it to two rows",
         ),
-        // Each new key is free once the old ones are gone, but writing one row at a
-        // time would clash half way. Refused before anything is written.
+        // A key moving onto an unchanged row is still refused.
         (
-            "UPDATE people SET id = id + 1",
+            "UPDATE people SET id = id + 1 WHERE id < 5",
             true,
-            "moving a key between rows in one statement needs transactions",
-        ),
-        (
-            "UPDATE people SET id = 6 - id WHERE id = 1 OR id = 5",
-            true,
-            "moving a key",
+            "people.id = 5: another row already has it",
         ),
         ("UPDATE people SET age = 'x'", false, "type error"),
         ("UPDATE people SET nope = 1", false, "no column named nope"),
@@ -320,7 +314,26 @@ fn update_checks_every_row_before_writing_any() {
         );
         assert_eq!(snapshot(&mut s), before, "{sql} changed the table");
     }
-    // These work: new keys that no row has, a key set to itself, no matching rows.
+    // These work: keys moving between the changed rows (Phase 7 D7), new keys that
+    // no row has, a key set to itself, no matching rows.
+    assert_eq!(
+        affected(
+            &mut s,
+            "UPDATE people SET id = 6 - id WHERE id = 1 OR id = 5"
+        ),
+        2
+    );
+    assert_eq!(
+        affected(
+            &mut s,
+            "UPDATE people SET id = 6 - id WHERE id = 1 OR id = 5"
+        ),
+        2
+    );
+    assert_eq!(snapshot(&mut s), before, "swapped twice");
+    assert_eq!(affected(&mut s, "UPDATE people SET id = id + 1"), 5);
+    assert_eq!(affected(&mut s, "UPDATE people SET id = id - 1"), 5);
+    assert_eq!(snapshot(&mut s), before, "moved up and back");
     assert_eq!(affected(&mut s, "UPDATE people SET id = id + 100"), 5);
     assert_eq!(
         affected(

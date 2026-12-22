@@ -73,3 +73,55 @@ fn scripts_give_their_expected_output() {
     let _ = std::fs::remove_dir_all(&temp);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// The prompt shows an open transaction; the end of the input rolls it back
+/// (Phase 7 D9), in a terminal and in a script that stops at an error.
+#[test]
+fn an_open_transaction_shows_in_the_prompt_and_is_rolled_back_at_the_end() {
+    let temp = std::env::temp_dir().join(format!("rustdb-txn-shell-{}", std::process::id()));
+    std::fs::create_dir_all(&temp).unwrap();
+    let db = temp.join("t.rdb");
+    let _ = std::fs::remove_file(&db);
+    let run = |sql: &str, options: Options| {
+        let mut session = Session::new();
+        session.open(&db).unwrap();
+        let mut shell = Shell::new(session, options);
+        let mut out = Capture::default();
+        let ok = shell.run(sql.as_bytes(), &mut out);
+        shell.close().unwrap();
+        (ok, out.text)
+    };
+    let (ok, text) = run(
+        "CREATE TABLE t (a INTEGER);\nBEGIN;\nINSERT INTO t VALUES (1);\n.open other.rdb\n",
+        Options::INTERACTIVE,
+    );
+    assert!(!ok, "the refused .open is an error");
+    assert!(text.contains("rustdb> started a transaction\n"), "{text}");
+    assert!(
+        text.contains("rustdb (transaction)> 1 row affected"),
+        "{text}"
+    );
+    assert!(
+        text.contains("COMMIT or ROLLBACK it before .open"),
+        "{text}"
+    );
+    assert!(
+        text.ends_with("rolled back the open transaction\n"),
+        "{text}"
+    );
+    // A script stops at its first error and rolls back.
+    let (ok, text) = run(
+        "BEGIN;\nINSERT INTO t VALUES (2);\nINSERT INTO t VALUES ('x');\nCOMMIT;\n",
+        Options::SCRIPT,
+    );
+    assert!(!ok);
+    assert!(!text.contains("committed"), "{text}");
+    assert!(!text.contains("still open"), "{text}");
+    assert!(
+        text.ends_with("rolled back the open transaction\n"),
+        "{text}"
+    );
+    let (_, text) = run("SELECT COUNT(*) FROM t;\n", Options::SCRIPT);
+    assert!(text.contains("       0\n"), "nothing was committed: {text}");
+    let _ = std::fs::remove_dir_all(&temp);
+}

@@ -63,6 +63,13 @@ impl Session {
         self.open.as_ref().map(|(path, _)| path.as_path())
     }
 
+    /// Whether a transaction opened with `BEGIN` is open.
+    pub fn in_transaction(&self) -> bool {
+        self.open
+            .as_ref()
+            .is_some_and(|(_, db)| db.in_transaction())
+    }
+
     /// The open database, for things that are not SQL (the shell's `.tables`).
     pub fn database(&mut self) -> Option<&mut Database> {
         self.open.as_mut().map(|(_, db)| db)
@@ -104,6 +111,11 @@ impl Session {
     /// Creates `name.rdb` next to the open database (or in the current folder), and
     /// stays on the open database.
     fn create_database(&mut self, name: &str) -> Result<StatementResult> {
+        if self.in_transaction() {
+            return Err(Error::InvalidInput(
+                "CREATE DATABASE makes another file and cannot run inside a transaction".into(),
+            ));
+        }
         let folder = match self.path() {
             Some(path) => path.parent().map(Path::to_path_buf).unwrap_or_default(),
             None => PathBuf::new(),

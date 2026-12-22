@@ -799,13 +799,50 @@ fn collect_stored(plan: &Plan, env: &mut Env) -> Result<Vec<(RowId, Row)>> {
 ///
 /// A statement that changes the database runs as one transaction (Phase 6 decision
 /// D2): if it fails, or the process dies before it returns, none of its changes stay.
-/// When it returns `Ok`, they survive a crash. Inside a transaction the caller opened
-/// (Phase 7's BEGIN), it joins that transaction instead.
+/// When it returns `Ok`, they survive a crash. Inside a transaction opened with
+/// `BEGIN` (Phase 7) it joins that transaction instead: if it fails, its changes are
+/// undone and the transaction stays open (Phase 7 §6).
+///
+/// `BEGIN`, `COMMIT` and `ROLLBACK` act on the database's one transaction. Sessions
+/// sharing a database (Phase 7 §3) handle them before they reach this function.
 pub fn execute(statement: &BoundStatement, db: &mut Database) -> Result<StatementResult> {
     match statement {
         BoundStatement::Select(_) | BoundStatement::Explain(_) => run_statement(statement, db),
+        BoundStatement::Begin => {
+            if db.in_transaction() {
+                return Err(Error::InvalidInput(
+                    "a transaction is already open: COMMIT or ROLLBACK it first".into(),
+                ));
+            }
+            db.begin()?;
+            done("started a transaction")
+        }
+        BoundStatement::Commit => {
+            no_transaction(db)?;
+            db.commit()?;
+            done("committed")
+        }
+        BoundStatement::Rollback => {
+            no_transaction(db)?;
+            db.rollback();
+            done("rolled back")
+        }
         _ => db.atomic(|db| run_statement(statement, db)),
     }
+}
+
+fn no_transaction(db: &Database) -> Result<()> {
+    if db.in_transaction() {
+        Ok(())
+    } else {
+        Err(Error::InvalidInput("no transaction is open".into()))
+    }
+}
+
+fn done(message: &str) -> Result<StatementResult> {
+    Ok(StatementResult::Done {
+        message: message.into(),
+    })
 }
 
 fn run_statement(statement: &BoundStatement, db: &mut Database) -> Result<StatementResult> {
@@ -814,6 +851,11 @@ fn run_statement(statement: &BoundStatement, db: &mut Database) -> Result<Statem
         BoundStatement::CreateDatabase { .. } => Err(Error::InvalidInput(
             "CREATE DATABASE is run by the session, not the executor".into(),
         )),
+        BoundStatement::Begin | BoundStatement::Commit | BoundStatement::Rollback => {
+            Err(Error::InvalidInput(
+                "internal error: transaction statements are handled by execute".into(),
+            ))
+        }
         BoundStatement::CreateTable { name, columns } => {
             env.db()?.create_table(name, columns.clone())?;
             Ok(StatementResult::Done {
@@ -1016,17 +1058,11 @@ fn update(
                 return Err(db.duplicate_key_error(index, new, "the UPDATE gives it to two rows"));
             }
             match db.unique_key_owner(index, new, Some(*rid))? {
-                // Row `owner` gives this key up in the same statement. Writing one
-                // row at a time would clash half way (for example `SET id = id + 1`),
-                // so refuse before writing anything.
-                Some(owner) if changing.contains(&owner) => {
-                    return Err(db.duplicate_key_error(
-                        index,
-                        new,
-                        "another row this UPDATE changes has it now; moving a key \
-                         between rows in one statement needs transactions (Phase 7)",
-                    ));
-                }
+                // Row `owner` is changed by this UPDATE too (`SET id = id + 1`, a swap).
+                // If it keeps this key, `given` finds the clash when it reaches that
+                // row; otherwise it gives the key up, and `update_rows` writes the
+                // rows so that no clash happens half way (Phase 7 D7).
+                Some(owner) if changing.contains(&owner) => {}
                 Some(_) => {
                     return Err(db.duplicate_key_error(index, new, "another row already has it"));
                 }
@@ -1034,15 +1070,21 @@ fn update(
             }
         }
     }
-    // 4. Write.
-    for (rid, _, new) in changes.iter() {
-        env.db()?.update(table, *rid, new.clone())?.ok_or_else(|| {
-            Error::InvalidInput(format!("row {rid} disappeared during the UPDATE"))
-        })?;
+    // 4. Write, all rows at once: keys may move between them.
+    let count = changes.len() as u64;
+    let rows: Vec<(RowId, Row)> = changes
+        .into_iter()
+        .map(|(rid, _, new)| (rid, new))
+        .collect();
+    let ids: Vec<RowId> = rows.iter().map(|(rid, _)| *rid).collect();
+    let written = env.db()?.update_rows(table, rows)?;
+    if let Some(at) = written.iter().position(Option::is_none) {
+        return Err(Error::InvalidInput(format!(
+            "row {} disappeared during the UPDATE",
+            ids[at]
+        )));
     }
-    Ok(StatementResult::Affected {
-        count: changes.len() as u64,
-    })
+    Ok(StatementResult::Affected { count })
 }
 
 /// The text EXPLAIN prints: the plan of a statement that reads rows, never run.

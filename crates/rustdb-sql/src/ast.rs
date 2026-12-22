@@ -53,6 +53,27 @@ pub enum Statement {
     /// `EXPLAIN statement`: show the plan instead of running it (Phase 5, D9). Never
     /// holds another EXPLAIN.
     Explain(Box<Statement>),
+    /// `BEGIN [TRANSACTION]` or `START TRANSACTION` (Phase 7, D1).
+    Begin,
+    /// `COMMIT [TRANSACTION]` or `END` (Phase 7, D1).
+    Commit,
+    /// `ROLLBACK [TRANSACTION]` (Phase 7, D1).
+    Rollback,
+}
+
+impl Statement {
+    /// Whether this is `BEGIN`, `COMMIT` or `ROLLBACK`.
+    pub fn is_transaction_control(&self) -> bool {
+        matches!(
+            self,
+            Statement::Begin | Statement::Commit | Statement::Rollback
+        )
+    }
+
+    /// Whether this statement only reads (SELECT, EXPLAIN).
+    pub fn is_read_only(&self) -> bool {
+        matches!(self, Statement::Select(_) | Statement::Explain(_))
+    }
 }
 
 /// Where INSERT's rows come from.
@@ -629,6 +650,9 @@ impl fmt::Display for Statement {
             Statement::DropIndex { name } => write!(f, "DROP INDEX {name}"),
             Statement::Reindex { table } => write!(f, "REINDEX {table}"),
             Statement::Explain(statement) => write!(f, "EXPLAIN {statement}"),
+            Statement::Begin => write!(f, "BEGIN"),
+            Statement::Commit => write!(f, "COMMIT"),
+            Statement::Rollback => write!(f, "ROLLBACK"),
         }
     }
 }

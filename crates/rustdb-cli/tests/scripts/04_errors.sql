@@ -26,7 +26,7 @@ INSERT INTO p VALUES (4, 'd', 40), (1, 'again', 50);
 INSERT INTO p VALUES (4, 'd', 40), (4, 'twice', 50);
 INSERT INTO p (id) VALUES (4);
 UPDATE p SET id = 3 WHERE id = 1;
-UPDATE p SET id = id + 1;
+UPDATE p SET id = id + 1 WHERE id < 3;
 UPDATE p SET name = NULL WHERE id = 2;
 
 -- Arithmetic errors at run time: nothing is written either.

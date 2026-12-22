@@ -127,13 +127,11 @@ fn a_two_column_unique_index_is_checked_when_either_column_changes() {
     // Two rows moving onto the same new pair.
     let e = err(&mut s, "UPDATE t SET a = 5, b = 'z' WHERE id IN (1, 2)");
     assert!(e.contains("the UPDATE gives it to two rows"), "{e}");
-    // Row 1 takes (2, 'x') from row 4, which moves on in the same UPDATE: that
-    // needs transactions (Phase 7).
-    let e = err(&mut s, "UPDATE t SET a = a + 1 WHERE b = 'x'");
-    assert!(
-        e.contains("(a, b) = (2, 'x'): another row this UPDATE changes"),
-        "{e}"
-    );
+    // Row 1 takes (2, 'x') from row 4, which moves on in the same UPDATE: allowed
+    // since Phase 7 (D7). Then moved back.
+    ok(&mut s, "UPDATE t SET a = a + 1 WHERE b = 'x'");
+    s.database().unwrap().check_tables().unwrap();
+    ok(&mut s, "UPDATE t SET a = a - 1 WHERE b = 'x'");
     let e = err(&mut s, "UPDATE t SET b = 'y' WHERE id = 1");
     assert!(e.contains("another row already has it"), "{e}");
     // A pair with a NULL never clashes.

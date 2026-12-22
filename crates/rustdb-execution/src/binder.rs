@@ -118,6 +118,10 @@ pub enum BoundStatement {
     },
     /// EXPLAIN of a SELECT, INSERT, UPDATE or DELETE: bound in full, never run.
     Explain(Box<BoundStatement>),
+    /// `BEGIN`, `COMMIT`, `ROLLBACK` (Phase 7).
+    Begin,
+    Commit,
+    Rollback,
 }
 
 /// A SELECT ready to plan.
@@ -309,6 +313,9 @@ pub fn bind(statement: &Statement, schemas: &dyn Schemas) -> Result<BoundStateme
             })
         }
         Statement::DropIndex { name } => Ok(BoundStatement::DropIndex { name: name.clone() }),
+        Statement::Begin => Ok(BoundStatement::Begin),
+        Statement::Commit => Ok(BoundStatement::Commit),
+        Statement::Rollback => Ok(BoundStatement::Rollback),
         Statement::Reindex { table: name } => Ok(BoundStatement::Reindex {
             table: table(schemas, name)?.name.clone(),
         }),

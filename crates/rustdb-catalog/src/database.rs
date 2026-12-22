@@ -409,6 +409,98 @@ impl Database {
         Ok(Some(new_rid))
     }
 
+    /// Replaces several rows of `table` as one statement. Unique keys are checked
+    /// against the rows as they are after the whole change, so keys may move between
+    /// the rows (`SET id = id + 1`, or a swap; Phase 7 D7): first the index entries
+    /// whose key changes are removed for every row, then each row is written and its
+    /// new entries added, each new unique key checked at that point. Returns each
+    /// row's id afterwards (see [`Database::update`]), or `None` for a row that does
+    /// not exist. Each row id may appear once.
+    pub fn update_rows(
+        &mut self,
+        table: &str,
+        rows: Vec<(RowId, Vec<Value>)>,
+    ) -> Result<Vec<Option<RowId>>> {
+        self.atomic(|db| db.update_rows_now(table, rows))
+    }
+
+    fn update_rows_now(
+        &mut self,
+        table: &str,
+        rows: Vec<(RowId, Vec<Value>)>,
+    ) -> Result<Vec<Option<RowId>>> {
+        let info = self.catalog.get(table)?.clone();
+        let chain = Chain::table(info.schema.id);
+        let indexes = self.catalog.table_indexes(info.schema.id);
+        let mut seen = HashSet::new();
+        // 1. Read every old row; remove the entries whose key changes.
+        let mut work = Vec::with_capacity(rows.len());
+        for (rid, values) in rows {
+            if !seen.insert(rid) {
+                return Err(Error::InvalidInput(format!("row {rid} is given twice")));
+            }
+            info.schema.check_row(&values)?;
+            let Some(old) = chain.get(&mut self.pool, rid)? else {
+                work.push(None);
+                continue;
+            };
+            let old_row = decode_row(&old, &info.schema.column_types())?;
+            let old_keys = self.keys_for(&indexes, &old_row, false)?;
+            let new_keys = self.keys_for(&indexes, &values, true)?;
+            for (i, index) in indexes.iter().enumerate() {
+                if old_keys[i] != new_keys[i] {
+                    self.remove_entries(
+                        &info,
+                        std::slice::from_ref(index),
+                        std::slice::from_ref(&old_keys[i]),
+                        rid,
+                    )?;
+                }
+            }
+            work.push(Some((rid, values, old_keys, new_keys)));
+        }
+        // 2. Write each row and add its entries.
+        let mut results = Vec::with_capacity(work.len());
+        for item in work {
+            let Some((rid, values, old_keys, new_keys)) = item else {
+                results.push(None);
+                continue;
+            };
+            self.check_unique(
+                &info,
+                &indexes,
+                &new_keys,
+                &values,
+                Some(rid),
+                Some(&old_keys),
+            )?;
+            let last_page = self.catalog.get(table)?.last_page;
+            let rec = encode_row(&values)?;
+            let Some((new_rid, new_last)) = chain.update(&mut self.pool, last_page, rid, &rec)?
+            else {
+                return Err(Error::Corrupt(format!(
+                    "row {rid} of {table} disappeared during the update"
+                )));
+            };
+            if new_last != last_page {
+                self.catalog
+                    .set_last_page(&mut self.pool, &info.schema.name, new_last)?;
+            }
+            for (i, index) in indexes.iter().enumerate() {
+                let one = std::slice::from_ref(index);
+                if old_keys[i] != new_keys[i] {
+                    self.add_entries(one, std::slice::from_ref(&new_keys[i]), new_rid)?;
+                } else if new_rid != rid {
+                    let key = std::slice::from_ref(&old_keys[i]);
+                    self.remove_entries(&info, one, key, rid)?;
+                    self.add_entries(one, key, new_rid)?;
+                }
+            }
+            results.push(Some(new_rid));
+        }
+        Ok(results)
+    }
+
     /// Deletes the row at `rid` and its index entries. Returns `false` if there was no
     /// such row.
     pub fn delete(&mut self, table: &str, rid: RowId) -> Result<bool> {

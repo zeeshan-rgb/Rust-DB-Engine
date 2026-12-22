@@ -1,0 +1,95 @@
+created table accounts
+3 rows affected
+started a transaction
+1 row affected
+1 row affected
+committed
+id | owner | balance
+---+-------+--------
+ 1 | ann   |      70
+ 2 | bob   |      80
+ 3 | cy    |       0
+(3 rows)
+started a transaction
+1 row affected
+1 row affected
+id
+--
+ 1
+ 2
+ 4
+(3 rows)
+rolled back
+id
+--
+ 1
+ 2
+ 3
+(3 rows)
+started a transaction
+created table audit
+1 row affected
+created index accounts_owner
+dropped table accounts
+audit
+rolled back
+accounts
+CREATE TABLE accounts (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, balance INTEGER);
+started a transaction
+1 row affected
+error: constraint violated: duplicate PRIMARY KEY accounts.id = 1: another row already has it (line 34)
+the transaction is still open: COMMIT or ROLLBACK
+error: invalid input: division by zero: 1 / 0 (line 35)
+the transaction is still open: COMMIT or ROLLBACK
+1 row affected
+committed
+id | owner
+---+------
+ 1 | ann
+ 2 | bob
+ 3 | cy
+ 5 | ed
+ 7 | gus
+(5 rows)
+error: invalid input: no transaction is open (line 41)
+error: invalid input: no transaction is open (line 42)
+started a transaction
+error: invalid input: a transaction is already open: COMMIT or ROLLBACK it first (line 44)
+the transaction is still open: COMMIT or ROLLBACK
+error: invalid input: CREATE DATABASE makes another file and cannot run inside a transaction (line 45)
+the transaction is still open: COMMIT or ROLLBACK
+committed
+error: invalid input: EXPLAIN shows the plan of SELECT, INSERT, UPDATE or DELETE (line 47)
+5 rows affected
+id | owner
+---+------
+ 2 | ann
+ 3 | bob
+ 4 | cy
+ 6 | ed
+ 8 | gus
+(5 rows)
+5 rows affected
+2 rows affected
+id | owner
+---+------
+ 1 | gus
+ 2 | bob
+ 3 | cy
+ 5 | ed
+ 7 | ann
+(5 rows)
+error: constraint violated: duplicate PRIMARY KEY accounts.id = 3: another row already has it (line 56)
+error: constraint violated: duplicate PRIMARY KEY accounts.id = 9: the UPDATE gives it to two rows (line 57)
+created unique index accounts_owner
+id | owner
+---+------
+ 1 | gus
+ 2 | bob
+ 3 | cy
+ 5 | ed
+ 7 | ann
+(5 rows)
+started a transaction
+5 rows affected
+rolled back the open transaction

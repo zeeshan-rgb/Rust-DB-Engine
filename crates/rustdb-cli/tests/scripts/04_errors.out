@@ -21,7 +21,7 @@ error: constraint violated: duplicate PRIMARY KEY p.id = 1: another row already 
 error: constraint violated: duplicate PRIMARY KEY p.id = 4: the INSERT gives it twice (line 26)
 error: constraint violated: column p.name cannot be NULL, and the INSERT gives no value for it (line 27)
 error: constraint violated: duplicate PRIMARY KEY p.id = 3: another row already has it (line 28)
-error: constraint violated: duplicate PRIMARY KEY p.id = 2: another row this UPDATE changes has it now; moving a key between rows in one statement needs transactions (Phase 7) (line 29)
+error: constraint violated: duplicate PRIMARY KEY p.id = 3: another row already has it (line 29)
 error: constraint violated: column p.name cannot be NULL (line 30)
 error: invalid input: integer overflow: 10 * 9223372036854775807 (line 33)
 error: invalid input: division by zero: 100 / 0 (line 34)

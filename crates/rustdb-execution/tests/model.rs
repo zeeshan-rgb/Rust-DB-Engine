@@ -664,7 +664,7 @@ impl Model {
 
     fn update(&mut self, rng: &mut Rng, s: &mut Session) {
         let pred = Pred::random(rng, 2);
-        let (set, change): (String, Change) = match rng.below(5) {
+        let (set, change): (String, Change) = match rng.below(6) {
             0 => {
                 let k = rng.below(9) as i64 - 4;
                 (
@@ -701,8 +701,18 @@ impl Model {
                     ..r.clone()
                 }),
             ),
+            4 => {
+                // One key for every matching row: refused unless at most one row
+                // matches and no other row has the key.
+                let k = rng.below(40) as i64;
+                (
+                    format!("id = {k}"),
+                    Box::new(move |r: &Row| Row { id: k, ..r.clone() }),
+                )
+            }
             _ => {
-                // Moves keys; often refused (see the key rules below).
+                // Moves keys; refused when a key lands on a row the UPDATE does not
+                // change (see the key rules below).
                 let k = [1, -1, 5, 200][rng.below(4) as usize];
                 (
                     format!("id = id + {k}"),
@@ -719,15 +729,16 @@ impl Model {
             .filter(|&i| pred.keeps(&self.rows[i]))
             .collect();
         let new_rows: Vec<Row> = matching.iter().map(|&i| change(&self.rows[i])).collect();
-        // Key rules: a new key must not be given to two rows, and must not be held by
-        // any other row, changed or not (a row keeping its own key is fine).
+        // Key rules (Phase 7 D7): keys must be unique after the whole UPDATE. A new
+        // key must not be given to two rows, nor be held by a row the UPDATE does not
+        // change; a key a changed row gives up is free for another changed row.
         let refused = new_rows.iter().enumerate().any(|(n, new)| {
             new_rows[..n].iter().any(|other| other.id == new.id)
                 || self
                     .rows
                     .iter()
                     .enumerate()
-                    .any(|(i, r)| r.id == new.id && i != matching[n])
+                    .any(|(i, r)| r.id == new.id && !matching.contains(&i))
         });
         if refused {
             self.seen[REFUSED_UPDATE] += 1;

@@ -20,7 +20,7 @@ id | email | team
  5 | NULL  |    3
 (5 rows)
 error: constraint violated: duplicate PRIMARY KEY people.id = 1: another row already has it (line 19)
-error: constraint violated: duplicate PRIMARY KEY people.id = 2: another row this UPDATE changes has it now; moving a key between rows in one statement needs transactions (Phase 7) (line 20)
+error: constraint violated: duplicate PRIMARY KEY people.id = 5: another row already has it (line 20)
 error: constraint violated: cannot create unique index people_team_only: rows (2, 3, g4) and (2, 4, g5) both have team = 3 (line 23)
 CREATE TABLE people (id INTEGER PRIMARY KEY, email TEXT, team INTEGER, name TEXT NOT NULL);
 CREATE UNIQUE INDEX people_email ON people (email);

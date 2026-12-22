@@ -17,7 +17,7 @@ SELECT id, email, team FROM people ORDER BY id;
 
 -- The PRIMARY KEY keeps its messages.
 INSERT INTO people VALUES (1, 'new@x', 1, 'new');
-UPDATE people SET id = id + 1;
+UPDATE people SET id = id + 1 WHERE id < 5;
 
 -- A unique index over rows that share a key is refused and leaves nothing.
 CREATE UNIQUE INDEX people_team_only ON people (team);
