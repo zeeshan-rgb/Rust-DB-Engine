@@ -204,7 +204,7 @@ Design: [phase7/TRANSACTIONS_DESIGN.md](phase7/TRANSACTIONS_DESIGN.md). New crat
 `rustdb-transaction`. No file format change.
 
 - [x] Design note drafted
-- [ ] Decisions D1–D9 approved (owner)
+- [x] Decisions D1–D9 approved (owner), 2026-12-23: all as recommended
 - [ ] Step 1: statement marks and committed view in `BufferPool` and `Database`
 - [ ] Step 2: `BEGIN`/`COMMIT`/`ROLLBACK`, statement undo, key-move UPDATE, shell
 - [ ] Step 3: `rustdb-transaction`: `Engine`, writer token, busy timeout, sessions

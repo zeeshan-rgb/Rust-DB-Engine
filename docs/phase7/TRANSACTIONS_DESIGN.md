@@ -1,6 +1,6 @@
 # Phase 7 — Transactions and Concurrency: Design Note
 
-Status: **draft**, waiting for the owner's decisions in §12. No Phase 7 code exists.
+Status: **approved** by the owner on 2026-12-23: all nine recommendations in §12.
 
 Phase 7 lets several statements form one transaction (`BEGIN` … `COMMIT`), and lets
 several sessions use one open database at the same time without seeing each other's
@@ -257,7 +257,7 @@ UPDATE changes has it now" refusal goes. Non-unique indexes are unaffected.
 - Rows moved by an UPDATE still get a new row id (Phase 3 D2); nothing in this phase
   depends on row ids staying the same.
 
-## 12. Decisions (waiting for the owner)
+## 12. Decisions (approved 2026-12-23: all nine, as recommended)
 
 | # | Question | Options | Recommendation |
 |---|----------|---------|----------------|
