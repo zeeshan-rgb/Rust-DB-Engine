@@ -9,7 +9,7 @@ the built part was approved 2026-12-06. Subqueries and IN follow the Phase 4b pa
 design ([phase4b/SUBQUERY_DESIGN.md](phase4b/SUBQUERY_DESIGN.md)), decisions approved
 2026-12-06; the built part was approved 2026-12-06. Indexes and EXPLAIN follow the
 Phase 5 design ([phase5/INDEX_DESIGN.md](phase5/INDEX_DESIGN.md)), decisions approved
-2026-12-06; built, Phase 5 not yet approved.
+2026-12-06; Phase 5 was approved 2026-12-22.
 
 ## Lexical rules
 

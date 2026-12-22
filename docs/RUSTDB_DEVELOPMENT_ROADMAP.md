@@ -176,7 +176,9 @@ Design: [phase5/INDEX_DESIGN.md](phase5/INDEX_DESIGN.md). New crate: `rustdb-ind
   checks through indexes; `.schema` shows indexes
 - [x] Step 4: planner index choice and `IndexScan`
 - [x] Step 5: script, model and acceptance tests, benchmark, specification and docs
-- [ ] Phase approval (owner)
+- [x] Phase approval (owner), 2026-12-22 (built in e990039 and earlier steps, CI green)
+
+Phase 5 complete on 2026-12-22.
 
 ## First real milestone
 

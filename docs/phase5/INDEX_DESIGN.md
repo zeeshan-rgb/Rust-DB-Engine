@@ -1,7 +1,8 @@
 # Phase 5 — Indexes: Design Note
 
 Status: **approved** by the owner on 2026-12-06: all eleven recommendations in §12.
-All steps of §13 are built ("As built" there). The phase awaits the owner's approval.
+All steps of §13 are built ("As built" there). **Phase 5 approved** by the owner on
+2026-12-22 (built in e990039 and earlier steps, CI green).
 
 Phase 5 adds B+Tree indexes, our own implementation on top of the Phase 2 storage
 engine. It keeps every earlier rule: each page change goes through the BufferPool,
