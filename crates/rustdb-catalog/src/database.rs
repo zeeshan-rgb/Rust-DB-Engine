@@ -5,7 +5,13 @@
 //! transaction of the buffer pool, so after a crash either all of its changes are
 //! there or none. A caller can group several calls into one transaction with
 //! [`Database::begin`] and [`Database::commit`]; the SQL executor does that for each
-//! statement. Isolation between users arrives in Phase 7.
+//! statement, and SQL `BEGIN` for several (Phase 7).
+//!
+//! Inside an open transaction, each changing call is a *statement*: if it fails, its
+//! changes are undone and the transaction stays as it was before it (Phase 7 §6).
+//!
+//! [`Database::read_committed`] runs reads that see only committed data, while a
+//! transaction is open: how another session reads (Phase 7 §3).
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -29,6 +35,13 @@ pub struct Database {
     pub(crate) catalog: Catalog,
     /// The catalog as it was when the open transaction began, to restore on rollback.
     pub(crate) saved_catalog: Option<Catalog>,
+    /// The catalog as it was when the running statement began, to restore if the
+    /// statement fails inside a transaction.
+    statement_catalog: Option<Catalog>,
+}
+
+fn committed_view_error() -> Error {
+    Error::InvalidInput("a session that is only reading cannot change the database".into())
 }
 
 /// Space used by one table, counted by walking its pages (not stored anywhere).
@@ -81,6 +94,7 @@ impl Database {
             pool,
             catalog,
             saved_catalog: None,
+            statement_catalog: None,
         }
     }
 
@@ -137,6 +151,10 @@ impl Database {
     /// Commits the open transaction: when this returns `Ok`, its changes survive a
     /// crash. If it fails, the transaction's changes are gone.
     pub fn commit(&mut self) -> Result<()> {
+        if self.pool.in_committed_view() {
+            return Err(committed_view_error());
+        }
+        self.statement_catalog = None;
         let saved = self.saved_catalog.take();
         if let Err(e) = self.pool.commit() {
             if let Some(catalog) = saved {
@@ -149,7 +167,11 @@ impl Database {
 
     /// Drops the open transaction's changes, if one is open.
     pub fn rollback(&mut self) {
+        if self.pool.in_committed_view() {
+            return;
+        }
         self.pool.rollback();
+        self.statement_catalog = None;
         if let Some(catalog) = self.saved_catalog.take() {
             self.catalog = catalog;
         }
@@ -160,10 +182,33 @@ impl Database {
         self.pool.in_transaction()
     }
 
-    /// Runs `f` inside the open transaction, or as a transaction of its own.
+    /// Runs `f` as one statement: inside the open transaction, where a failure undoes
+    /// what `f` changed and leaves the transaction open (Phase 7 §6), or as a
+    /// transaction of its own. Calls nested inside `f` join its statement.
     pub fn atomic<R>(&mut self, f: impl FnOnce(&mut Database) -> Result<R>) -> Result<R> {
+        if self.pool.in_committed_view() {
+            return Err(committed_view_error());
+        }
         if self.pool.in_transaction() {
-            return f(self);
+            if self.pool.statement_marked() {
+                return f(self);
+            }
+            self.pool.mark_statement()?;
+            self.statement_catalog = Some(self.catalog.clone());
+            return match f(self) {
+                Ok(r) => {
+                    self.pool.release_statement();
+                    self.statement_catalog = None;
+                    Ok(r)
+                }
+                Err(e) => {
+                    self.pool.undo_statement();
+                    if let Some(catalog) = self.statement_catalog.take() {
+                        self.catalog = catalog;
+                    }
+                    Err(e)
+                }
+            };
         }
         self.begin()?;
         match f(self) {
@@ -176,6 +221,28 @@ impl Database {
                 Err(e)
             }
         }
+    }
+
+    /// Runs `f` seeing only committed data: the pages, page 0 and catalog as the last
+    /// commit left them, as if no transaction were open. Every change inside `f` is
+    /// refused. This is how a session that is not the writer reads while another
+    /// session's transaction is open (Phase 7 §3). Without an open transaction it just
+    /// runs `f`.
+    pub fn read_committed<R>(&mut self, f: impl FnOnce(&mut Database) -> R) -> R {
+        if !self.pool.in_transaction() || self.pool.in_committed_view() {
+            return f(self);
+        }
+        let committed = self
+            .saved_catalog
+            .take()
+            .expect("an open transaction keeps the committed catalog");
+        let working = std::mem::replace(&mut self.catalog, committed);
+        self.pool.set_committed_view(true);
+        let result = f(self);
+        self.pool.set_committed_view(false);
+        let committed = std::mem::replace(&mut self.catalog, working);
+        self.saved_catalog = Some(committed);
+        result
     }
 
     /// Changes the most pages one transaction may change (default 16,384, 64 MiB).

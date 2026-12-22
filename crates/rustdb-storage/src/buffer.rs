@@ -2,7 +2,8 @@
 //!
 //! Pages are used through closures (`read` / `write`) so no reference into the cache
 //! can outlive a call. That lets the pool evict any page between calls without
-//! "pinning". Pinning arrives when the pool is shared between threads (Phase 7).
+//! "pinning". Phase 7 kept that: statements of different sessions take turns
+//! (Phase 7 decision D3), so the pool is still used by one thread at a time.
 //!
 //! **Transactions** (Phase 6 design note §3). Every change happens inside one: the
 //! changed pages, and page 0, are private copies until [`BufferPool::commit`] writes
@@ -12,6 +13,13 @@
 //! write-ahead rule). [`BufferPool::rollback`] drops the copies. A change made with
 //! no transaction open is a transaction of its own, unless
 //! [`BufferPool::set_explicit_transactions`] says that is a mistake.
+//!
+//! **Statement marks** (Phase 7 §6): inside a transaction, [`BufferPool::mark_statement`]
+//! remembers the transaction as it is; [`BufferPool::undo_statement`] puts it back,
+//! so a failed statement leaves the transaction exactly as before it.
+//!
+//! **The committed view** (Phase 7 §3): [`BufferPool::set_committed_view`] makes reads
+//! ignore the open transaction, so another session sees only committed pages.
 //!
 //! **Recovery** runs when the file is opened: the committed transactions of the log
 //! are written into the data file, then a checkpoint empties the log.
@@ -87,6 +95,17 @@ struct Transaction {
     pages: HashMap<PageId, Page>,
     /// Its copy of page 0.
     header: DatabaseHeader,
+    /// The statement running inside it, if a mark was set.
+    mark: Option<Mark>,
+}
+
+/// What a statement changed inside a transaction, to undo it.
+struct Mark {
+    /// For each page the statement changed: the transaction's copy before the
+    /// statement, or `None` if the transaction had not changed the page before.
+    before: HashMap<PageId, Option<Page>>,
+    /// The transaction's page 0 before the statement.
+    header: DatabaseHeader,
 }
 
 /// In-memory page cache in front of a [`DiskManager`], with transactions and a log.
@@ -102,6 +121,8 @@ pub struct BufferPool {
     clock: u64,
     stats: BufferStats,
     txn: Option<Transaction>,
+    /// Reads ignore the open transaction (another session is reading).
+    committed_view: bool,
     explicit_only: bool,
     /// Page 0 changed since the last checkpoint.
     header_dirty: bool,
@@ -129,6 +150,7 @@ impl BufferPool {
             clock: 0,
             stats: BufferStats::default(),
             txn: None,
+            committed_view: false,
             explicit_only: false,
             header_dirty: false,
             overlay: HashMap::new(),
@@ -324,14 +346,94 @@ impl BufferPool {
                 self.disk.path().display()
             )));
         }
+        self.not_in_committed_view()?;
         if self.txn.is_some() {
             return Err(Error::InvalidInput("a transaction is already open".into()));
         }
         self.txn = Some(Transaction {
             pages: HashMap::new(),
             header: *self.disk.header(),
+            mark: None,
         });
         Ok(())
+    }
+
+    /// Starts a statement inside the open transaction: what it changes from now on
+    /// can be undone with [`BufferPool::undo_statement`]. Replaces an earlier mark.
+    pub fn mark_statement(&mut self) -> Result<()> {
+        self.usable()?;
+        self.not_in_committed_view()?;
+        let Some(txn) = self.txn.as_mut() else {
+            return Err(Error::InvalidInput("no transaction is open".into()));
+        };
+        txn.mark = Some(Mark {
+            before: HashMap::new(),
+            header: txn.header,
+        });
+        Ok(())
+    }
+
+    /// Whether a statement mark is set.
+    pub fn statement_marked(&self) -> bool {
+        self.txn.as_ref().is_some_and(|t| t.mark.is_some())
+    }
+
+    /// Ends the marked statement, keeping its changes in the transaction.
+    pub fn release_statement(&mut self) {
+        if let Some(txn) = self.txn.as_mut() {
+            txn.mark = None;
+        }
+    }
+
+    /// Undoes everything the marked statement changed; the transaction stays open,
+    /// as it was when the mark was set. Does nothing without a mark.
+    pub fn undo_statement(&mut self) {
+        let Some(txn) = self.txn.as_mut() else {
+            return;
+        };
+        let Some(mark) = txn.mark.take() else {
+            return;
+        };
+        for (id, before) in mark.before {
+            match before {
+                Some(page) => {
+                    txn.pages.insert(id, page);
+                }
+                None => {
+                    txn.pages.remove(&id);
+                }
+            }
+        }
+        txn.header = mark.header;
+    }
+
+    /// With `true`, reads see only committed pages and page 0, as if no transaction
+    /// were open, and every change is refused. For a session that is not the writer.
+    pub fn set_committed_view(&mut self, on: bool) {
+        self.committed_view = on;
+    }
+
+    /// Whether reads see only committed data.
+    pub fn in_committed_view(&self) -> bool {
+        self.committed_view
+    }
+
+    fn not_in_committed_view(&self) -> Result<()> {
+        if self.committed_view {
+            return Err(Error::InvalidInput(
+                "internal error: a change was attempted in the committed view".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The open transaction as reads see it: none in the committed view.
+    fn visible(&self) -> Option<&Transaction> {
+        if self.committed_view {
+            None
+        } else {
+            self.txn.as_ref()
+        }
     }
 
     /// Whether a transaction is open.
@@ -346,6 +448,7 @@ impl BufferPool {
     /// recovers the transaction from the log if it reached the disk.
     pub fn commit(&mut self) -> Result<()> {
         self.usable()?;
+        self.not_in_committed_view()?;
         let Some(txn) = self.txn.take() else {
             return Err(Error::InvalidInput("no transaction is open".into()));
         };
@@ -387,7 +490,9 @@ impl BufferPool {
 
     /// Drops the open transaction's changes, if one is open.
     pub fn rollback(&mut self) {
-        self.txn = None;
+        if !self.committed_view {
+            self.txn = None;
+        }
     }
 
     /// With `true`, a change made with no transaction open is refused instead of
@@ -410,6 +515,7 @@ impl BufferPool {
     /// Runs `f` inside the open transaction, or inside one of its own.
     fn mutate<R>(&mut self, f: impl FnOnce(&mut BufferPool) -> Result<R>) -> Result<R> {
         self.usable()?;
+        self.not_in_committed_view()?;
         if self.txn.is_some() {
             return f(self);
         }
@@ -442,7 +548,7 @@ impl BufferPool {
                 "page 0 is the database header; use BufferPool::header()".into(),
             ));
         }
-        if let Some(page) = self.txn.as_ref().and_then(|t| t.pages.get(&id)) {
+        if let Some(page) = self.visible().and_then(|t| t.pages.get(&id)) {
             refuse_free(page)?;
             return Ok(f(page));
         }
@@ -452,9 +558,10 @@ impl BufferPool {
         Ok(f(page))
     }
 
-    /// The current database header: the open transaction's, else the last committed.
+    /// The current database header: the open transaction's, else (and in the
+    /// committed view) the last committed.
     pub fn header(&self) -> &DatabaseHeader {
-        match &self.txn {
+        match self.visible() {
             Some(t) => &t.header,
             None => self.disk.header(),
         }
@@ -565,7 +672,7 @@ impl BufferPool {
     /// changed in memory, so calling `flush` again retries only what is missing.
     pub fn flush(&mut self) -> Result<()> {
         self.usable()?;
-        if self.txn.is_some() {
+        if self.txn.is_some() || self.committed_view {
             return Err(Error::InvalidInput(
                 "cannot write the cache to the file while a transaction is open".into(),
             ));
@@ -607,6 +714,7 @@ impl BufferPool {
     /// Prefer this to dropping the pool, because errors can only be reported here.
     pub fn close(mut self) -> Result<()> {
         self.txn = None;
+        self.committed_view = false;
         if self.mode == Mode::ReadOnly {
             return Ok(());
         }
@@ -734,7 +842,7 @@ impl BufferPool {
 
     /// A copy of a page as the open transaction sees it (free pages included).
     fn current(&mut self, id: PageId) -> Result<Page> {
-        if let Some(page) = self.txn.as_ref().and_then(|t| t.pages.get(&id)) {
+        if let Some(page) = self.visible().and_then(|t| t.pages.get(&id)) {
             return Ok(page.clone());
         }
         let slot = self.fetch(id)?;
@@ -743,6 +851,7 @@ impl BufferPool {
 
     /// The transaction's copy of a data page, made on first use.
     fn stage(&mut self, id: PageId) -> Result<&mut Page> {
+        self.remember(id);
         if !self.txn_mut().pages.contains_key(&id) {
             let page = self.current(id)?;
             refuse_free(&page)?;
@@ -756,6 +865,7 @@ impl BufferPool {
     /// Puts a page into the transaction, counting it against the size limit.
     fn put(&mut self, page: Page) -> Result<()> {
         let limit = self.max_txn_pages;
+        self.remember(page.id());
         let txn = self.txn_mut();
         if !txn.pages.contains_key(&page.id()) && txn.pages.len() >= limit {
             return Err(Error::InvalidInput(format!(
@@ -766,6 +876,17 @@ impl BufferPool {
         }
         txn.pages.insert(page.id(), page);
         Ok(())
+    }
+
+    /// Before a marked statement first changes page `id`: remembers the transaction's
+    /// copy (or that it had none), so the statement can be undone.
+    fn remember(&mut self, id: PageId) {
+        let txn = self.txn_mut();
+        if let Some(mark) = txn.mark.as_mut() {
+            if !mark.before.contains_key(&id) {
+                mark.before.insert(id, txn.pages.get(&id).cloned());
+            }
+        }
     }
 
     /// Puts a committed page into the cache as changed.
@@ -1541,6 +1662,264 @@ mod tests {
         drop(disk);
         let err = reopen(&fs, 8).verify().unwrap_err();
         assert!(err.to_string().contains("catalog root"), "{err}");
+    }
+
+    #[test]
+    fn undoing_a_statement_restores_the_transaction_as_it_was() {
+        let fs = MemFs::new();
+        let mut pool = mem_pool(&fs, 4);
+        let a = pool.allocate(PageType::Table).unwrap();
+        write_tag(&mut pool, a, 1);
+        pool.begin().unwrap();
+        write_tag(&mut pool, a, 2); // staged before the statement
+        pool.mark_statement().unwrap();
+        assert!(pool.statement_marked());
+        write_tag(&mut pool, a, 3); // changed again by the statement
+        let b = pool.allocate(PageType::Table).unwrap(); // new in the statement
+        pool.set_catalog_root(Some(b)).unwrap();
+        assert_eq!(pool.page_count(), 3);
+        pool.undo_statement();
+        assert!(!pool.statement_marked());
+        assert_eq!(read_tag(&mut pool, a), 2, "the transaction's copy is back");
+        assert_eq!(pool.page_count(), 2, "page 0 is back");
+        assert_eq!(pool.catalog_root(), None);
+        // The transaction is still open and commits what came before the statement.
+        assert!(pool.in_transaction());
+        pool.commit().unwrap();
+        drop(pool);
+        let mut pool = reopen(&fs, 4);
+        assert_eq!(read_tag(&mut pool, a), 2);
+        assert_eq!(pool.page_count(), 2);
+    }
+
+    #[test]
+    fn a_released_statement_keeps_its_changes_and_marks_need_a_transaction() {
+        let fs = MemFs::new();
+        let mut pool = mem_pool(&fs, 4);
+        let a = pool.allocate(PageType::Table).unwrap();
+        assert!(pool.mark_statement().is_err(), "no transaction");
+        pool.begin().unwrap();
+        pool.mark_statement().unwrap();
+        write_tag(&mut pool, a, 7);
+        pool.release_statement();
+        pool.undo_statement(); // no mark: nothing happens
+        assert_eq!(read_tag(&mut pool, a), 7);
+        // A second statement is undone on its own.
+        pool.mark_statement().unwrap();
+        write_tag(&mut pool, a, 8);
+        pool.free(a).unwrap();
+        pool.undo_statement();
+        assert_eq!(read_tag(&mut pool, a), 7);
+        pool.commit().unwrap();
+        assert_eq!(read_tag(&mut pool, a), 7);
+    }
+
+    #[test]
+    fn an_undone_statement_gives_its_pages_back_to_the_size_limit() {
+        let fs = MemFs::new();
+        let mut pool = mem_pool(&fs, 8);
+        let pages: Vec<PageId> = (0..4)
+            .map(|_| pool.allocate(PageType::Table).unwrap())
+            .collect();
+        pool.set_max_transaction_pages(3);
+        pool.begin().unwrap();
+        write_tag(&mut pool, pages[0], 1);
+        pool.mark_statement().unwrap();
+        write_tag(&mut pool, pages[1], 1);
+        write_tag(&mut pool, pages[2], 1);
+        let err = pool
+            .write(pages[3], |p| p.content_mut()[0] = 1)
+            .unwrap_err();
+        assert!(err.to_string().contains("more than 3 pages"), "{err}");
+        pool.undo_statement();
+        // Only one page is staged again, so two more fit.
+        write_tag(&mut pool, pages[2], 2);
+        write_tag(&mut pool, pages[3], 2);
+        pool.commit().unwrap();
+        assert_eq!(read_tag(&mut pool, pages[1]), 0);
+        assert_eq!(read_tag(&mut pool, pages[3]), 2);
+    }
+
+    #[test]
+    fn the_committed_view_hides_the_open_transaction_and_refuses_changes() {
+        let fs = MemFs::new();
+        let mut pool = mem_pool(&fs, 4);
+        let a = pool.allocate(PageType::Table).unwrap();
+        write_tag(&mut pool, a, 1);
+        pool.begin().unwrap();
+        write_tag(&mut pool, a, 2);
+        let b = pool.allocate(PageType::Table).unwrap();
+        pool.set_catalog_root(Some(b)).unwrap();
+        pool.set_committed_view(true);
+        assert!(pool.in_committed_view());
+        assert_eq!(read_tag(&mut pool, a), 1, "the committed page");
+        assert_eq!(pool.page_count(), 2, "the committed page 0");
+        assert_eq!(pool.catalog_root(), None);
+        // Page b exists only in the transaction: past the end of the committed file.
+        assert!(pool.read(b, |_| ()).is_err());
+        for (what, result) in [
+            ("write", pool.write(a, |_| ()).map(|_| ())),
+            ("allocate", pool.allocate(PageType::Table).map(|_| ())),
+            ("free", pool.free(a)),
+            ("catalog root", pool.set_catalog_root(None)),
+            ("commit", pool.commit()),
+            ("begin", pool.begin()),
+            ("mark", pool.mark_statement()),
+            ("flush", pool.flush()),
+        ] {
+            assert!(result.is_err(), "{what} was allowed in the committed view");
+        }
+        pool.rollback(); // ignored in the committed view
+        pool.set_committed_view(false);
+        assert!(pool.in_transaction(), "the writer's transaction survived");
+        assert_eq!(
+            read_tag(&mut pool, a),
+            2,
+            "the writer still sees its change"
+        );
+        pool.commit().unwrap();
+        pool.set_committed_view(true);
+        assert_eq!(read_tag(&mut pool, a), 2, "committed now");
+        assert_eq!(pool.page_count(), 3);
+        pool.set_committed_view(false);
+        pool.check_consistency();
+    }
+
+    #[test]
+    fn reads_in_the_committed_view_never_put_staged_pages_in_the_cache() {
+        // A reader filling the cache while the writer's transaction is open must not
+        // make the writer's later commit or reads see stale or mixed pages.
+        let fs = MemFs::new();
+        let mut pool = mem_pool(&fs, 2);
+        let pages: Vec<PageId> = (0..5)
+            .map(|n| {
+                let id = pool.allocate(PageType::Table).unwrap();
+                write_tag(&mut pool, id, n as u8);
+                id
+            })
+            .collect();
+        pool.begin().unwrap();
+        for &id in &pages {
+            write_tag(&mut pool, id, 100);
+        }
+        pool.set_committed_view(true);
+        for (n, &id) in pages.iter().enumerate() {
+            assert_eq!(read_tag(&mut pool, id), n as u8);
+        }
+        pool.set_committed_view(false);
+        for &id in &pages {
+            assert_eq!(read_tag(&mut pool, id), 100);
+        }
+        pool.commit().unwrap();
+        pool.set_committed_view(true);
+        for &id in &pages {
+            assert_eq!(read_tag(&mut pool, id), 100);
+        }
+        pool.set_committed_view(false);
+        pool.check_consistency();
+        drop(pool);
+        let mut pool = reopen(&fs, 2);
+        for &id in &pages {
+            assert_eq!(read_tag(&mut pool, id), 100);
+        }
+    }
+
+    #[test]
+    fn random_statements_inside_transactions_match_a_model() {
+        // Model: committed contents, the transaction's contents, and the contents at
+        // the statement mark. Statements write, allocate and free; each is released or
+        // undone; transactions commit or roll back; a reader in the committed view
+        // checks the committed contents in between.
+        let fs = MemFs::new();
+        let mut pool = mem_pool(&fs, 3);
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let mut committed: HashMap<PageId, u8> = HashMap::new();
+        let mut txn: Option<HashMap<PageId, u8>> = None;
+        let mut mark: Option<HashMap<PageId, u8>> = None;
+        let mut committed_count = pool.page_count();
+        for step in 0..2000 {
+            match rng.below(10) {
+                0 => {
+                    if txn.is_none() {
+                        pool.begin().unwrap();
+                        txn = Some(committed.clone());
+                    }
+                }
+                1 => {
+                    if let Some(t) = txn.take() {
+                        mark = None;
+                        if rng.below(3) == 0 {
+                            pool.rollback();
+                        } else {
+                            pool.commit().unwrap();
+                            committed = t;
+                            committed_count = pool.page_count();
+                        }
+                    }
+                }
+                2 => {
+                    if let Some(t) = &txn {
+                        if mark.is_none() {
+                            pool.mark_statement().unwrap();
+                            mark = Some(t.clone());
+                        } else if rng.below(2) == 0 {
+                            pool.release_statement();
+                            mark = None;
+                        } else {
+                            pool.undo_statement();
+                            txn = mark.take();
+                        }
+                    }
+                }
+                3 => {
+                    // Another session reads: only committed data.
+                    pool.set_committed_view(true);
+                    assert_eq!(pool.page_count(), committed_count, "step {step}");
+                    for (&id, &tag) in &committed {
+                        assert_eq!(read_tag(&mut pool, id), tag, "step {step}: reader, {id}");
+                    }
+                    pool.set_committed_view(false);
+                }
+                4 => {
+                    if let Some(t) = txn.as_mut() {
+                        let id = pool.allocate(PageType::Table).unwrap();
+                        t.insert(id, 0);
+                    }
+                }
+                5 => {
+                    if let Some(t) = txn.as_mut() {
+                        if let Some(&id) = t.keys().nth(rng.below(t.len().max(1))) {
+                            pool.free(id).unwrap();
+                            t.remove(&id);
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(t) = txn.as_mut() {
+                        if let Some(&id) = t.keys().nth(rng.below(t.len().max(1))) {
+                            let tag = rng.below(250) as u8 + 1;
+                            write_tag(&mut pool, id, tag);
+                            t.insert(id, tag);
+                        }
+                    }
+                }
+            }
+            if let Some(t) = &txn {
+                for (&id, &tag) in t {
+                    assert_eq!(read_tag(&mut pool, id), tag, "step {step}: writer, {id}");
+                }
+            }
+        }
+        if txn.is_some() {
+            pool.rollback();
+        }
+        pool.verify().unwrap();
+        drop(pool);
+        let mut pool = reopen(&fs, 3);
+        for (&id, &tag) in &committed {
+            assert_eq!(read_tag(&mut pool, id), tag);
+        }
+        pool.verify().unwrap();
     }
 
     /// Small deterministic random-number generator (xorshift), so the test needs no
