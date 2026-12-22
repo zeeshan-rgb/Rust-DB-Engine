@@ -11,7 +11,7 @@ documentation, approval. A phase starts only after the previous one is approved.
 | 3     | Records and catalog                  | 1         | Done        |
 | 4     | SQL query engine (and 4b)            | 1 (v0.1)  | Done        |
 | 5     | Indexing                             | 2         | Done        |
-| 6     | WAL and crash recovery               | 2         | In progress |
+| 6     | WAL and crash recovery               | 2         | Done        |
 | 7     | Transactions and concurrency         | 2         | Not started |
 | 8     | Query optimization                   | 2 (v0.2)  | Not started |
 | 9     | Server and networking                | 3         | Not started |
@@ -193,7 +193,10 @@ Design: [phase6/WAL_DESIGN.md](phase6/WAL_DESIGN.md).
   20 caught; the survivor cannot change a result, see the design note §14), benchmark
   ([phase6/BENCHMARKS.md](phase6/BENCHMARKS.md)), specification and docs. One defect
   found and fixed on the way (design note §14).
-- [ ] Phase approval (owner)
+- [x] Phase approval (owner), 2026-12-23, after a crash demo with a killed process
+  (built in e836b91 and earlier steps, CI green)
+
+Phase 6 complete on 2026-12-23.
 
 ## First real milestone
 

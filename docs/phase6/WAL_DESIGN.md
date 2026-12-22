@@ -1,6 +1,7 @@
 # Phase 6 — WAL and Crash Recovery: Design Note
 
 Status: **approved** by the owner on 2026-12-22: all ten recommendations in §12.
+Built as described in §14; the finished phase was approved on 2026-12-23.
 
 Phase 6 makes RustDB keep its promises across crashes: a statement that has returned
 "OK" is still there after the process is killed, the computer loses power or the
