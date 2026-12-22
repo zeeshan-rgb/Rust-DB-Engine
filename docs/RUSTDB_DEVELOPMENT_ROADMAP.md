@@ -10,7 +10,7 @@ documentation, approval. A phase starts only after the previous one is approved.
 | 2     | Storage engine                       | 1         | Done        |
 | 3     | Records and catalog                  | 1         | Done        |
 | 4     | SQL query engine (and 4b)            | 1 (v0.1)  | Done        |
-| 5     | Indexing                             | 2         | In progress |
+| 5     | Indexing                             | 2         | Done        |
 | 6     | WAL and crash recovery               | 2         | Not started |
 | 7     | Transactions and concurrency         | 2         | Not started |
 | 8     | Query optimization                   | 2 (v0.2)  | Not started |
