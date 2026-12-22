@@ -883,9 +883,9 @@ impl BufferPool {
     fn remember(&mut self, id: PageId) {
         let txn = self.txn_mut();
         if let Some(mark) = txn.mark.as_mut() {
-            if !mark.before.contains_key(&id) {
-                mark.before.insert(id, txn.pages.get(&id).cloned());
-            }
+            mark.before
+                .entry(id)
+                .or_insert_with(|| txn.pages.get(&id).cloned());
         }
     }
 
