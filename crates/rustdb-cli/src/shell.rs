@@ -282,19 +282,23 @@ impl Shell {
         Ok(())
     }
 
-    fn database(&mut self) -> rustdb_common::Result<&mut rustdb_catalog::Database> {
-        self.session.database().ok_or_else(|| {
-            Error::InvalidInput("no database is open: open one first (.open FILE)".into())
-        })
+    /// Runs `f` on the open database as the session sees it (Phase 7: a reader sees
+    /// the last commit, the session's own transaction included).
+    fn read<R>(
+        &mut self,
+        f: impl FnOnce(&mut rustdb_catalog::Database) -> rustdb_common::Result<R>,
+    ) -> rustdb_common::Result<R> {
+        if self.session.path().is_none() {
+            return Err(Error::InvalidInput(
+                "no database is open: open one first (.open FILE)".into(),
+            ));
+        }
+        self.session.read_database(f)
     }
 
     fn tables(&mut self, out: &mut dyn Output) -> rustdb_common::Result<()> {
-        let mut names: Vec<String> = self
-            .database()?
-            .tables()
-            .iter()
-            .map(|t| t.name.clone())
-            .collect();
+        let mut names: Vec<String> =
+            self.read(|db| Ok(db.tables().iter().map(|t| t.name.clone()).collect()))?;
         names.sort();
         if names.is_empty() {
             out.out("no tables\n");
@@ -306,37 +310,41 @@ impl Shell {
     }
 
     fn schema(&mut self, table: &str, out: &mut dyn Output) -> rustdb_common::Result<()> {
-        let db = self.database()?;
-        let mut schemas = if table.is_empty() {
-            db.tables().into_iter().cloned().collect()
-        } else {
-            vec![db.table(table)?.clone()]
-        };
-        schemas.sort_by(|a, b| a.name.cmp(&b.name));
-        if schemas.is_empty() {
-            out.out("no tables\n");
-        }
-        for schema in schemas {
-            out.out(&format!("CREATE TABLE {schema};\n"));
-            // The PRIMARY KEY index is part of CREATE TABLE.
-            for index in db.table_indexes(&schema.name)? {
-                if index.primary {
-                    continue;
-                }
-                let columns: Vec<&str> = index
-                    .columns
-                    .iter()
-                    .map(|&c| schema.columns[c].name.as_str())
-                    .collect();
-                let unique = if index.unique { "UNIQUE " } else { "" };
-                out.out(&format!(
-                    "CREATE {unique}INDEX {} ON {} ({});\n",
-                    index.name,
-                    schema.name,
-                    columns.join(", ")
-                ));
+        let text = self.read(|db| {
+            let mut schemas = if table.is_empty() {
+                db.tables().into_iter().cloned().collect()
+            } else {
+                vec![db.table(table)?.clone()]
+            };
+            schemas.sort_by(|a, b| a.name.cmp(&b.name));
+            let mut text = String::new();
+            if schemas.is_empty() {
+                text.push_str("no tables\n");
             }
-        }
+            for schema in schemas {
+                text.push_str(&format!("CREATE TABLE {schema};\n"));
+                // The PRIMARY KEY index is part of CREATE TABLE.
+                for index in db.table_indexes(&schema.name)? {
+                    if index.primary {
+                        continue;
+                    }
+                    let columns: Vec<&str> = index
+                        .columns
+                        .iter()
+                        .map(|&c| schema.columns[c].name.as_str())
+                        .collect();
+                    let unique = if index.unique { "UNIQUE " } else { "" };
+                    text.push_str(&format!(
+                        "CREATE {unique}INDEX {} ON {} ({});\n",
+                        index.name,
+                        schema.name,
+                        columns.join(", ")
+                    ));
+                }
+            }
+            Ok(text)
+        })?;
+        out.out(&text);
         Ok(())
     }
 }

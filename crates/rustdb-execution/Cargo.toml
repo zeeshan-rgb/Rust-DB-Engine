@@ -11,6 +11,7 @@ repository.workspace = true
 rustdb-common.workspace = true
 rustdb-catalog.workspace = true
 rustdb-sql.workspace = true
+rustdb-transaction.workspace = true
 
 [dev-dependencies]
 rustdb-storage.workspace = true

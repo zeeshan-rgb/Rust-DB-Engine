@@ -145,16 +145,19 @@ fn read_committed_sees_only_what_was_committed() {
 }
 
 #[test]
-fn read_committed_without_a_transaction_just_reads() {
+fn read_committed_without_a_transaction_reads_and_refuses_changes() {
     let fs = MemFs::new();
     let mut db = new_db(&fs);
     assert_eq!(
         db.read_committed(|db| rows(db, "people")),
         vec![(1, "ann".into())]
     );
-    // And changes still work outside a transaction (each call is its own).
-    db.read_committed(|db| db.insert("people", row(2, "bob")))
-        .unwrap();
+    let err = db.read_committed(|db| db.insert("people", row(2, "bob")).unwrap_err());
+    assert!(err.to_string().contains("only reading"), "{err}");
+    let err = db.read_committed(|db| db.create_table("x", people()).unwrap_err());
+    assert!(err.to_string().contains("only reading"), "{err}");
+    // Afterwards changes work again.
+    db.insert("people", row(2, "bob")).unwrap();
     assert_eq!(rows(&mut db, "people").len(), 2);
 }
 

@@ -225,12 +225,17 @@ impl Database {
 
     /// Runs `f` seeing only committed data: the pages, page 0 and catalog as the last
     /// commit left them, as if no transaction were open. Every change inside `f` is
-    /// refused. This is how a session that is not the writer reads while another
-    /// session's transaction is open (Phase 7 §3). Without an open transaction it just
-    /// runs `f`.
+    /// refused, with or without an open transaction. This is how a session that is
+    /// not the writer reads while another session's transaction is open (Phase 7 §3).
     pub fn read_committed<R>(&mut self, f: impl FnOnce(&mut Database) -> R) -> R {
-        if !self.pool.in_transaction() || self.pool.in_committed_view() {
+        if self.pool.in_committed_view() {
             return f(self);
+        }
+        if !self.pool.in_transaction() {
+            self.pool.set_committed_view(true);
+            let result = f(self);
+            self.pool.set_committed_view(false);
+            return result;
         }
         let committed = self
             .saved_catalog

@@ -60,7 +60,7 @@ fn rows(s: &mut Session, sql: &str) -> Vec<Vec<String>> {
 }
 
 fn check(s: &mut Session) {
-    let report = s.database().unwrap().check_tables().unwrap();
+    let report = s.check_tables().unwrap();
     assert_eq!(report.unreachable_pages, 0);
 }
 
@@ -130,7 +130,7 @@ fn a_two_column_unique_index_is_checked_when_either_column_changes() {
     // Row 1 takes (2, 'x') from row 4, which moves on in the same UPDATE: allowed
     // since Phase 7 (D7). Then moved back.
     ok(&mut s, "UPDATE t SET a = a + 1 WHERE b = 'x'");
-    s.database().unwrap().check_tables().unwrap();
+    s.check_tables().unwrap();
     ok(&mut s, "UPDATE t SET a = a - 1 WHERE b = 'x'");
     let e = err(&mut s, "UPDATE t SET b = 'y' WHERE id = 1");
     assert!(e.contains("another row already has it"), "{e}");
@@ -271,7 +271,7 @@ fn statements_agree_with_a_model() {
                     .map(|(id, (e, n))| vec![id.to_string(), sql_email(e), n.to_string()])
                     .collect();
                 assert_eq!(got, want, "seed {seed} step {step}");
-                let report = s.database().unwrap().check_tables().unwrap();
+                let report = s.check_tables().unwrap();
                 assert_eq!(report.index_entries, 3 * model.len() as u64);
             }
         }

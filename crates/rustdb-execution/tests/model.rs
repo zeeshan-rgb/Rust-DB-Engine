@@ -1042,7 +1042,7 @@ fn model_run(seed: u64, steps: usize, indexed: bool) -> [u32; 10] {
         }
     }
     assert_eq!(select_all(&mut s), model.sorted_by_id());
-    s.database().unwrap().check_tables().unwrap();
+    s.check_tables().unwrap();
     s.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     model.seen

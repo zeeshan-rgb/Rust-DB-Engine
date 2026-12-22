@@ -509,7 +509,7 @@ fn create_database_makes_a_file_and_does_not_switch() {
 fn without_an_open_database() {
     let mut s = Session::new();
     assert!(s.path().is_none());
-    assert!(s.database().is_none());
+    assert!(s.path().is_none());
     let e = fails(&mut s, "SELECT 1 FROM t");
     assert!(matches!(e, Error::InvalidInput(_)));
     assert!(e.to_string().contains("no database is open"), "{e}");

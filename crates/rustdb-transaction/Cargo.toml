@@ -1,0 +1,15 @@
+[package]
+name = "rustdb-transaction"
+description = "RustDB transactions between sessions: the shared engine and the writer token"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rustdb-common.workspace = true
+rustdb-catalog.workspace = true
+
+[dev-dependencies]
+rustdb-storage.workspace = true

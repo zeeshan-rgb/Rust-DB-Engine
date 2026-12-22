@@ -6,6 +6,7 @@ members = [
     "crates/rustdb-catalog",
     "crates/rustdb-index",
     "crates/rustdb-sql",
+    "crates/rustdb-transaction",
     "crates/rustdb-execution",
     "crates/rustdb-cli",
 ]
@@ -24,4 +25,5 @@ rustdb-storage = { path = "crates/rustdb-storage" }
 rustdb-catalog = { path = "crates/rustdb-catalog" }
 rustdb-index = { path = "crates/rustdb-index" }
 rustdb-sql = { path = "crates/rustdb-sql" }
+rustdb-transaction = { path = "crates/rustdb-transaction" }
 rustdb-execution = { path = "crates/rustdb-execution" }

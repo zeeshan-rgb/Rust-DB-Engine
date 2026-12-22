@@ -13,11 +13,22 @@
 //!
 //! CREATE DATABASE (decision D2) creates `name.rdb` next to the open database, or in
 //! the current folder if none is open, and does not switch to it.
+//!
+//! **Several sessions on one database** (Phase 7): a session holds a connection to an
+//! [`Engine`]. [`Session::open`] opens an engine of its own; [`Session::connect`]
+//! joins one that other sessions (other threads) use too. `BEGIN` makes the session
+//! the database's one writer until `COMMIT` or `ROLLBACK`; meanwhile other sessions'
+//! SELECTs see the last commit, and their changes wait (up to the busy timeout, then
+//! fail as busy). A changing statement outside `BEGIN` is a writer for its own length.
+//! See docs/phase7/TRANSACTIONS_DESIGN.md.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use rustdb_catalog::Database;
+use rustdb_catalog::{Database, TablesReport};
 use rustdb_common::{Error, Result};
+use rustdb_sql::Statement;
+use rustdb_transaction::{Connection, Engine};
 
 use crate::binder::bind;
 use crate::executor::{execute, StatementResult};
@@ -25,7 +36,15 @@ use crate::executor::{execute, StatementResult};
 /// The open database, and the place SQL statements run.
 #[derive(Default)]
 pub struct Session {
-    open: Option<(PathBuf, Database)>,
+    open: Option<Open>,
+}
+
+struct Open {
+    path: PathBuf,
+    // Field order matters: the connection (which may roll back) goes before the
+    // engine handle.
+    connection: Connection,
+    engine: Engine,
 }
 
 impl Session {
@@ -34,45 +53,82 @@ impl Session {
         Session::default()
     }
 
+    /// A session on a database other sessions may share.
+    pub fn connect(engine: &Engine) -> Session {
+        Session {
+            open: Some(Open {
+                path: engine.path().to_path_buf(),
+                connection: engine.connect(),
+                engine: engine.clone(),
+            }),
+        }
+    }
+
     /// Opens the database file at `path`, creating it if it does not exist. Closes the
     /// database open before, first (so opening the same file again works). If opening
     /// fails, no database is open afterwards.
     pub fn open(&mut self, path: impl AsRef<Path>) -> Result<()> {
         self.close()?;
         let path = path.as_ref();
-        let db = if path.exists() {
-            Database::open(path)?
+        let engine = if path.exists() {
+            Engine::open(path)?
         } else {
-            Database::create(path)?
+            Engine::create(path)?
         };
-        self.open = Some((path.to_path_buf(), db));
+        *self = Session::connect(&engine);
         Ok(())
     }
 
-    /// Closes the open database, writing everything to its file. Does nothing if none
-    /// is open.
+    /// Leaves the open database, rolling back a transaction left open. If no other
+    /// session uses the database, it is closed, writing everything to its file. Does
+    /// nothing if none is open.
     pub fn close(&mut self) -> Result<()> {
         match self.open.take() {
-            Some((_, db)) => db.close(),
+            Some(Open {
+                connection, engine, ..
+            }) => {
+                drop(connection);
+                engine.close()
+            }
             None => Ok(()),
         }
     }
 
     /// The file of the open database.
     pub fn path(&self) -> Option<&Path> {
-        self.open.as_ref().map(|(path, _)| path.as_path())
+        self.open.as_ref().map(|open| open.path.as_path())
+    }
+
+    /// The engine of the open database, to connect more sessions to it.
+    pub fn engine(&self) -> Option<&Engine> {
+        self.open.as_ref().map(|open| &open.engine)
     }
 
     /// Whether a transaction opened with `BEGIN` is open.
     pub fn in_transaction(&self) -> bool {
         self.open
             .as_ref()
-            .is_some_and(|(_, db)| db.in_transaction())
+            .is_some_and(|open| open.connection.in_transaction())
     }
 
-    /// The open database, for things that are not SQL (the shell's `.tables`).
-    pub fn database(&mut self) -> Option<&mut Database> {
-        self.open.as_mut().map(|(_, db)| db)
+    /// How long a statement waits while another session is the writer (default 5
+    /// seconds; zero means do not wait).
+    pub fn set_busy_timeout(&mut self, timeout: Duration) {
+        if let Some(open) = self.open.as_mut() {
+            open.connection.set_busy_timeout(timeout);
+        }
+    }
+
+    /// Runs `f` on the database as this session sees it, for things that are not SQL
+    /// (the shell's `.tables`). `f` must only read.
+    pub fn read_database<R>(&mut self, f: impl FnOnce(&mut Database) -> Result<R>) -> Result<R> {
+        self.connection()?.read(f)
+    }
+
+    /// Checks every table and index (`Database::check_tables`). Waits to be the only
+    /// user of the database; refused inside a transaction.
+    pub fn check_tables(&mut self) -> Result<TablesReport> {
+        self.connection()?.exclusive(|db| db.check_tables())
     }
 
     /// Runs every statement in `sql`, in order. Returns one result per statement run;
@@ -95,17 +151,41 @@ impl Session {
         results
     }
 
-    fn run(&mut self, statement: &rustdb_sql::Statement) -> Result<StatementResult> {
-        if let rustdb_sql::Statement::CreateDatabase { name } = statement {
+    fn connection(&mut self) -> Result<&mut Connection> {
+        match self.open.as_mut() {
+            Some(open) => Ok(&mut open.connection),
+            None => Err(Error::InvalidInput(
+                "no database is open: open one first (.open FILE in the shell)".into(),
+            )),
+        }
+    }
+
+    fn run(&mut self, statement: &Statement) -> Result<StatementResult> {
+        if let Statement::CreateDatabase { name } = statement {
             return self.create_database(name);
         }
-        let Some((_, db)) = self.open.as_mut() else {
-            return Err(Error::InvalidInput(
-                "no database is open: open one first (.open FILE in the shell)".into(),
-            ));
+        let connection = self.connection()?;
+        let done = |message: &str| {
+            Ok(StatementResult::Done {
+                message: message.into(),
+            })
         };
-        let bound = bind(statement, db)?;
-        execute(&bound, db)
+        match statement {
+            Statement::Begin => {
+                connection.begin()?;
+                done("started a transaction")
+            }
+            Statement::Commit => {
+                connection.commit()?;
+                done("committed")
+            }
+            Statement::Rollback => {
+                connection.rollback()?;
+                done("rolled back")
+            }
+            s if s.is_read_only() => connection.read(|db| execute(&bind(s, db)?, db)),
+            s => connection.write(|db| execute(&bind(s, db)?, db)),
+        }
     }
 
     /// Creates `name.rdb` next to the open database (or in the current folder), and

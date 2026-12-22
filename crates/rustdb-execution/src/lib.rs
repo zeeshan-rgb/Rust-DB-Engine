@@ -26,4 +26,5 @@ pub use binder::{
 pub use executor::{execute, Operator, StatementResult};
 pub use expr::{compare, BoundExpr, BoundSubquery, Env, SubqueryKind};
 pub use planner::{plan_select, IndexRange, Plan};
+pub use rustdb_transaction::{Engine, DEFAULT_BUSY_TIMEOUT};
 pub use session::Session;
