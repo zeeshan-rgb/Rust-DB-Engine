@@ -13,7 +13,7 @@ documentation, approval. A phase starts only after the previous one is approved.
 | 5     | Indexing                             | 2         | Done        |
 | 6     | WAL and crash recovery               | 2         | Done        |
 | 7     | Transactions and concurrency         | 2         | Done        |
-| 8     | Query optimization                   | 2 (v0.2)  | Not started |
+| 8     | Query optimization                   | 2 (v0.2)  | In progress |
 | 9     | Server and networking                | 3         | Not started |
 | 10    | Security                             | 3         | Not started |
 | 11    | Backup and administration            | 3         | Not started |
@@ -216,6 +216,20 @@ Design: [phase7/TRANSACTIONS_DESIGN.md](phase7/TRANSACTIONS_DESIGN.md). New crat
 - [x] Phase approval (owner), 2026-12-23 (built in d507fcd and earlier steps, CI green)
 
 Phase 7 complete on 2026-12-23.
+
+## Phase 8 checklist
+
+Design: [phase8/OPTIMIZER_DESIGN.md](phase8/OPTIMIZER_DESIGN.md).
+
+- [x] Design note drafted
+- [ ] Decisions D1–D8 approved (owner)
+- [ ] Step 1: faster table scan, cost constants
+- [ ] Step 2: `ANALYZE`, statistics records, file format 4 and upgrade
+- [ ] Step 3: estimates, scan or index by cost, IN lists, EXPLAIN with estimates
+- [ ] Step 4: early filters, index join, join order
+- [ ] Step 5: ORDER BY through an index, top-N, MIN and MAX, `EXPLAIN ANALYZE`
+- [ ] Step 6: model test with forced plans, mutation check, benchmark, docs
+- [ ] Phase approval (owner)
 
 ## First real milestone
 
