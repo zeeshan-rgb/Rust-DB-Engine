@@ -8,6 +8,7 @@
 //! - [`heap`]: a table's rows across a chain of pages; row ids
 //! - [`catalog`]: table and index definitions, stored on Metadata pages
 //! - [`index`]: index upkeep, index scans and the format upgrade (Phase 5)
+//! - [`stats`]: what `ANALYZE` counts, and its catalog records (Phase 8)
 //! - [`Database`]: one handle that ties it together (used by Phase 4)
 //!
 //! All page changes go through the `BufferPool`, inside its transactions: every
@@ -22,6 +23,7 @@ pub mod index;
 pub mod key;
 pub mod row;
 pub mod slotted;
+pub mod stats;
 pub mod types;
 
 #[cfg(test)]
@@ -36,4 +38,8 @@ pub use heap::RowId;
 pub use index::{IndexScan, UpgradeReport};
 pub use key::{decode_key, encode_key, MAX_KEY_SIZE};
 pub use rustdb_index::KeyBound;
+pub use stats::{
+    histogram_key, AnalyzeReport, ColumnStatistics, IndexStatistics, TableStatistics,
+    HISTOGRAM_RANGES, MAX_BOUND_SIZE,
+};
 pub use types::{Column, DataType, Row, TableId, TableSchema, Value};

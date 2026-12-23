@@ -33,6 +33,9 @@
 //!
 //! The fixed fields come first, so changing the root (REINDEX) never changes the size.
 //!
+//! **Statistics records** (format version 4, Phase 8) start with the marker
+//! `u32::MAX`, which is never a table id; see [`crate::stats`].
+//!
 //! **Size limit.** A catalog record is one slotted-page record, so it can be at most
 //! [`MAX_CATALOG_RECORD_SIZE`] (4048) bytes. Its exact size is
 //! [`catalog_record_size`]: 20 + table name + 4 + name per column. The largest
@@ -42,18 +45,22 @@
 //! checked before anything is allocated or written.
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use rustdb_common::{Error, Result};
-
-/// Indexes, and their catalog records, exist from file format 2 on.
-pub(crate) const FIRST_FORMAT_WITH_INDEXES: u32 = 2;
 use rustdb_storage::{BufferPool, PageId};
 
 use crate::heap::{Chain, Cursor, RowId};
 use crate::slotted::MAX_RECORD_SIZE;
+use crate::stats::{self, TableStatistics, STATISTICS_MARKER};
 use crate::types::{
     check_new_column, check_new_table, normalize_name, Column, DataType, TableId, TableSchema,
 };
+
+/// Indexes, and their catalog records, exist from file format 2 on.
+pub(crate) const FIRST_FORMAT_WITH_INDEXES: u32 = 2;
+/// Statistics records exist from file format 4 on.
+const FIRST_FORMAT_WITH_STATISTICS: u32 = 4;
 
 const FLAG_NOT_NULL: u8 = 1;
 const FLAG_PRIMARY_KEY: u8 = 2;
@@ -124,6 +131,11 @@ pub struct IndexInfo {
 pub struct Catalog {
     tables: BTreeMap<String, TableInfo>,
     indexes: BTreeMap<String, IndexInfo>,
+    /// What the last ANALYZE of each table found. Shared, because the catalog is
+    /// copied at the start of every statement.
+    statistics: BTreeMap<TableId, Arc<TableStatistics>>,
+    /// Where each statistics record is stored.
+    statistics_records: BTreeMap<stats::RecordKey, RowId>,
     /// Last page of the catalog chain (`None` until the first table is created).
     last_page: Option<PageId>,
     next_id: TableId,
@@ -135,6 +147,8 @@ impl Catalog {
         let mut catalog = Catalog {
             tables: BTreeMap::new(),
             indexes: BTreeMap::new(),
+            statistics: BTreeMap::new(),
+            statistics_records: BTreeMap::new(),
             last_page: None,
             next_id: 1,
         };
@@ -142,6 +156,7 @@ impl Catalog {
             return Ok(catalog);
         };
         let mut ids = HashSet::new();
+        let mut found_statistics = Vec::new();
         let mut cursor = Cursor::new(Chain::CATALOG, root);
         while let Some((rid, bytes)) = cursor.next(pool)? {
             if bytes.len() >= 4 && bytes[..4] == INDEX_MARKER.to_le_bytes() {
@@ -164,6 +179,23 @@ impl Catalog {
                         Error::Corrupt("catalog contains the largest possible id".into())
                     })?);
                 catalog.indexes.insert(index.name.clone(), index);
+                continue;
+            }
+            if bytes.len() >= 4 && bytes[..4] == STATISTICS_MARKER.to_le_bytes() {
+                if pool.header().format_version < FIRST_FORMAT_WITH_STATISTICS {
+                    return Err(Error::Corrupt(format!(
+                        "catalog record {rid} is a statistics record, but the file uses \
+                         format {}, which has none",
+                        pool.header().format_version
+                    )));
+                }
+                let (key, record) = stats::decode(&bytes)?;
+                if catalog.statistics_records.insert(key, rid).is_some() {
+                    return Err(Error::Corrupt(format!(
+                        "catalog record {rid} repeats a statistics record"
+                    )));
+                }
+                found_statistics.push((key, record));
                 continue;
             }
             let info = decode_table(&bytes, rid)?;
@@ -194,7 +226,106 @@ impl Catalog {
         }
         catalog.last_page = Chain::CATALOG.pages(pool, root)?.last().copied();
         catalog.check_indexes(pool.page_count())?;
+        catalog.load_statistics(found_statistics)?;
         Ok(catalog)
+    }
+
+    /// Puts the statistics records together, table by table, checking them.
+    fn load_statistics(&mut self, records: Vec<(stats::RecordKey, stats::Record)>) -> Result<()> {
+        let mut by_table: BTreeMap<TableId, Vec<_>> = BTreeMap::new();
+        for (key, record) in records {
+            let table = match &record {
+                stats::Record::Index(_) => {
+                    let index = self.indexes.values().find(|i| i.id == key.1);
+                    index.map(|i| i.table).ok_or_else(|| {
+                        Error::Corrupt(format!(
+                            "statistics of index {}, which does not exist",
+                            key.1
+                        ))
+                    })?
+                }
+                _ => key.1,
+            };
+            by_table.entry(table).or_default().push((key, record));
+        }
+        for (table, records) in by_table {
+            let info = self
+                .tables
+                .values()
+                .find(|t| t.schema.id == table)
+                .ok_or_else(|| {
+                    Error::Corrupt(format!("statistics of table {table}, which does not exist"))
+                })?;
+            let indexes: Vec<(u32, usize)> = self
+                .table_indexes(table)
+                .iter()
+                .map(|i| (i.id, i.columns.len()))
+                .collect();
+            let statistics = stats::assemble(&info.schema.column_types(), &indexes, records)
+                .map_err(|e| Error::Corrupt(format!("table {}: {e}", info.schema.name)))?;
+            self.statistics.insert(table, Arc::new(statistics));
+        }
+        Ok(())
+    }
+
+    /// What the last ANALYZE of the table found, if there was one.
+    pub fn statistics(&self, table: TableId) -> Option<Arc<TableStatistics>> {
+        self.statistics.get(&table).cloned()
+    }
+
+    /// Stores the statistics of a table, replacing older ones.
+    pub(crate) fn set_statistics(
+        &mut self,
+        pool: &mut BufferPool,
+        info: &TableInfo,
+        statistics: TableStatistics,
+    ) -> Result<()> {
+        let mut last = self
+            .last_page
+            .ok_or_else(|| Error::Corrupt("catalog has no pages".into()))?;
+        let table = info.schema.id;
+        for (key, bytes) in stats::encode(table, &statistics, &info.schema.column_types()) {
+            let (rid, new_last) = match self.statistics_records.get(&key) {
+                // Same size as before, so this is always an in-place update.
+                Some(&rid) => Chain::CATALOG
+                    .update(pool, last, rid, &bytes)?
+                    .ok_or_else(|| {
+                        Error::Corrupt(format!(
+                            "a statistics record of table {} is missing",
+                            info.schema.name
+                        ))
+                    })?,
+                None => Chain::CATALOG.insert(pool, last, &bytes)?,
+            };
+            last = new_last;
+            self.last_page = Some(last);
+            self.statistics_records.insert(key, rid);
+        }
+        self.statistics.insert(table, Arc::new(statistics));
+        Ok(())
+    }
+
+    /// Deletes the statistics records whose key `matches`.
+    fn remove_statistics(
+        &mut self,
+        pool: &mut BufferPool,
+        matches: impl Fn(&stats::RecordKey) -> bool,
+    ) -> Result<()> {
+        let keys: Vec<_> = self
+            .statistics_records
+            .keys()
+            .filter(|k| matches(k))
+            .copied()
+            .collect();
+        for key in keys {
+            let rid = self.statistics_records.remove(&key).expect("just listed");
+            if !Chain::CATALOG.delete(pool, rid)? {
+                return Err(Error::Corrupt(format!(
+                    "statistics record {rid} is missing"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Checks every index definition against the tables (after all records are read,
@@ -324,6 +455,11 @@ impl Catalog {
             )));
         }
         self.indexes.remove(&index.name);
+        let key = stats::index_key(index.id);
+        self.remove_statistics(pool, |k| *k == key)?;
+        if let Some(statistics) = self.statistics.get_mut(&index.table) {
+            Arc::make_mut(statistics).indexes.remove(&index.id);
+        }
         Ok(index)
     }
 
@@ -437,6 +573,8 @@ impl Catalog {
             )));
         }
         self.tables.remove(&info.schema.name);
+        self.remove_statistics(pool, |k| stats::is_of_table(k, info.schema.id))?;
+        self.statistics.remove(&info.schema.id);
         Chain::table(info.schema.id).free_all(pool, info.first_page)
     }
 
@@ -467,6 +605,9 @@ impl Catalog {
             })?;
         changed.catalog_rid = rid;
         self.last_page = Some(new_catalog_last);
+        if let Some(statistics) = self.statistics.get_mut(&changed.schema.id) {
+            Arc::make_mut(statistics).columns.push(None);
+        }
         self.tables.insert(changed.schema.name.clone(), changed);
         Ok(())
     }

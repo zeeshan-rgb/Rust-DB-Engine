@@ -192,7 +192,16 @@ impl BufferPool {
 
     pub fn open_in(fs: &dyn FileSystem, path: &Path, capacity: usize) -> Result<BufferPool> {
         BufferPool::check_capacity(capacity)?;
-        let disk = DiskManager::open_in(fs, path)?;
+        BufferPool::open_logged(fs, path, DiskManager::open_in(fs, path)?, capacity)
+    }
+
+    /// Opens a file that has a log (format 3 or later), replaying the log if needed.
+    fn open_logged(
+        fs: &dyn FileSystem,
+        path: &Path,
+        disk: DiskManager,
+        capacity: usize,
+    ) -> Result<BufferPool> {
         let header = *disk.header();
         let log = wal_path(path);
         let (wal, recovered) = if fs.exists(&log) {
@@ -255,10 +264,13 @@ impl BufferPool {
         Ok(pool)
     }
 
-    /// Opens a file of the current format or an older one, for `rustdb upgrade`. There
-    /// is no log until [`BufferPool::finish_upgrade`] makes one; transactions commit
-    /// into the cache without being logged, so the upgrade is not crash safe (back the
-    /// file up first, as the upgrade's help says).
+    /// Opens a file of the current format or an older one, for `rustdb upgrade`.
+    ///
+    /// A file of format 3 has a log: it is replayed first, and the upgrade is logged
+    /// like any other change, so a crash leaves the old file or the upgraded one.
+    /// Before format 3 there is no log until [`BufferPool::finish_upgrade`] makes one;
+    /// transactions commit into the cache without being logged, so that upgrade is not
+    /// crash safe (back the file up first, as the upgrade's help says).
     pub fn open_for_upgrade(path: impl AsRef<Path>, capacity: usize) -> Result<BufferPool> {
         BufferPool::open_for_upgrade_in(&OsFs, path.as_ref(), capacity)
     }
@@ -270,14 +282,24 @@ impl BufferPool {
     ) -> Result<BufferPool> {
         BufferPool::check_capacity(capacity)?;
         let disk = DiskManager::open_any_version(fs, path)?;
+        if disk.header().format_version >= 3 {
+            return BufferPool::open_logged(fs, path, disk, capacity);
+        }
         let mut pool = BufferPool::new(disk, None, Mode::Upgrade, capacity);
         pool.max_txn_pages = usize::MAX;
         Ok(pool)
     }
 
-    /// The last step of an upgrade: writes every page, creates the log with a new
-    /// database id, and only then writes the current format version into page 0.
+    /// The last step of an upgrade. From format 3: one logged transaction that writes
+    /// the current format version into page 0. From an older format: writes every page,
+    /// creates the log with a new database id, and only then writes the version.
     pub fn finish_upgrade(&mut self, fs: &dyn FileSystem) -> Result<()> {
+        if self.mode == Mode::Normal && self.disk.header().format_version < FORMAT_VERSION {
+            self.begin()?;
+            self.txn_mut().header.format_version = FORMAT_VERSION;
+            self.commit()?;
+            return self.flush();
+        }
         if self.mode != Mode::Upgrade {
             return Err(Error::InvalidInput("not opened for an upgrade".into()));
         }
@@ -1555,6 +1577,44 @@ mod tests {
         let mut pool = reopen(&fs, 4);
         assert_eq!(pool.header().format_version, FORMAT_VERSION);
         assert_eq!((read_tag(&mut pool, a), read_tag(&mut pool, b)), (6, 8));
+    }
+
+    /// A format 3 file whose last change is only in the log, and the upgrade crashing
+    /// at every write: afterwards the file is either still format 3 or upgraded, and
+    /// upgrading (again) ends with both changes there.
+    #[test]
+    fn an_upgrade_from_format_3_is_crash_safe() {
+        for writes in 0..12 {
+            let fs = MemFs::new();
+            let mut pool = mem_pool(&fs, 4);
+            let a = pool.allocate(PageType::Table).unwrap();
+            write_tag(&mut pool, a, 6);
+            pool.begin().unwrap();
+            pool.txn_mut().header.format_version = 3;
+            pool.commit().unwrap();
+            pool.flush().unwrap();
+            write_tag(&mut pool, a, 7); // only in the log
+            std::mem::forget(pool);
+            fs.crash(Crash::LoseAll);
+            assert!(BufferPool::open_in(&fs, Path::new(DB), 4).is_err());
+
+            fs.fail_after(writes);
+            let result = BufferPool::open_for_upgrade_in(&fs, Path::new(DB), 4)
+                .and_then(|mut p| p.finish_upgrade(&fs).map(|()| p));
+            let finished = result.is_ok();
+            std::mem::forget(result);
+            fs.crash(Crash::LoseAll);
+            if !finished {
+                let mut pool = BufferPool::open_for_upgrade_in(&fs, Path::new(DB), 4).unwrap();
+                if pool.header().format_version < FORMAT_VERSION {
+                    pool.finish_upgrade(&fs).unwrap();
+                }
+                pool.close().unwrap();
+            }
+            let mut pool = reopen(&fs, 4);
+            assert_eq!(pool.header().format_version, FORMAT_VERSION);
+            assert_eq!(read_tag(&mut pool, a), 7, "after {writes} writes");
+        }
     }
 
     /// Writes damage around the pool, as a bug or a bad disk could.

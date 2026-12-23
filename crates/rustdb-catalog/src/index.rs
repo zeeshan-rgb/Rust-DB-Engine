@@ -15,7 +15,7 @@ use std::path::Path;
 
 use rustdb_common::{Error, Result, FORMAT_VERSION};
 use rustdb_index::{BTree, KeyBound, RangeCursor};
-use rustdb_storage::{BufferPool, PageId};
+use rustdb_storage::{BufferPool, DiskManager, FileSystem, OsFs, PageId};
 
 use crate::catalog::{primary_key_index_name, Catalog, IndexInfo, TableInfo, MAX_INDEX_COLUMNS};
 use crate::database::{Database, DEFAULT_CACHE_PAGES};
@@ -37,7 +37,7 @@ pub struct UpgradeReport {
     pub rows_indexed: u64,
 }
 
-fn tree(index: &IndexInfo) -> BTree {
+pub(crate) fn tree(index: &IndexInfo) -> BTree {
     BTree::open(index.id, index.root)
 }
 
@@ -583,23 +583,34 @@ impl Database {
     }
 
     /// Converts a file of an older format to the current one (Phase 5 decision D10,
-    /// Phase 6 decision D9): checks the whole file, builds every missing PRIMARY KEY
-    /// index (format 1), writes every page, creates the write-ahead log with a new
-    /// database id, and writes the new version number into page 0 last. If it fails
-    /// with an error, nothing it did reaches the file (each index is built in a
-    /// transaction). The upgrade itself is not logged, so it is not crash safe: if the
+    /// Phase 6 decision D9). It checks the whole file first and writes the new version
+    /// number last.
+    ///
+    /// From format 3 (Phase 8 decision D3) nothing else changes: the log is replayed if
+    /// needed, and the new version number is one logged transaction, so a crash leaves
+    /// the old file or the upgraded one.
+    ///
+    /// From formats 1 and 2 it builds every missing PRIMARY KEY index (format 1),
+    /// writes every page and creates the write-ahead log with a new database id. If it
+    /// fails with an error, nothing it did reaches the file (each index is built in a
+    /// transaction). This upgrade is not logged, so it is not crash safe: if the
     /// process dies part way, the old file may be left with pages it cannot read;
     /// restore the backup made before (the command's help says to make one).
     pub fn upgrade(path: impl AsRef<Path>) -> Result<UpgradeReport> {
-        let path = path.as_ref();
-        let mut pool = BufferPool::open_for_upgrade(path, DEFAULT_CACHE_PAGES)?;
-        let from_version = pool.header().format_version;
+        Database::upgrade_in(&OsFs, path.as_ref())
+    }
+
+    pub fn upgrade_in(fs: &dyn FileSystem, path: &Path) -> Result<UpgradeReport> {
+        let from_version = DiskManager::open_any_version(fs, path)?
+            .header()
+            .format_version;
         if from_version == FORMAT_VERSION {
             return Err(Error::InvalidInput(format!(
                 "{} already uses file format {FORMAT_VERSION}; there is nothing to upgrade",
                 path.display()
             )));
         }
+        let mut pool = BufferPool::open_for_upgrade_in(fs, path, DEFAULT_CACHE_PAGES)?;
         let catalog = Catalog::load(&mut pool)?;
         let mut db = Database::new(pool, catalog);
         db.check_tables()?;
@@ -626,7 +637,11 @@ impl Database {
             report.indexes_built += 1;
             report.rows_indexed += db.table_stats(&info.schema.name)?.rows;
         }
-        db.pool.finish_upgrade(&rustdb_storage::OsFs)?;
+        // An earlier upgrade can have crashed with its last step only in the log, which
+        // opening the file just replayed.
+        if db.format_version() != FORMAT_VERSION {
+            db.pool.finish_upgrade(fs)?;
+        }
         db.close()?;
         Ok(report)
     }

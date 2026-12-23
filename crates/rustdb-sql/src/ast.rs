@@ -50,6 +50,11 @@ pub enum Statement {
     Reindex {
         table: String,
     },
+    /// `ANALYZE` or `ANALYZE table`: count every table's rows, or one table's, for the
+    /// planner (Phase 8).
+    Analyze {
+        table: Option<String>,
+    },
     /// `EXPLAIN statement`: show the plan instead of running it (Phase 5, D9). Never
     /// holds another EXPLAIN.
     Explain(Box<Statement>),
@@ -649,6 +654,8 @@ impl fmt::Display for Statement {
             }
             Statement::DropIndex { name } => write!(f, "DROP INDEX {name}"),
             Statement::Reindex { table } => write!(f, "REINDEX {table}"),
+            Statement::Analyze { table: None } => write!(f, "ANALYZE"),
+            Statement::Analyze { table: Some(table) } => write!(f, "ANALYZE {table}"),
             Statement::Explain(statement) => write!(f, "EXPLAIN {statement}"),
             Statement::Begin => write!(f, "BEGIN"),
             Statement::Commit => write!(f, "COMMIT"),

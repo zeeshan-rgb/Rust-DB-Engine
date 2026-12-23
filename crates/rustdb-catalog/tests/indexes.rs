@@ -261,6 +261,54 @@ fn a_format_2_file_is_refused_then_upgraded_with_its_indexes() {
     db.check_tables().unwrap();
 }
 
+/// The fixture's last two changes are only in its log.
+#[test]
+fn a_format_3_file_is_refused_then_upgraded_with_its_log() {
+    let dir = TempDir::new();
+    let path = dir.file("old3.rdb");
+    let wal = rustdb_storage::wal_path(&path);
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    std::fs::copy(data.join("format3.rdb"), &path).unwrap();
+    std::fs::copy(data.join("format3.rdb-wal"), &wal).unwrap();
+    let before = (std::fs::read(&path).unwrap(), std::fs::read(&wal).unwrap());
+    let err = Database::open(&path)
+        .err()
+        .expect("a format 3 file was opened");
+    assert!(err.to_string().contains("uses file format 3"), "{err}");
+    let mut db = Database::open_read_only(&path).unwrap();
+    assert_eq!(db.format_version(), 3);
+    assert_eq!(db.check_tables().unwrap().rows, 605);
+    drop(db);
+    let after = (std::fs::read(&path).unwrap(), std::fs::read(&wal).unwrap());
+    assert!(before == after, "the file or its log was changed");
+
+    let report = Database::upgrade(&path).unwrap();
+    assert_eq!(
+        (report.from_version, report.to_version),
+        (3, FORMAT_VERSION)
+    );
+    assert_eq!((report.indexes_built, report.rows_indexed), (0, 0));
+    let err = Database::upgrade(&path).unwrap_err();
+    assert!(err.to_string().contains("nothing to upgrade"), "{err}");
+
+    let mut db = Database::open(&path).unwrap();
+    assert_eq!(db.format_version(), FORMAT_VERSION);
+    let check = db.check_tables().unwrap();
+    assert_eq!((check.tables, check.rows), (4, 605));
+    let notes = all_rows(&mut db, "notes");
+    assert!(notes
+        .values()
+        .any(|r| r[0] == Value::from("only in the log")));
+    let rid = db.find_by_primary_key("customers", &50.into()).unwrap();
+    let row = db.get("customers", rid.unwrap()).unwrap().unwrap();
+    assert_eq!(row[2], Value::from("log town"));
+    assert_eq!(db.statistics("customers").unwrap(), None);
+    db.analyze(None).unwrap();
+    db.close().unwrap();
+    let db = Database::open(&path).unwrap();
+    assert_eq!(db.statistics("orders").unwrap().unwrap().rows, 380);
+}
+
 // ---- upkeep on insert, update and delete ----
 
 fn people() -> Vec<Column> {

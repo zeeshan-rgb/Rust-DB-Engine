@@ -38,6 +38,7 @@
 //! create_index := CREATE [UNIQUE] INDEX name ON name ( name (, name)* )
 //! drop_index   := DROP INDEX name
 //! reindex      := REINDEX name
+//! analyze      := ANALYZE [name]           (Phase 8)
 //! explain      := EXPLAIN statement        (not EXPLAIN again)
 //! ```
 //!
@@ -49,7 +50,7 @@
 //! rollback := ROLLBACK [TRANSACTION]
 //! ```
 //!
-//! `UNIQUE`, `INDEX`, `REINDEX`, `EXPLAIN` and the transaction words are not reserved
+//! `UNIQUE`, `INDEX`, `REINDEX`, `ANALYZE`, `EXPLAIN` and the transaction words are not reserved
 //! words: like type names, they are recognised only where they stand above, so tables
 //! and columns called `index` or `end` (made before) can still be named.
 //!
@@ -221,7 +222,7 @@ impl Parser {
 
     fn statement(&mut self) -> Result<Statement> {
         const STATEMENT: &str = "a statement (SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, \
-             REINDEX, EXPLAIN, BEGIN, COMMIT, ROLLBACK)";
+             REINDEX, ANALYZE, EXPLAIN, BEGIN, COMMIT, ROLLBACK)";
         if let Some(statement) = self.transaction_control()? {
             return Ok(statement);
         }
@@ -234,6 +235,14 @@ impl Parser {
         if self.eat_word("reindex") {
             let table = self.name("table name")?;
             return Ok(Statement::Reindex { table });
+        }
+        if self.eat_word("analyze") {
+            let table = if self.at(&TokenKind::Semicolon) || self.at(&TokenKind::Eof) {
+                None
+            } else {
+                Some(self.name("table name")?)
+            };
+            return Ok(Statement::Analyze { table });
         }
         let TokenKind::Keyword(keyword) = self.peek().kind else {
             return Err(self.unexpected(STATEMENT));
@@ -1541,6 +1550,9 @@ mod tests {
             ("create index i on t(a)", "CREATE INDEX i ON t (a)"),
             ("drop index i", "DROP INDEX i"),
             ("reindex t", "REINDEX t"),
+            ("analyze", "ANALYZE"),
+            ("analyze t;", "ANALYZE t"),
+            ("select analyze from analyze", "SELECT analyze FROM analyze"),
             (
                 "explain select a from t where a = 1",
                 "EXPLAIN SELECT a FROM t WHERE a = 1",
@@ -1617,7 +1629,9 @@ mod tests {
             ("explain", "expected a statement"),
             ("explain explain select 1", "not EXPLAIN again"),
             ("explain select 1 2", "1:18: expected FROM, found number 2"),
-            ("index i", "expected a statement (SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, REINDEX, EXPLAIN, BEGIN, COMMIT, ROLLBACK)"),
+            ("index i", "expected a statement (SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, REINDEX, ANALYZE, EXPLAIN, BEGIN, COMMIT, ROLLBACK)"),
+            ("analyze select", "SELECT is a reserved word"),
+            ("analyze t u", "1:11"),
         ] {
             let err = parse(sql).unwrap_err().to_string();
             assert!(err.contains(expected), "{sql}: {err}");

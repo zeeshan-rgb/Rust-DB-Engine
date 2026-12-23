@@ -18,9 +18,9 @@ Commands:
   info <FILE>     Show the database header and its log
   check <FILE>    Read every page and report damage
   tables <FILE>   List the tables, their columns and their indexes
-  upgrade <FILE>  Convert a file of an older format (1 or 2) to the current
-                  one (3): adds the write-ahead log (and, from format 1, the
-                  PRIMARY KEY indexes); back the file up first
+  upgrade <FILE>  Convert a file of an older format (1, 2 or 3) to the current
+                  one (4), adding the write-ahead log and the PRIMARY KEY
+                  indexes where they are missing; back the file up first
 
 info, check and tables write nothing: changes still in the log (after a
 crash) are applied in memory only.
@@ -229,10 +229,12 @@ fn run(action: Action) -> rustdb_common::Result<()> {
                     r.indexes_built, r.rows_indexed
                 );
             }
-            println!(
-                "created the write-ahead log {}",
-                rustdb_storage::wal_path(std::path::Path::new(&file)).display()
-            );
+            if r.from_version < 3 {
+                println!(
+                    "created the write-ahead log {}",
+                    rustdb_storage::wal_path(std::path::Path::new(&file)).display()
+                );
+            }
         }
         Action::Sql(_) | Action::Unknown(_) => unreachable!("handled in main"),
     }
@@ -369,6 +371,6 @@ mod tests {
 
     #[test]
     fn version_line_mentions_format() {
-        assert!(version_line().contains("file format v3"));
+        assert!(version_line().contains("file format v4"));
     }
 }

@@ -1,10 +1,11 @@
-# RustDB Storage Format, version 3
+# RustDB Storage Format, version 4
 
 Status: approved for Phase 2 (2026-12-04); completed by the Phase 2 audit (2026-12-04).
 Version 2 (Phase 5 step 2) adds index pages (§4, type 5) and index records in the
 catalog (§9.3). Version 3 (Phase 6) adds the write-ahead log (§10), the database id
-and checkpoint LSN in page 0 (§6), and replaces the Phase 2 write order (§8). Files of
-versions 1 and 2 are converted by `rustdb upgrade` (§6). Design of version 3:
+and checkpoint LSN in page 0 (§6), and replaces the Phase 2 write order (§8). Version 4
+(Phase 8 step 2) adds statistics records in the catalog (§9.3). Files of versions 1 to 3
+are converted by `rustdb upgrade` (§6). Design of version 3:
 [phase6/WAL_DESIGN.md](phase6/WAL_DESIGN.md).
 Implemented in `crates/rustdb-storage`; design notes in
 [phase2/STORAGE_ENGINE_DESIGN.md](phase2/STORAGE_ENGINE_DESIGN.md).
@@ -99,7 +100,7 @@ Offsets are file offsets (the content offset is the file offset minus 24).
 |--------|------|------|-------|------|
 | 0–23 | 24 | — | page header | Type 1 (Header), page number 0. |
 | 24 | 8 | bytes | magic | `52 55 53 54 44 42 00 00` (`"RUSTDB\0\0"`). |
-| 32 | 4 | u32 | format version | `3`. A version `1` or `2` file is refused by a normal open, with a hint to run `rustdb upgrade FILE`, and nothing is written to it. The upgrade builds the PRIMARY KEY indexes (from version 1), writes every page, creates the log with a new database id, and writes `3` here last. The read-only tools (`info`, `check`, `tables`) open versions 1 and 2 without changing them. Other versions are rejected as damage. |
+| 32 | 4 | u32 | format version | `4`. A version `1`, `2` or `3` file is refused by a normal open, with a hint to run `rustdb upgrade FILE`, and nothing is written to it. The upgrade builds the PRIMARY KEY indexes (from version 1), writes every page, creates the log with a new database id, and writes `4` here last. From version 3 it replays the log if needed and changes only this number, in a logged transaction, so that upgrade is crash safe. The read-only tools (`info`, `check`, `tables`) open older versions without changing them. Other versions are rejected as damage. |
 | 36 | 4 | u32 | page size | Must be `4096`. |
 | 40 | 4 | u32 | page count | Pages in the file, including page 0. At least 1. |
 | 44 | 4 | u32 | first free page | Head of the free list; 0 = empty. Must be < page count. |
@@ -227,8 +228,8 @@ fewer stored columns than the schema reads the missing ones as NULL. Example:
 ### 9.3 Catalog
 
 The catalog is a chain of Metadata pages with owner 0, starting at the header's
-`catalog root` (0 = no tables yet). Each record describes one table or, from version
-2, one index (below). A table record:
+`catalog root` (0 = no tables yet). Each record describes one table, from version 2
+also one index, and from version 4 also statistics (both below). A table record:
 
 | field        | size                                              |
 |--------------|---------------------------------------------------|
@@ -246,6 +247,22 @@ NOT NULL and whose values are unique (checked by a table scan in Phase 3, by an 
 from Phase 5). Loading rejects any record that breaks these rules, duplicate table ids or
 names, page numbers outside the file, and a table whose first or last page is not a page
 of that table or whose last page links on.
+
+**Statistics records (version 4).** What `ANALYZE` counted, for the query planner; no
+answer depends on them. They start with `u32 FFFFFFFF`, which no table id is, then a kind
+and the id of the owner:
+
+| kind u8 | owner u32 | then |
+|---|---|---|
+| 1, table | table id | rows u64, pages u32 |
+| 2, column | table id | column position u16, NULLs u64, different values u64, bound size u8 (BOOLEAN 2, INTEGER 9, TEXT 32), number of bounds u8 (0 or 33), then 33 slots of length u8 + *bound size* bytes, unused bytes zero |
+| 3, index | index id | page changes u64, columns u8, then u64 per column: different keys of the first 1, 2, … columns |
+
+Histogram bounds are index keys ([phase5/INDEX_DESIGN.md §4](phase5/INDEX_DESIGN.md)) cut to 32 bytes, in order. An
+analyzed table has one table record, one record per column and one per index it had then.
+A record's size never changes, so `ANALYZE` replaces it in place. Loading rejects a record
+whose owner does not exist, that does not fit its table's columns, or that counts more
+than the table's rows. Dropping a table or index deletes its records.
 
 **Index records (version 2).** They start with `u32 0`, which no table id is:
 

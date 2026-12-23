@@ -116,6 +116,10 @@ pub enum BoundStatement {
     Reindex {
         table: String,
     },
+    /// ANALYZE of one table, or of all.
+    Analyze {
+        table: Option<String>,
+    },
     /// EXPLAIN of a SELECT, INSERT, UPDATE or DELETE: bound in full, never run.
     Explain(Box<BoundStatement>),
     /// `BEGIN`, `COMMIT`, `ROLLBACK` (Phase 7).
@@ -318,6 +322,12 @@ pub fn bind(statement: &Statement, schemas: &dyn Schemas) -> Result<BoundStateme
         Statement::Rollback => Ok(BoundStatement::Rollback),
         Statement::Reindex { table: name } => Ok(BoundStatement::Reindex {
             table: table(schemas, name)?.name.clone(),
+        }),
+        Statement::Analyze { table: name } => Ok(BoundStatement::Analyze {
+            table: match name {
+                Some(name) => Some(table(schemas, name)?.name.clone()),
+                None => None,
+            },
         }),
         Statement::Explain(inner) => match inner.as_ref() {
             Statement::Select(_)

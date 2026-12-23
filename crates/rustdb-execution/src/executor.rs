@@ -948,6 +948,18 @@ fn run_statement(statement: &BoundStatement, db: &mut Database) -> Result<Statem
                 message: format!("rebuilt {count} index{s} of table {table}"),
             })
         }
+        BoundStatement::Analyze { table } => {
+            let report = env.db()?.analyze(table.as_deref())?;
+            let what = match table {
+                Some(table) => format!("table {table}"),
+                None if report.tables == 1 => "1 table".into(),
+                None => format!("{} tables", report.tables),
+            };
+            let s = if report.rows == 1 { "" } else { "s" };
+            Ok(StatementResult::Done {
+                message: format!("analyzed {what}: {} row{s}", report.rows),
+            })
+        }
         BoundStatement::Explain(statement) => Ok(StatementResult::Explain {
             plan: explain(statement)?,
         }),
