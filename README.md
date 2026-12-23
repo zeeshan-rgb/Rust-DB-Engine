@@ -6,8 +6,8 @@ SQL engine, indexes and transactions.
 [![CI](https://github.com/zeeshan-rgb/Rust-DB-Engine/actions/workflows/ci.yml/badge.svg)](https://github.com/zeeshan-rgb/Rust-DB-Engine/actions/workflows/ci.yml)
 
 Status: **Phase 4 (SQL engine), Phase 4b (GROUP BY and aggregates, joins,
-subqueries), Phase 5 (indexes), Phase 6 (write-ahead log and crash recovery) and
-Phase 7 (transactions and concurrency) complete**.
+subqueries), Phase 5 (indexes), Phase 6 (write-ahead log and crash recovery), Phase 7
+(transactions and concurrency) and Phase 8 (query optimization) complete**.
 RustDB stores tables and rows in
 its own file format, keeps them across restarts and detects damage, and runs SQL
 (CREATE/DROP TABLE, INSERT ... VALUES and INSERT ... SELECT, SELECT with
@@ -24,7 +24,7 @@ Since Phase 7 `BEGIN … COMMIT` groups statements into one transaction (`ROLLBA
 drops them all; a failed statement inside is undone on its own), and several sessions
 can share one open database: one writer at a time, readers see the last commit and
 never wait ([design](docs/phase7/TRANSACTIONS_DESIGN.md),
-[benchmark](docs/phase7/BENCHMARKS.md)). Phase 8, built and waiting for approval, adds a
+[benchmark](docs/phase7/BENCHMARKS.md)). Phase 8 adds a
 query optimizer: `ANALYZE` counts what is in the tables, the planner then takes the
 cheapest plan (scan or index, join method, join order), and `EXPLAIN ANALYZE` shows what
 each step really did ([design](docs/phase8/OPTIMIZER_DESIGN.md),

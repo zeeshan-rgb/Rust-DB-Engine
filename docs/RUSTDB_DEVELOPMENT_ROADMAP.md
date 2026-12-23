@@ -13,7 +13,7 @@ documentation, approval. A phase starts only after the previous one is approved.
 | 5     | Indexing                             | 2         | Done        |
 | 6     | WAL and crash recovery               | 2         | Done        |
 | 7     | Transactions and concurrency         | 2         | Done        |
-| 8     | Query optimization                   | 2 (v0.2)  | In progress |
+| 8     | Query optimization                   | 2 (v0.2)  | Done        |
 | 9     | Server and networking                | 3         | Not started |
 | 10    | Security                             | 3         | Not started |
 | 11    | Backup and administration            | 3         | Not started |
@@ -229,7 +229,9 @@ Design: [phase8/OPTIMIZER_DESIGN.md](phase8/OPTIMIZER_DESIGN.md).
 - [x] Step 4: early filters, index join, join order
 - [x] Step 5: ORDER BY through an index, top-N, MIN and MAX, `EXPLAIN ANALYZE`
 - [x] Step 6: model test with forced plans, mutation check, benchmark, docs
-- [ ] Phase approval (owner)
+- [x] Phase approval (owner), 2026-12-24 (built in b61eee1 and earlier steps, CI green)
+
+Phase 8 complete on 2026-12-24.
 
 ## First real milestone
 

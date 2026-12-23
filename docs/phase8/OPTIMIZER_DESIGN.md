@@ -1,6 +1,7 @@
 # Phase 8 — Query Optimization: Design Note
 
 Status: **approved** by the owner on 2026-12-23: all eight recommendations in §11.
+Built as described in §13; the finished phase was approved on 2026-12-24.
 
 Until now RustDB picks plans by fixed rules: it uses an index whenever one fits, joins
 tables in the order written, and tests WHERE only after all joins. Phase 8 lets it
