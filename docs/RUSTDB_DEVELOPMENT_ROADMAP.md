@@ -14,7 +14,7 @@ documentation, approval. A phase starts only after the previous one is approved.
 | 6     | WAL and crash recovery               | 2         | Done        |
 | 7     | Transactions and concurrency         | 2         | Done        |
 | 8     | Query optimization                   | 2 (v0.2)  | Done        |
-| 9     | Server and networking                | 3         | Not started |
+| 9     | Server and networking                | 3         | In progress |
 | 10    | Security                             | 3         | Not started |
 | 11    | Backup and administration            | 3         | Not started |
 | 12    | CLI, Studio, SDKs                    | 3 (v1.0)  | Not started |
@@ -232,6 +232,19 @@ Design: [phase8/OPTIMIZER_DESIGN.md](phase8/OPTIMIZER_DESIGN.md).
 - [x] Phase approval (owner), 2026-12-24 (built in b61eee1 and earlier steps, CI green)
 
 Phase 8 complete on 2026-12-24.
+
+## Phase 9 checklist
+
+Design: [phase9/SERVER_DESIGN.md](phase9/SERVER_DESIGN.md).
+
+- [x] Design note drafted
+- [ ] Decisions D1–D9 approved (owner)
+- [ ] Step 1: fair engine lock, statements that can be stopped
+- [ ] Step 2: protocol messages and limits
+- [ ] Step 3: server and client
+- [ ] Step 4: `rustdb serve`, `rustdb connect`, Ctrl+C
+- [ ] Step 5: network model test, killed server, mutation check, benchmark, docs
+- [ ] Phase approval (owner)
 
 ## First real milestone
 
