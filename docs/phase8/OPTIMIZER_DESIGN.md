@@ -209,3 +209,34 @@ CI-checked.
 4. Early filters, index join, join order.
 5. ORDER BY through an index, top-N, MIN and MAX, `EXPLAIN ANALYZE`.
 6. Model test with forced plans, mutation check, benchmark, specification and docs.
+
+## 13. As built
+
+Built 2026-12-23 as designed, with these additions and differences:
+
+- **Conditions that can fail are tested last** (`safe_first` in `planner.rs`). Not
+  moving them (D6) was not enough: the forced-plan test found that a plan which tries
+  more rows than another could divide by zero where the old plan did not. For `4 / a = 1
+  AND id = 5` a table scan replaced an index that had kept the zeros away; in a join, an
+  index on one of two keys did the same. Now such a condition sees only rows that meet
+  all the others, whatever the plan. For the same reason WHERE, ON and HAVING stop at the
+  first condition that is NULL, not only at FALSE. One case is left to the old rule: if
+  the index's own value can fail (`id = 1 + 2`) next to another such condition, the index
+  Phase 7 would read is kept.
+- **Rows keep the written layout** in every join order: a column has the same position
+  in every plan, and tables not joined yet are NULL. No expression has to be rewritten.
+- **With an equality in ON, nested loops are never chosen**, even when they look cheaper:
+  they would be much slower if the tables have grown since the last ANALYZE.
+- **Up to 8 tables** in a run of INNER and CROSS joins, every left-deep order is priced;
+  beyond that the planner adds the table that gives the fewest rows, one at a time.
+- **Statistics of an empty table are not used:** it has most likely been filled since.
+- **Forced plans** are drawn at random from everything the planner could choose
+  (`Optimizer::Random`), instead of listed one by one: with five tables there are too
+  many to run all. Tests: `tests/forced_plans.rs` (2,100 random queries, each with the
+  chosen plan and 6 random ones, against Phase 7's plan) and `tests/model.rs` (the
+  earlier model test, with four ways of planning).
+
+Bugs these tests found before the first commit: a later INNER ON that repeats a LEFT
+JOIN's condition was dropped, so was one that reads only tables on the left of its run of
+joins, and ranges of large tables were estimated at one row, because encoded integers
+were turned into floating point before they were subtracted.

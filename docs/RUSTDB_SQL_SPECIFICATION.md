@@ -9,7 +9,9 @@ the built part was approved 2026-12-06. Subqueries and IN follow the Phase 4b pa
 design ([phase4b/SUBQUERY_DESIGN.md](phase4b/SUBQUERY_DESIGN.md)), decisions approved
 2026-12-06; the built part was approved 2026-12-06. Indexes and EXPLAIN follow the
 Phase 5 design ([phase5/INDEX_DESIGN.md](phase5/INDEX_DESIGN.md)), decisions approved
-2026-12-06; Phase 5 was approved 2026-12-22.
+2026-12-06; Phase 5 was approved 2026-12-22. ANALYZE, EXPLAIN ANALYZE and the choice of
+plans follow the Phase 8 design ([phase8/OPTIMIZER_DESIGN.md](phase8/OPTIMIZER_DESIGN.md)),
+decisions approved 2026-12-23.
 
 ## Lexical rules
 
@@ -62,7 +64,8 @@ No implicit conversions: `'5' = 5` is a type error.
 - ORDER BY may name any column of the table, including one not selected, or an `AS`
   alias from the select list (Phase 4b). If a name is both, the alias wins, as in
   standard SQL; a qualified name (`t.x`) is always a column. NULL sorts first in ASC
-  and last in DESC. The sort is stable.
+  and last in DESC. Rows with equal keys come in no fixed order, and with LIMIT any of
+  them may be the ones kept (Phase 8); add a unique column to ORDER BY to fix it.
 - LIMIT takes an integer literal ≥ 0.
 - UPDATE expressions see the row's values before the update.
 
@@ -85,21 +88,20 @@ No implicit conversions: `'5' = 5` is a type error.
   takes its length + 3 bytes (`\0` bytes count twice), INTEGER 9, BOOLEAN 2, NULL 1.
   A row with a longer key is refused (so a TEXT PRIMARY KEY holds at most 987 bytes).
 - INSERT and UPDATE check unique keys through the indexes.
-- **When a query uses one:** a SELECT, UPDATE, DELETE or subquery whose FROM is one
-  table reads it through an index if WHERE has, joined by AND, conditions `column =
-  value` on the index's first columns, then perhaps `<`, `<=`, `>` or `>=` on the next
-  column. The value may be any expression that does not depend on the table's row: a
-  literal, `2 * 3`, a column of the outer query, a subquery that is not correlated.
-  Conditions under OR or NOT, `<>`, IN and IS NULL do not count, and joins do not use
-  indexes yet (Phase 8). If several fit: a unique index with every column given, then
-  the most `=` columns, then one with a range, then the first by name. EXPLAIN shows
-  the choice.
+- **When a query can use one:** if WHERE has, joined by AND, conditions `column =
+  value` on the index's first columns, then perhaps `<`, `<=`, `>`, `>=` or `IN (list)`
+  on the next column. The value may be any expression that does not depend on the
+  table's row: a literal, `2 * 3`, a column of the outer query, a subquery that is not
+  correlated. Conditions under OR or NOT, `<>`, `IN (SELECT ...)` and IS NULL do not
+  count. An index can also find the matches of a join (`ON o.customer = c.id`), give
+  the rows in ORDER BY's order, and give MIN and MAX of a whole table from its ends.
+- **When it does:** see "Choosing a plan" below. EXPLAIN shows the choice.
 - **An index changes speed, never which rows match:** the whole WHERE is still tested
   on every row the index finds. Two things that SQL leaves open can differ. Without
   ORDER BY, rows come in index order (so LIMIT without ORDER BY may keep other rows).
   And an error in a condition, such as division by zero, is raised only for rows that
   are read.
-- `UNIQUE`, `INDEX`, `REINDEX` and `EXPLAIN` are not reserved words: they are
+- `UNIQUE`, `INDEX`, `REINDEX`, `ANALYZE` and `EXPLAIN` are not reserved words: they are
   recognised only in these statements, so they can still name tables and columns.
 
 ## EXPLAIN
@@ -126,7 +128,47 @@ A table read through an index shows as `IndexScan`, with the part of the index r
       Filter ((#1 = 7) AND (#2 >= 100))
         IndexScan orders using orders_customer (#1 = 7, #2 >= 100)
 
-The plan text is for people, not programs; Phase 8 adds costs to it.
+When the tables have statistics (see below), each step also shows the rows and the
+cost the planner expects; the cost includes the steps under it, but no subqueries. Its
+unit is the time a table scan needs for one row:
+
+    Project #0, #1, #2  (rows 4, cost 7)
+      Filter (#2 > 0)   (rows 4, cost 6)
+        Scan orders     (rows 5, cost 5)
+
+`EXPLAIN ANALYZE SELECT ...` runs the query, and shows for each step the rows it really
+gave, the time it took with the steps under it, and how often it ran, if not once;
+then the number of result rows. It is for SELECT only, so looking at a plan never
+changes data.
+
+    Project #0, #1, #2  (rows 4, cost 7) (actual rows 4, 0.05 ms)
+
+The plan text is for people, not programs, and may change.
+
+## Choosing a plan
+
+- `ANALYZE` counts the rows of every table, and `ANALYZE table` those of one: how many
+  there are, how many different values and NULLs each column has and how its values are
+  spread, and how scattered an index's rows are. It reads the tables once and keeps
+  the result in the database file. It never runs by itself: run it after loading data,
+  and again when a table has changed a lot. It is not a reserved word.
+- **With statistics** for every table in FROM, the planner estimates the cost of each
+  way to run the query and takes the cheapest: a table scan or an index, which join
+  method, in which order INNER and CROSS joins run, whether ORDER BY reads an index or
+  sorts. A LEFT JOIN stays where it is written.
+- **Without,** it follows fixed rules. One table is read through an index whenever one
+  fits: a unique index with every column given, then the most `=` columns, then an IN
+  list of up to 100 values, then a range, then the first by name. Joins run in the
+  order written, and use an index only when the left side is at most one row. ORDER BY
+  reads an index only for one table without WHERE and with LIMIT 100 or less.
+- **A plan changes speed, never which rows match.** What SQL leaves open can differ:
+  the order of rows without ORDER BY and among equal keys, and so also which rows a
+  LIMIT keeps. Old statistics can make a query slower, not wrong.
+- **Conditions that can fail come last.** Of the conditions joined by AND in WHERE, and
+  in ON, those that cannot fail are tested first, whatever the order written: columns
+  and literals with comparisons, IS NULL, IN lists, AND, OR and NOT. Then come those
+  with arithmetic or subqueries, in the order written. Testing stops at the first that
+  is not TRUE. So `10 / a = 2 AND a <> 0` does not divide by zero.
 
 ## GROUP BY and aggregates
 
@@ -179,12 +221,11 @@ Function names are not reserved words.
   condition in ON only chooses which orders match, and keeps every left row.
 - **Order:** without ORDER BY the order of result rows is unspecified, as for any
   SELECT.
-- **How it runs:** each joined table is read into memory once. When ON has, joined by
-  AND, a `column = column` with one column from each side, matching rows are found
-  through a hash table; otherwise every pair is tested. Both give the same rows. An
-  error in ON (such as division by zero) is raised only for pairs that are tested, so
-  it may depend on this choice. Joins do not use indexes yet (Phase 8), so a joined
-  table must fit in memory.
+- **How it runs:** when ON has, joined by AND, a `column = column` with one column from
+  each side, matching rows are found through an index of the joined table, or by
+  reading that table into a hash table in memory; otherwise every pair is tested. WHERE
+  and ON conditions on one table are also tested while it is read, if they cannot fail
+  and no LEFT JOIN forbids it. All ways give the same rows ("Choosing a plan" above).
 
 ## Subqueries and IN
 
@@ -223,9 +264,9 @@ Function names are not reserved words.
   statement, the first time it is needed. A correlated one runs again for each row of
   the query around it. With an index on the column it compares with the outer row
   (`o.customer = c.id`) each run is a lookup; without one it reads its table again,
-  which is slow over two large tables. Rewriting such queries as joins is the
-  optimizer's job (Phase 8). EXISTS stops at the first row, and a value
-  subquery at the second. IN list values are evaluated left to right until one
+  which is slow over two large tables: create the index. (Rewriting such queries as
+  joins is not part of Phase 8.) EXISTS stops at the first row, and a value subquery at
+  the second. IN list values are evaluated left to right until one
   matches.
 - **UPDATE, DELETE and INSERT ... SELECT** run all their subqueries before writing, so
   they see the tables as they were before the statement, even the table being changed.
@@ -260,7 +301,8 @@ Types are checked before a statement runs:
 - Comparisons and arithmetic with NULL give NULL. `AND`/`OR` follow SQL's three-valued
   truth tables. WHERE keeps a row only when the result is TRUE.
 - `AND` and `OR` are evaluated left to right and stop early: `FALSE AND x` and
-  `TRUE OR x` do not evaluate `x`, so `b <> 0 AND a / b > 1` is safe.
+  `TRUE OR x` do not evaluate `x`, so `b <> 0 AND a / b > 1` is safe. At the top of
+  WHERE and ON the order is the one under "Choosing a plan", which is safe too.
 - Integer overflow and division by zero are errors. `/` truncates toward zero. NULL
   wins first: `NULL / 0` is NULL.
 - TEXT compares byte by byte (case-sensitive). FALSE < TRUE.
@@ -341,4 +383,5 @@ that file already exists. It does not switch to the new database; the shell comm
 
 Phase 4b, each designed and approved separately: GROUP BY and aggregates (above),
 joins (above), and subqueries (above). Phase 5: indexes and EXPLAIN (above). Phase 7:
-transactions (above).
+transactions (above). Phase 8: ANALYZE, EXPLAIN ANALYZE and choosing plans by cost
+(above).

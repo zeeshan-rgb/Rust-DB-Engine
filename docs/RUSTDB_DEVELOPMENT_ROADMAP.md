@@ -225,9 +225,9 @@ Design: [phase8/OPTIMIZER_DESIGN.md](phase8/OPTIMIZER_DESIGN.md).
 - [x] Decisions D1–D8 approved (owner), 2026-12-23: all as recommended
 - [x] Step 1: faster table scan, cost constants
 - [x] Step 2: `ANALYZE`, statistics records, file format 4 and upgrade
-- [ ] Step 3: estimates, scan or index by cost, IN lists, EXPLAIN with estimates
-- [ ] Step 4: early filters, index join, join order
-- [ ] Step 5: ORDER BY through an index, top-N, MIN and MAX, `EXPLAIN ANALYZE`
+- [x] Step 3: estimates, scan or index by cost, IN lists, EXPLAIN with estimates
+- [x] Step 4: early filters, index join, join order
+- [x] Step 5: ORDER BY through an index, top-N, MIN and MAX, `EXPLAIN ANALYZE`
 - [ ] Step 6: model test with forced plans, mutation check, benchmark, docs
 - [ ] Phase approval (owner)
 

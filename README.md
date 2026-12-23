@@ -24,7 +24,11 @@ Since Phase 7 `BEGIN … COMMIT` groups statements into one transaction (`ROLLBA
 drops them all; a failed statement inside is undone on its own), and several sessions
 can share one open database: one writer at a time, readers see the last commit and
 never wait ([design](docs/phase7/TRANSACTIONS_DESIGN.md),
-[benchmark](docs/phase7/BENCHMARKS.md)). The SQL supported is in
+[benchmark](docs/phase7/BENCHMARKS.md)). Phase 8, in progress, adds a
+query optimizer: `ANALYZE` counts what is in the tables, the planner then takes the
+cheapest plan (scan or index, join method, join order), and `EXPLAIN ANALYZE` shows what
+each step really did ([design](docs/phase8/OPTIMIZER_DESIGN.md),
+[benchmark](docs/phase8/BENCHMARKS.md)). The SQL supported is in
 [docs/RUSTDB_SQL_SPECIFICATION.md](docs/RUSTDB_SQL_SPECIFICATION.md).
 
 ## Build and test
@@ -35,7 +39,7 @@ never wait ([design](docs/phase7/TRANSACTIONS_DESIGN.md),
     cargo run -p rustdb-cli -- create company.rdb
     cargo run -p rustdb-cli -- info company.rdb
     cargo run -p rustdb-cli -- check company.rdb
-    # files made before Phase 6 (format 1 or 2): back up, then convert once
+    # files made before Phase 8 (format 1, 2 or 3): back up, then convert once
     cargo run -p rustdb-cli -- upgrade old.rdb
 
     # a database with two tables, made through the Rust API
