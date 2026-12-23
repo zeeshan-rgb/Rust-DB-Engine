@@ -354,6 +354,9 @@ fn money_moved_from_many_threads_is_never_lost_and_never_seen_half_moved() {
             while !stop.load(Ordering::Relaxed) {
                 assert_eq!(c.read(total).unwrap(), ACCOUNTS * START, "a half-moved sum");
                 sums += 1;
+                // The engine lock is not fair: readers that never pause can keep the
+                // writers from it until they give up as busy.
+                thread::sleep(Duration::from_millis(1));
             }
             sums
         }));
@@ -413,9 +416,12 @@ fn money_moved_from_many_threads_is_never_lost_and_never_seen_half_moved() {
     }
     stop.store(true, Ordering::Relaxed);
     let sums: u64 = readers.into_iter().map(|r| r.join().unwrap()).sum();
-    assert!(committed > 100, "only {committed} transfers committed");
+    assert!(
+        committed > 100,
+        "only {committed} transfers committed, {busy} busy, {sums} sums read"
+    );
     assert!(sums > 10, "readers ran only {sums} times");
-    let _ = busy; // Timing decides how many; the point is that busy changes nothing.
+    // Timing decides how many were busy; the point is that it changes nothing.
     let mut c = engine.connect();
     for id in 0..ACCOUNTS {
         assert_eq!(
