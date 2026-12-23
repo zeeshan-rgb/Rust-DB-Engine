@@ -345,8 +345,9 @@ fn check_record_size(rec: &[u8]) -> Result<()> {
 /// Walks a chain record by record. Holds no page between calls, so it works with the
 /// buffer pool's closure API, and the chain can be changed between calls.
 ///
-/// What a cursor sees when the chain changes during a scan (there is no snapshot
-/// isolation before Phase 7):
+/// What a cursor sees when the chain changes during a scan (the cursor has no
+/// snapshot of its own; other sessions cannot change the chain meanwhile, since
+/// statements take turns, Phase 7 decision D3, but the code using the cursor can):
 /// - a row inserted on a page the cursor has not finished yet is returned; rows go to
 ///   the last page, so most rows inserted during a scan are returned;
 /// - a row deleted before the cursor reaches it is not returned;

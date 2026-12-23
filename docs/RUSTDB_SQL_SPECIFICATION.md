@@ -48,6 +48,9 @@ No implicit conversions: `'5' = 5` is a type error.
     DROP INDEX name;
     REINDEX table;
     EXPLAIN statement;
+    BEGIN [TRANSACTION];   START TRANSACTION;
+    COMMIT [TRANSACTION];  END;
+    ROLLBACK [TRANSACTION];
 
 - INSERT: unlisted columns get NULL. VALUES expressions cannot refer to columns and
   cannot hold subqueries. INSERT ... SELECT takes one selected column per column
@@ -279,22 +282,53 @@ error, changes nothing: its changes are rolled back. When a statement returns, i
 changes are on disk and survive a crash or power loss; a crash while it runs leaves
 none of it. A statement may change at most 16,384 pages (64 MiB); a larger one fails
 with `the statement changes more than 16384 pages (64 MiB), the most one transaction
-may change; split it`. `BEGIN`, `COMMIT` and `ROLLBACK`, to group statements, arrive
-in Phase 7.
+may change; split it`. A transaction opened with `BEGIN` has the same limit for
+all its statements together.
 
 A failing statement stops the rest of the input; earlier statements stay done.
 
-An UPDATE that gives a row a PRIMARY KEY value that another row *changed by the same
-UPDATE* has now (as in `SET id = id + 1`, or swapping two keys) is refused before
-anything is written: written one row at a time it would clash half way, and doing it
-safely needs transactions (Phase 7). `SET id = id + 100`, where no new key is in use,
-works. The same holds for the key of every unique index.
+An UPDATE may give a row a PRIMARY KEY value that another row *changed by the same
+UPDATE* has now, as in `SET id = id + 1` or swapping two keys (Phase 7 decision D7):
+the keys are checked against the rows' new values, not one row at a time. A new key
+held by a row the UPDATE does not change is still refused. The same holds for the key
+of every unique index.
 
 Unique keys are checked with the PRIMARY KEY first, then the other unique indexes by
 name, row by row. Messages: `duplicate PRIMARY KEY t.id = 1: another row already has
 it` and `duplicate key in unique index t_email: email = 'a': another row already has
 it` (or `(a, b) = (1, 'x')` for two columns); the reason can also be "the INSERT gives
 it twice" or "the UPDATE gives it to two rows".
+
+## Transactions (Phase 7)
+
+Design: [phase7/TRANSACTIONS_DESIGN.md](phase7/TRANSACTIONS_DESIGN.md).
+
+- `BEGIN` (or `BEGIN TRANSACTION`, `START TRANSACTION`) opens a transaction: the
+  statements after it are kept together until `COMMIT` (or `END`) makes them all
+  permanent at once, or `ROLLBACK` drops them all. A crash before COMMIT returns
+  leaves none of them. Messages: `started a transaction`, `committed`, `rolled back`.
+- `BEGIN` while one is open fails with `a transaction is already open: COMMIT or
+  ROLLBACK it first`; `COMMIT` or `ROLLBACK` with none open fails with `no transaction
+  is open`. `CREATE DATABASE` is refused inside a transaction. All statements, CREATE
+  TABLE and indexes included, can be part of one.
+- **A failed statement inside a transaction** is undone on its own; the transaction
+  stays open with everything done before it (D6). The shell says so: `the
+  transaction is still open: COMMIT or ROLLBACK`.
+- **Several sessions on one database** (several connections of one program): one
+  session at a time is the writer. `BEGIN` makes a session the writer until its
+  COMMIT or ROLLBACK; a changing statement outside `BEGIN` is the writer for its own
+  length (D2). Meanwhile:
+  - another session's SELECT and EXPLAIN do not wait and see the database as of the
+    last commit, never the open transaction's changes (no dirty reads);
+  - another session's changing statement or `BEGIN` waits, first come first served,
+    up to its busy timeout (5 seconds unless set; 0 means do not wait), and then
+    fails with `database busy: another session has an open transaction (waited N
+    ms)`. It changed nothing and can be tried again (D5).
+  - Statements of different sessions take turns; they do not run at the same time
+    (D3). Two SELECTs outside `BEGIN` may see different commits; reads that must see
+    one state go inside `BEGIN … COMMIT` (D4).
+- A session that ends with a transaction open rolls it back; the shell does so at
+  the end of its input and says `rolled back the open transaction` (D9).
 
 ## CREATE DATABASE
 
@@ -306,4 +340,5 @@ that file already exists. It does not switch to the new database; the shell comm
 ## Later additions
 
 Phase 4b, each designed and approved separately: GROUP BY and aggregates (above),
-joins (above), and subqueries (above). Phase 5: indexes and EXPLAIN (above).
+joins (above), and subqueries (above). Phase 5: indexes and EXPLAIN (above). Phase 7:
+transactions (above).

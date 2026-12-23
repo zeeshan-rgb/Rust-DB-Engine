@@ -452,3 +452,28 @@ fn the_engine_closes_with_its_last_handle() {
         "a clean close leaves no log"
     );
 }
+
+#[test]
+fn a_failed_commit_drops_the_transaction_and_frees_the_token() {
+    let fs = MemFs::new();
+    let engine = bank(&fs);
+    let mut a = no_wait(&engine);
+    let mut b = no_wait(&engine);
+    a.begin().unwrap();
+    a.write(|db| set_balance(db, 0, 1)).unwrap();
+    fs.fail_after(0);
+    assert!(matches!(a.commit(), Err(Error::Io(_))));
+    fs.fail_never();
+    assert!(!a.in_transaction());
+    // B gets the token. After a failed log write the database refuses everything until
+    // it is opened again (Phase 6), so B is told that, not that a session is busy.
+    let err = b.write(|db| set_balance(db, 1, 5)).unwrap_err();
+    assert!(matches!(err, Error::Io(_)), "{err}");
+    let err = b.read(|db| balance(db, 0)).unwrap_err();
+    assert!(matches!(err, Error::Io(_)), "{err}");
+    // Opened again, nothing of A's transaction is left.
+    drop((a, b, engine));
+    let mut db = Database::open_in(&fs, Path::new("bank.rdb"), 64).unwrap();
+    assert_eq!(balance(&mut db, 0).unwrap(), START);
+    assert_eq!(total(&mut db).unwrap(), ACCOUNTS * START);
+}

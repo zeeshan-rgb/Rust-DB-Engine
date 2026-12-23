@@ -24,13 +24,14 @@ Crates are added when their phase starts.
 | rustdb-sql         | Lexer, parser, AST                   | 4     |
 | rustdb-execution   | Binder, planner, executor            | 4     |
 | rustdb-index       | B+Tree                               | 5     |
-| rustdb-transaction | Transactions between users, locking  | 7     |
+| rustdb-transaction | `Engine`: sessions sharing one database, the writer token (one writer from BEGIN to COMMIT), busy timeout, readers on the last commit ([design](phase7/TRANSACTIONS_DESIGN.md)). Statement marks and the committed view live in rustdb-storage and rustdb-catalog. | 7     |
 | rustdb-protocol    | Wire format                          | 9     |
 | rustdb-server      | Network server                       | 9     |
 
 ## Dependency rules
 
-- Dependencies point downward only: cli -> execution -> catalog -> storage -> common.
+- Dependencies point downward only: cli -> execution -> transaction -> catalog ->
+  index -> storage -> common (Phase 7 put transaction between execution and catalog).
 - Only rustdb-storage touches data files and their logs.
 - No other database is used inside RustDB.
 - Third-party crates are allowed for networking, logging, testing and serialization

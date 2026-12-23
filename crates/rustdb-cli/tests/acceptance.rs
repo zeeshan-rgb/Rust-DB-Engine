@@ -653,3 +653,88 @@ fn a_killed_process_loses_no_finished_statement() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Phase 7: a process killed in the middle of `BEGIN … COMMIT` transactions keeps
+/// every transaction it confirmed and no part of the one it was in.
+#[test]
+fn a_killed_process_keeps_whole_committed_transactions() {
+    use std::io::{BufRead, BufReader};
+
+    const PER_STATEMENT: i64 = 10;
+    const PER_TRANSACTION: i64 = 5; // statements
+    let dir = temp_dir("killed-txn");
+    let setup = "CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT);\n";
+    let run = rustdb(&["sql", "kill.rdb"], &dir, setup.as_bytes());
+    assert!(run.ok, "{}", run.stderr);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rustdb"))
+        .args(["sql", "kill.rdb"])
+        .current_dir(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let writer = std::thread::spawn(move || {
+        let mut id = 0;
+        for _ in 0..2000 {
+            let mut sql = String::from("BEGIN;\n");
+            for _ in 0..PER_TRANSACTION {
+                let values: Vec<String> = (0..PER_STATEMENT)
+                    .map(|_| {
+                        id += 1;
+                        format!("({id}, '{}')", "t".repeat(200))
+                    })
+                    .collect();
+                sql.push_str(&format!("INSERT INTO t VALUES {};\n", values.join(", ")));
+            }
+            sql.push_str("COMMIT;\n");
+            if stdin.write_all(sql.as_bytes()).is_err() {
+                return;
+            }
+        }
+    });
+    // Kill it after 30 confirmed COMMITs, with more statements on their way.
+    let mut committed = 0;
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    while committed < 30 {
+        let line = lines.next().expect("the process ended early").unwrap();
+        if line == "committed" {
+            committed += 1;
+        }
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let _ = writer.join();
+
+    let run = rustdb(
+        &["sql", "kill.rdb"],
+        &dir,
+        b"SELECT COUNT(*), MIN(id), MAX(id) FROM t;\n",
+    );
+    assert!(run.ok, "{}", run.stderr);
+    let numbers: Vec<i64> = run
+        .stdout
+        .lines()
+        .find(|l| l.contains('|') && l.chars().any(|c| c.is_ascii_digit()))
+        .unwrap_or_else(|| panic!("no result row in {}", run.stdout))
+        .split('|')
+        .filter_map(|cell| cell.trim().parse().ok())
+        .collect();
+    let (count, min, max) = (numbers[0], numbers[1], numbers[2]);
+    let per_transaction = PER_STATEMENT * PER_TRANSACTION;
+    assert!(
+        count >= 30 * per_transaction,
+        "{count} rows, but 30 COMMITs returned"
+    );
+    assert_eq!(
+        count % per_transaction,
+        0,
+        "part of a transaction survived: {count} rows"
+    );
+    assert_eq!((min, max), (1, count), "rows are missing in between");
+    let check = rustdb(&["check", "kill.rdb"], &dir, b"");
+    assert!(check.ok, "{}{}", check.stdout, check.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}

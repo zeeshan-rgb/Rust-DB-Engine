@@ -151,7 +151,9 @@ checkpoint (§10.4). A transaction that does not commit leaves nothing anywhere.
   database as it was after the last transaction whose commit returned, possibly plus
   the one whose commit was running. Never a part of a transaction.
 - **One transaction** is one SQL statement, or one `Database` call made outside one
-  (Phase 6 decision D1). `BEGIN`/`COMMIT`/`ROLLBACK` arrive in Phase 7.
+  (Phase 6 decision D1), or, since Phase 7, all the statements from `BEGIN` to
+  `COMMIT`. Phase 7 changed nothing in the file: a statement inside `BEGIN` that is
+  undone on its own is undone in memory and never reaches the log.
 - **Size limit:** a transaction changes at most 16,384 pages (64 MiB). One page more is
   refused (`InvalidInput`) and the transaction rolled back.
 - **Pages in the data file** are only ever written after their log record is durable

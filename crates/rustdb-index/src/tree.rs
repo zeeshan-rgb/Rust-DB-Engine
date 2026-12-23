@@ -573,7 +573,7 @@ fn pack(sizes: &[usize], min: usize, first_is_free: bool) -> Vec<usize> {
 ///
 /// It holds no page between calls. It reads one leaf at a time into a buffer; to go
 /// on, it finds its place again from the last entry it returned, so the tree may be
-/// changed between calls. There is no snapshot before Phase 7: an entry added ahead of
+/// changed between calls. There is no snapshot: an entry added ahead of
 /// the cursor is returned if the cursor has not read its leaf yet, and an entry deleted
 /// from a leaf already read can still be returned. Statements that write collect
 /// their rows before writing.

@@ -633,8 +633,8 @@ impl Database {
 }
 
 /// A scan in key order over the rows an index finds (from [`Database::index_scan`]).
-/// Like [`crate::TableScan`] it holds no page between calls and has no snapshot
-/// before Phase 7; a row deleted after the cursor read its entry is skipped.
+/// Like [`crate::TableScan`] it holds no page between calls and has no snapshot of
+/// its own; a row deleted after the cursor read its entry is skipped.
 pub struct IndexScan {
     table: String,
     table_id: TableId,

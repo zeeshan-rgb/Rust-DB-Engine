@@ -1,14 +1,20 @@
-//! Phase 5 and 6 benchmark (docs/phase5/BENCHMARKS.md, docs/phase6/BENCHMARKS.md):
+//! Phase 5, 6 and 7 benchmark (docs/phase5/BENCHMARKS.md, docs/phase6/BENCHMARKS.md,
+//! docs/phase7/BENCHMARKS.md):
 //!
 //! ```text
 //! cargo run --release -p rustdb-execution --example index_bench
 //! cargo run --release -p rustdb-execution --example index_bench load 10000
 //! cargo run --release -p rustdb-execution --example index_bench commits 1000
+//! cargo run --release -p rustdb-execution --example index_bench transaction 1000
+//! cargo run --release -p rustdb-execution --example index_bench readers 1000
 //! ```
 //!
 //! The second form only loads rows; the third runs that many one-row INSERT
 //! statements, each its own transaction (one log fsync each since Phase 6). Both use
-//! nothing newer than Phase 4, so the same file also runs on older builds.
+//! nothing newer than Phase 4, so the same file also runs on older builds. The
+//! fourth runs the same statements inside one `BEGIN … COMMIT`, and the fifth times
+//! a second session's lookups with and without another session's open transaction
+//! (both Phase 7).
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -92,7 +98,41 @@ fn main() {
                     taken / n as u32
                 );
             }
-            _ => panic!("usage: index_bench [load N | commits N]"),
+            "transaction" => {
+                let start = Instant::now();
+                run(&mut s, "BEGIN");
+                for i in 0..n {
+                    run(&mut s, &format!("INSERT INTO t VALUES ({i}, {i}, {i})"));
+                }
+                run(&mut s, "COMMIT");
+                let taken = start.elapsed();
+                println!(
+                    "{n} one-row INSERT statements in one transaction: {taken:.2?} ({:.2?} each)",
+                    taken / n as u32
+                );
+            }
+            "readers" => {
+                load(&mut s, "t", n);
+                let engine = s.engine().unwrap().clone();
+                let mut reader = Session::connect(&engine);
+                let lookups = |reader: &mut Session| {
+                    let start = Instant::now();
+                    for i in 0..1000 {
+                        let id = i * 7 % n;
+                        run(reader, &format!("SELECT amount FROM t WHERE id = {id}"));
+                    }
+                    start.elapsed() / 1000
+                };
+                println!("lookup, no transaction open: {:.2?}", lookups(&mut reader));
+                run(&mut s, "BEGIN");
+                run(&mut s, "UPDATE t SET amount = amount + 1 WHERE id < 100");
+                println!(
+                    "lookup, another session's transaction open: {:.2?}",
+                    lookups(&mut reader)
+                );
+                run(&mut s, "ROLLBACK");
+            }
+            _ => panic!("usage: index_bench [load N | commits N | transaction N | readers N]"),
         }
     } else {
         // The same rows twice: `plain` has no index, `orders` has two.

@@ -20,7 +20,11 @@ statement is a transaction: a write-ahead log (`<name>.rdb-wal`, next to the dat
 is forced to disk before a statement returns, so a statement that returned survives a
 crash or power loss, and one that did not finish leaves nothing
 ([design](docs/phase6/WAL_DESIGN.md), [benchmark](docs/phase6/BENCHMARKS.md)).
-`BEGIN`/`COMMIT` and several users at once come in Phase 7. The SQL supported is in
+Since Phase 7 `BEGIN … COMMIT` groups statements into one transaction (`ROLLBACK`
+drops them all; a failed statement inside is undone on its own), and several sessions
+can share one open database: one writer at a time, readers see the last commit and
+never wait ([design](docs/phase7/TRANSACTIONS_DESIGN.md),
+[benchmark](docs/phase7/BENCHMARKS.md)). The SQL supported is in
 [docs/RUSTDB_SQL_SPECIFICATION.md](docs/RUSTDB_SQL_SPECIFICATION.md).
 
 ## Build and test
@@ -64,12 +68,14 @@ crash or power loss, and one that did not finish leaves nothing
     crates/rustdb-common     errors, logging, shared constants
     crates/rustdb-storage    pages, database file, free pages, buffer pool
     crates/rustdb-catalog    data types, rows, slotted pages, table heaps, catalog, Database
+    crates/rustdb-index      B+Tree indexes
     crates/rustdb-sql        SQL lexer, syntax tree, parser
+    crates/rustdb-transaction  Engine and connections: one writer, busy timeout, readers
     crates/rustdb-execution  binder, expressions, planner, executor, Session
     crates/rustdb-cli        the `rustdb` program and its SQL shell
     docs/                    architecture, requirements, file format, SQL, roadmap, test plan
 
-Other crates (index, transaction, protocol, server)
+Other crates (protocol, server)
 are added in the phase that needs them; see docs/RUSTDB_DEVELOPMENT_ROADMAP.md.
 
 ## Conventions

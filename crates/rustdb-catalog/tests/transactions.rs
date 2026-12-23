@@ -193,3 +193,34 @@ fn a_statement_stopped_by_the_size_limit_inside_a_transaction_is_undone() {
     assert!(seen.contains(&(100, "kept".into())));
     db.check_tables().unwrap();
 }
+
+#[test]
+fn update_rows_moves_keys_but_refuses_a_key_held_by_another_row() {
+    let fs = MemFs::new();
+    let mut db = new_db(&fs);
+    db.insert("people", row(2, "bob")).unwrap();
+    db.insert("people", row(3, "cy")).unwrap();
+    let id = |db: &mut Database, n| {
+        db.find_by_primary_key("people", &Value::Integer(n))
+            .unwrap()
+            .unwrap()
+    };
+    let (one, two) = (id(&mut db, 1), id(&mut db, 2));
+    // A swap works.
+    db.update_rows("people", vec![(one, row(2, "ann")), (two, row(1, "bob"))])
+        .unwrap();
+    let swapped = vec![(1, "bob".into()), (2, "ann".into()), (3, "cy".into())];
+    assert_eq!(rows(&mut db, "people"), swapped);
+    // Refused, changing nothing: a key of a row outside the update, one key for two
+    // rows, and one row given twice.
+    for (change, constraint) in [
+        (vec![(one, row(9, "ann")), (two, row(3, "bob"))], true),
+        (vec![(one, row(7, "ann")), (two, row(7, "bob"))], true),
+        (vec![(one, row(8, "ann")), (one, row(9, "ann"))], false),
+    ] {
+        let err = db.update_rows("people", change).unwrap_err();
+        assert_eq!(matches!(err, Error::Constraint(_)), constraint, "{err}");
+        assert_eq!(rows(&mut db, "people"), swapped);
+    }
+    db.check_tables().unwrap();
+}

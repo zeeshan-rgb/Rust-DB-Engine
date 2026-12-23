@@ -285,3 +285,27 @@ pushed and CI-checked; the owner approves the finished phase.
    one engine; scripted two-session tests and the thread tests.
 4. Crash tests with transactions, the killed-process test, mutation checks, the
    benchmark, the specification and docs; owner approval.
+
+## 14. As built (2026-12-23)
+
+Built as designed, with all nine decisions as approved. The file format is unchanged.
+
+- **Where things are:** statement marks and the committed view in
+  `rustdb-storage/src/buffer.rs`; `Database::atomic`, `read_committed` and
+  `update_rows` in `rustdb-catalog`; `Engine` and `Connection` in
+  `rustdb-transaction`; `Session::connect(&engine)` in `rustdb-execution`.
+- **`check_tables` is refused inside a transaction**, because it checkpoints. It takes
+  the writer token, so it also waits for another session's transaction.
+- **A failed COMMIT** (the log cannot be written) drops the transaction and gives the
+  token back. As in Phase 6, the database then refuses all work, reads included, until
+  it is opened again. Other sessions get that error, not `database busy`.
+- **Found while building:** a waiter that timed out emptied the whole wait queue
+  instead of leaving it alone. Fixed before step 3 was committed, with a test.
+- **Tests:** a crash at 60 points in a workload of transactions with failing statements
+  leaves only whole committed transactions; a process killed while running
+  `BEGIN … COMMIT` keeps each confirmed COMMIT and no part of another; threads moving
+  money never show a wrong total.
+- **Mutation check:** 16 deliberate bugs. 14 were caught at first. Two were not (a
+  failed commit keeping the token, and `update_rows` without its unique check, which
+  the SQL layer hides by checking first). Each now has a test that catches it.
+- **Speed:** [BENCHMARKS.md](BENCHMARKS.md).

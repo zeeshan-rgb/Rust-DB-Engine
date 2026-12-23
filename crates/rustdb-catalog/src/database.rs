@@ -680,7 +680,7 @@ fn key_bytes(value: &Value) -> Vec<u8> {
 }
 
 /// A scan over one table. It holds no page between calls, so the database can be used
-/// for other work in between. There is no snapshot isolation before Phase 7; what a
+/// for other work in between. It has no snapshot of its own; what a
 /// scan sees of changes made while it runs is documented on [`Cursor`] (in short:
 /// rows inserted meanwhile are usually seen, deleted rows not yet reached are not, and
 /// a row moved by an update can be returned twice). Code that updates rows while

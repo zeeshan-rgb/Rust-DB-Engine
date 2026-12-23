@@ -205,10 +205,14 @@ Design: [phase7/TRANSACTIONS_DESIGN.md](phase7/TRANSACTIONS_DESIGN.md). New crat
 
 - [x] Design note drafted
 - [x] Decisions D1–D9 approved (owner), 2026-12-23: all as recommended
-- [ ] Step 1: statement marks and committed view in `BufferPool` and `Database`
-- [ ] Step 2: `BEGIN`/`COMMIT`/`ROLLBACK`, statement undo, key-move UPDATE, shell
-- [ ] Step 3: `rustdb-transaction`: `Engine`, writer token, busy timeout, sessions
-- [ ] Step 4: crash and killed-process tests, mutation check, benchmark, docs
+- [x] Step 1: statement marks and committed view in `BufferPool` and `Database`
+  (1006302, 40fce46)
+- [x] Step 2: `BEGIN`/`COMMIT`/`ROLLBACK`, statement undo, key-move UPDATE, shell
+  (1434e64)
+- [x] Step 3: `rustdb-transaction`: `Engine`, writer token, busy timeout, sessions
+  (d69c199)
+- [x] Step 4: crash and killed-process tests, mutation check, benchmark
+  ([phase7/BENCHMARKS.md](phase7/BENCHMARKS.md)), docs
 - [ ] Phase approval (owner)
 
 ## First real milestone

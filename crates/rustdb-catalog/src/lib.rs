@@ -12,7 +12,8 @@
 //!
 //! All page changes go through the `BufferPool`, inside its transactions: every
 //! changing `Database` call is atomic and survives crashes once it returns (Phase 6).
-//! Isolation between several users arrives in Phase 7.
+//! Several users share a `Database` through `rustdb-transaction` (Phase 7), which
+//! uses [`Database::read_committed`] and the statement marks of [`Database::atomic`].
 
 pub mod catalog;
 pub mod database;

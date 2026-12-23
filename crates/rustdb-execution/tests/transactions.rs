@@ -430,3 +430,126 @@ fn begin_groups_statements_and_rollback_drops_them_all() {
     let mut db = Database::open_in(&fs, Path::new(DB), 64).unwrap();
     assert_eq!(rows(&mut db, "SELECT COUNT(*) FROM t"), vec!["49"]);
 }
+
+/// Transactions of several statements, some of which fail on purpose (a duplicate
+/// key, a division by zero); each ends with COMMIT, or ROLLBACK every fifth.
+fn transaction_workload() -> Vec<Vec<String>> {
+    let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+    let mut groups = vec![vec![
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL, s TEXT)".to_string(),
+        "CREATE UNIQUE INDEX t_v ON t (v)".to_string(),
+    ]];
+    let mut next_id = 1;
+    for g in 0..24 {
+        let mut group = vec!["BEGIN".to_string()];
+        for n in 0..1 + rng.below(5) {
+            group.push(match (g + n) % 5 {
+                0 | 1 => {
+                    let rows: Vec<String> = (0..1 + rng.below(25))
+                        .map(|_| {
+                            let id = next_id;
+                            next_id += 1;
+                            format!(
+                                "({id}, {}, '{}')",
+                                id * 10,
+                                "x".repeat(rng.below(300) as usize)
+                            )
+                        })
+                        .collect();
+                    format!("INSERT INTO t VALUES {}", rows.join(", "))
+                }
+                2 => "INSERT INTO t VALUES (1, 5, 'clash')".to_string(), // fails if 1 exists
+                3 => format!(
+                    "UPDATE t SET v = v + 1, s = '{}' WHERE id > {}",
+                    "y".repeat(rng.below(200) as usize),
+                    rng.below(next_id)
+                ),
+                _ => format!("UPDATE t SET v = v / 0 WHERE id = {}", rng.below(next_id)),
+            });
+        }
+        group.push(if g % 5 == 4 { "ROLLBACK" } else { "COMMIT" }.to_string());
+        groups.push(group);
+    }
+    groups
+}
+
+/// Runs the groups until the disk fails (an I/O error: the process dies there).
+/// Other errors are the statements meant to fail. Returns how many groups finished.
+fn run_transactions(fs: &MemFs, groups: &[Vec<String>]) -> Option<usize> {
+    let mut db = Database::create_in(fs, Path::new(DB), 16).ok()?;
+    for (n, group) in groups.iter().enumerate() {
+        for sql in group {
+            if let Err(Error::Io(_)) = run(&mut db, sql) {
+                std::mem::forget(db);
+                return Some(n);
+            }
+        }
+    }
+    let _ = db.close();
+    Some(groups.len())
+}
+
+#[test]
+fn a_crash_keeps_whole_committed_transactions_and_nothing_else() {
+    let groups = transaction_workload();
+    let fs = MemFs::new();
+    let mut db = Database::create_in(&fs, Path::new(DB), 16).unwrap();
+    let mut states = vec![state(&mut db)];
+    let mut failed_inside = 0;
+    for group in &groups {
+        for sql in group {
+            match run(&mut db, sql) {
+                Ok(_) => {}
+                Err(Error::Io(e)) => panic!("{sql}: {e}"),
+                Err(_) => failed_inside += 1,
+            }
+        }
+        assert!(!db.in_transaction());
+        states.push(state(&mut db));
+    }
+    db.close().unwrap();
+    assert!(
+        failed_inside > 10,
+        "only {failed_inside} statements failed on purpose"
+    );
+    let total = fs.steps();
+    let crashes = 60;
+    let mut seen = std::collections::BTreeSet::new();
+    for k in 0..crashes {
+        let step = total * k / crashes + k % 5;
+        let fs = MemFs::new();
+        fs.fail_after(step);
+        let Some(finished) = run_transactions(&fs, &groups) else {
+            continue;
+        };
+        fs.crash(if k % 3 == 2 {
+            Crash::LoseFirst
+        } else {
+            Crash::Random(k + 7)
+        });
+        let context = format!("crash at step {step} of {total}");
+        let mut db = Database::open_in(&fs, Path::new(DB), 16)
+            .unwrap_or_else(|e| panic!("{context}: open failed: {e}"));
+        let now = state(&mut db);
+        // Every finished transaction, and perhaps the one whose COMMIT was running;
+        // never a part of one.
+        let at = [finished, finished + 1]
+            .into_iter()
+            .find(|&at| states.get(at) == Some(&now))
+            .unwrap_or_else(|| {
+                let other = states.iter().position(|s| *s == now);
+                panic!("{context}: {finished} transactions finished, state after {other:?}")
+            });
+        seen.insert(at);
+        let report = db
+            .check_tables()
+            .unwrap_or_else(|e| panic!("{context}: check failed: {e}"));
+        assert_eq!(report.unreachable_pages, 0, "{context}: pages leaked");
+        db.close().unwrap();
+    }
+    assert!(
+        seen.len() > groups.len() / 3,
+        "crashes landed after only {} transactions",
+        seen.len()
+    );
+}

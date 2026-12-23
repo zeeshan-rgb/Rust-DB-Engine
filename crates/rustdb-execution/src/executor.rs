@@ -11,8 +11,8 @@
 //! new row and check it (types, NOT NULL, key sizes, unique keys through the unique
 //! indexes, the PRIMARY KEY's among them, also against each other) before changing
 //! anything. A statement refused by those checks changes nothing.
-//! Only a failure while writing (a disk error) can leave a statement half done, until
-//! transactions arrive in Phase 7.
+//! A failure while writing (a disk error) undoes the whole statement: it runs inside a
+//! transaction (Phase 6), or inside a statement mark when `BEGIN` is open (Phase 7).
 //!
 //! **Subqueries (Phase 4b part 3, design note §6).** An expression that holds a
 //! subquery runs the subquery's plan from inside the operator evaluating it, with the
