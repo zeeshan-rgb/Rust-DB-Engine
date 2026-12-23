@@ -130,10 +130,14 @@ fn query(rng: &mut Rng) -> Query {
     let mut from = format!("t{} j0", rng.below(TABLES));
     // The same condition in two places must be tested in both.
     let mut used: Vec<String> = Vec::new();
+    let mut padded = Vec::new();
     for j in 1..n {
         let t = rng.below(TABLES);
         let kind = rng.of(&["JOIN", "JOIN", "LEFT JOIN", "CROSS JOIN"]);
         from += &format!(" {kind} t{t} j{j}");
+        if kind == "LEFT JOIN" {
+            padded.push(j);
+        }
         if kind != "CROSS JOIN" {
             let on = if !used.is_empty() && rng.chance(25) {
                 used[rng.below(used.len())].clone()
@@ -150,7 +154,11 @@ fn query(rng: &mut Rng) -> Query {
     }
     let mut sql = format!("SELECT {} FROM {from}", columns.join(", "));
     if rng.chance(60) {
-        let filter = if !used.is_empty() && rng.chance(20) {
+        let filter = if !padded.is_empty() && rng.chance(30) {
+            // TRUE for the padded rows: it must not reach the table before the join.
+            let j = padded[rng.below(padded.len())];
+            format!("j{j}.{} IS NULL", rng.of(&["id", "a", "b", "c"]))
+        } else if !used.is_empty() && rng.chance(20) {
             used[rng.below(used.len())].clone()
         } else {
             conditions(rng, n, None, 3)

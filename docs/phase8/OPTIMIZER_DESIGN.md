@@ -240,3 +240,8 @@ Bugs these tests found before the first commit: a later INNER ON that repeats a 
 JOIN's condition was dropped, so was one that reads only tables on the left of its run of
 joins, and ranges of large tables were estimated at one row, because encoded integers
 were turned into floating point before they were subtracted.
+
+**Mutation check:** 30 deliberate breaks in the planner, the executor, the estimates and
+the backward cursor. 27 were caught at first; two more after the tests were extended (an
+`IS NULL` in WHERE tested before its LEFT JOIN, a NULL looked up for an IN list). One is
+accepted: counting the ON of a LEFT JOIN as met by all its rows changes only an estimate.

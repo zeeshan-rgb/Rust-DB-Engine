@@ -436,5 +436,6 @@ fn main() -> Result<()> {
     queries(&mut db)?;
     db.close()?;
     std::fs::remove_file(&file)?;
+    std::fs::remove_file(format!("{}-wal", file.display()))?;
     Ok(())
 }

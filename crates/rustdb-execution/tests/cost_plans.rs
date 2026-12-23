@@ -308,6 +308,12 @@ fn explain_analyze_runs_the_query_and_counts() {
         "{text}"
     );
     assert!(text.contains("(rows ") && text.contains(" ms)"), "{text}");
+    // A NULL in an IN list is not looked up: it would find the NULLs of the index.
+    db.run("CREATE TABLE n (x INTEGER); CREATE INDEX nx ON n (x)");
+    db.run("INSERT INTO n VALUES (7), (NULL), (NULL)");
+    let text = plan(&mut db, "SELECT x FROM n WHERE x IN (7, NULL)");
+    assert!(text.contains("IndexScan n using nx"), "{text}");
+    assert_eq!(untimed(&text)[2], "(actual rows 1)", "{text}");
     // One run of the subquery per customer; LIMIT stops the scan early.
     let text = plan(
         &mut db,
@@ -365,6 +371,29 @@ fn conditions_that_can_fail_come_last() {
             .contains("IndexScan t using t_pkey"));
         // Without a condition that keeps the 0 away it still fails.
         assert!(db.session.execute("SELECT id FROM t WHERE 4 / a = 2")[0].is_err());
+    }
+}
+
+/// WHERE sees the NULLs of a LEFT JOIN. Tested while the table is read, `IS NULL` would
+/// drop the matches, and then keep the padded rows it made itself.
+#[test]
+fn where_on_a_left_joined_table_waits_for_the_join() {
+    let mut db = Db::shop("padded");
+    for analyzed in [false, true] {
+        if analyzed {
+            db.run("ANALYZE");
+        }
+        let join = "FROM customers c LEFT JOIN orders o ON o.customer = c.id";
+        // Every customer has 20 orders, none without an amount.
+        assert_eq!(
+            db.count(&format!("SELECT * {join} WHERE o.amount IS NULL")),
+            0
+        );
+        // In ON the same condition does belong to the table.
+        assert_eq!(
+            db.count(&format!("SELECT * {join} AND o.amount IS NULL")),
+            200
+        );
     }
 }
 

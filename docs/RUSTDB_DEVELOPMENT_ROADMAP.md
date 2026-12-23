@@ -228,7 +228,7 @@ Design: [phase8/OPTIMIZER_DESIGN.md](phase8/OPTIMIZER_DESIGN.md).
 - [x] Step 3: estimates, scan or index by cost, IN lists, EXPLAIN with estimates
 - [x] Step 4: early filters, index join, join order
 - [x] Step 5: ORDER BY through an index, top-N, MIN and MAX, `EXPLAIN ANALYZE`
-- [ ] Step 6: model test with forced plans, mutation check, benchmark, docs
+- [x] Step 6: model test with forced plans, mutation check, benchmark, docs
 - [ ] Phase approval (owner)
 
 ## First real milestone

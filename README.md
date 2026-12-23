@@ -24,7 +24,7 @@ Since Phase 7 `BEGIN … COMMIT` groups statements into one transaction (`ROLLBA
 drops them all; a failed statement inside is undone on its own), and several sessions
 can share one open database: one writer at a time, readers see the last commit and
 never wait ([design](docs/phase7/TRANSACTIONS_DESIGN.md),
-[benchmark](docs/phase7/BENCHMARKS.md)). Phase 8, in progress, adds a
+[benchmark](docs/phase7/BENCHMARKS.md)). Phase 8, built and waiting for approval, adds a
 query optimizer: `ANALYZE` counts what is in the tables, the planner then takes the
 cheapest plan (scan or index, join method, join order), and `EXPLAIN ANALYZE` shows what
 each step really did ([design](docs/phase8/OPTIMIZER_DESIGN.md),
