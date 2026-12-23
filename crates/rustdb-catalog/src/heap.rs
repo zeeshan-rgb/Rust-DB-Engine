@@ -8,7 +8,7 @@
 //! buffer pool's transaction (Phase 6), so it reaches the write-ahead log at commit;
 //! nothing in this module writes to the file directly.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 
 use rustdb_common::{Error, Result};
@@ -342,16 +342,17 @@ fn check_record_size(rec: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Walks a chain record by record. Holds no page between calls, so it works with the
-/// buffer pool's closure API, and the chain can be changed between calls.
+/// Walks a chain record by record. It checks each page once and copies out all its
+/// records (Phase 8; before, it checked the page again for every record). It holds no
+/// page between calls, so it works with the buffer pool's closure API, and the chain
+/// can be changed between calls.
 ///
 /// What a cursor sees when the chain changes during a scan (the cursor has no
 /// snapshot of its own; other sessions cannot change the chain meanwhile, since
 /// statements take turns, Phase 7 decision D3, but the code using the cursor can):
-/// - a row inserted on a page the cursor has not finished yet is returned; rows go to
-///   the last page, so most rows inserted during a scan are returned;
-/// - a row deleted before the cursor reaches it is not returned;
-/// - a row updated in place is returned with its new value if not yet reached;
+/// - the rows of a page are returned as they were when the cursor reached the page:
+///   later changes to that page are not seen;
+/// - changes to pages it has not reached yet are seen, rows inserted there included;
 /// - a row that moves (decision D2) can be returned twice: once before the update at
 ///   its old place, then again at its new place on the last page.
 ///
@@ -359,14 +360,11 @@ fn check_record_size(rec: &[u8]) -> Result<()> {
 #[derive(Debug, Clone)]
 pub struct Cursor {
     chain: Chain,
+    /// The next page to read.
     page: Option<PageId>,
-    slot: u16,
+    /// Records of the last page read, not returned yet.
+    buffer: VecDeque<(RowId, Vec<u8>)>,
     pages_visited: u32,
-}
-
-enum Step {
-    Found(u16, u32, Vec<u8>),
-    PageDone(Option<PageId>),
 }
 
 impl Cursor {
@@ -374,44 +372,40 @@ impl Cursor {
         Cursor {
             chain,
             page: Some(first),
-            slot: 0,
+            buffer: VecDeque::new(),
             pages_visited: 0,
         }
     }
 
     /// The next record, or `None` at the end of the chain.
     pub fn next(&mut self, pool: &mut BufferPool) -> Result<Option<(RowId, Vec<u8>)>> {
-        while let Some(page) = self.page {
-            let start = self.slot;
-            // One structural check per call, then a direct look at the slots.
-            let step = self.chain.read(pool, page, Source::Chain, |c, id| {
+        loop {
+            if let Some(found) = self.buffer.pop_front() {
+                return Ok(Some(found));
+            }
+            let Some(page) = self.page else {
+                return Ok(None);
+            };
+            let buffer = &mut self.buffer;
+            self.page = self.chain.read(pool, page, Source::Chain, |c, id| {
                 let h = slotted::check(c, id)?;
-                Ok(match slotted::live_records(c, &h, start).next() {
-                    Some((slot, generation, rec)) => Step::Found(slot, generation, rec.to_vec()),
-                    None => Step::PageDone(h.next),
-                })
+                buffer.extend(
+                    slotted::live_records(c, &h, 0).map(|(slot, generation, rec)| {
+                        let rid = RowId {
+                            page,
+                            slot,
+                            generation,
+                        };
+                        (rid, rec.to_vec())
+                    }),
+                );
+                Ok(h.next)
             })?;
-            match step {
-                Step::Found(slot, generation, rec) => {
-                    self.slot = slot + 1;
-                    let rid = RowId {
-                        page,
-                        slot,
-                        generation,
-                    };
-                    return Ok(Some((rid, rec)));
-                }
-                Step::PageDone(next) => {
-                    self.pages_visited += 1;
-                    if self.pages_visited > pool.page_count() {
-                        return Err(Error::Corrupt("page chain contains a loop".into()));
-                    }
-                    self.page = next;
-                    self.slot = 0;
-                }
+            self.pages_visited += 1;
+            if self.pages_visited > pool.page_count() {
+                return Err(Error::Corrupt("page chain contains a loop".into()));
             }
         }
-        Ok(None)
     }
 }
 

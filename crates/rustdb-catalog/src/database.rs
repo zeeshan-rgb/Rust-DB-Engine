@@ -682,8 +682,8 @@ fn key_bytes(value: &Value) -> Vec<u8> {
 /// A scan over one table. It holds no page between calls, so the database can be used
 /// for other work in between. It has no snapshot of its own; what a
 /// scan sees of changes made while it runs is documented on [`Cursor`] (in short:
-/// rows inserted meanwhile are usually seen, deleted rows not yet reached are not, and
-/// a row moved by an update can be returned twice). Code that updates rows while
+/// the rows of a page are those it had when the scan reached it, and a row moved by an
+/// update can be returned twice). Code that updates rows while
 /// scanning should first collect the row ids, then update.
 ///
 /// After the table is dropped, `next` returns an error, also if a new table with the
@@ -919,9 +919,11 @@ mod tests {
         let mut scan = db.scan("t").unwrap();
         let (first, _) = scan.next(&mut db).unwrap().unwrap();
         assert_eq!(first, rids[0]);
-        // Delete a row not reached yet; insert a new one; grow row 0 (already seen)
-        // so much that it moves to the end of the table.
+        // Delete a row of the page being read and one of a page not reached yet;
+        // insert a new row; grow row 0 (already seen) so much that it moves to the
+        // end of the table.
         db.delete("t", rids[1]).unwrap();
+        db.delete("t", rids[59]).unwrap();
         let added = db.insert("t", vec![100.into(), "new".into()]).unwrap();
         let moved = db
             .update("t", rids[0], vec![0.into(), "y".repeat(3000).into()])
@@ -933,8 +935,12 @@ mod tests {
             rest.push(rid);
         }
         assert!(
-            !rest.contains(&rids[1]),
-            "deleted before reached: not returned"
+            rest.contains(&rids[1]),
+            "its page was read before the delete: returned"
+        );
+        assert!(
+            !rest.contains(&rids[59]),
+            "deleted before its page was reached: not returned"
         );
         assert!(rest.contains(&added), "inserted during the scan: returned");
         assert!(

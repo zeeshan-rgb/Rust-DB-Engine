@@ -222,7 +222,7 @@ Phase 7 complete on 2026-12-23.
 Design: [phase8/OPTIMIZER_DESIGN.md](phase8/OPTIMIZER_DESIGN.md).
 
 - [x] Design note drafted
-- [ ] Decisions D1–D8 approved (owner)
+- [x] Decisions D1–D8 approved (owner), 2026-12-23: all as recommended
 - [ ] Step 1: faster table scan, cost constants
 - [ ] Step 2: `ANALYZE`, statistics records, file format 4 and upgrade
 - [ ] Step 3: estimates, scan or index by cost, IN lists, EXPLAIN with estimates

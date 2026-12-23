@@ -2,3 +2,4 @@
 *.rdb
 *.rdb-wal
 !crates/rustdb-catalog/tests/data/*.rdb
+!crates/rustdb-catalog/tests/data/*.rdb-wal
