@@ -133,6 +133,7 @@ impl BTree {
             last: None,
             buffer: VecDeque::new(),
             done: false,
+            backwards: false,
         }
     }
 
@@ -577,33 +578,84 @@ fn pack(sizes: &[usize], min: usize, first_is_free: bool) -> Vec<usize> {
 /// the cursor is returned if the cursor has not read its leaf yet, and an entry deleted
 /// from a leaf already read can still be returned. Statements that write collect
 /// their rows before writing.
+///
+/// [`RangeCursor::backwards`] gives the same entries from the last to the first. Leaves
+/// link forwards only, so it finds each previous leaf from the root (Phase 8).
 #[derive(Debug, Clone)]
 pub struct RangeCursor {
     tree: BTree,
     lower: KeyBound,
     upper: KeyBound,
+    /// Forwards: the last entry returned. Backwards: everything at or above this has
+    /// been read.
     last: Option<Vec<u8>>,
     buffer: VecDeque<Vec<u8>>,
     done: bool,
+    backwards: bool,
 }
 
 impl RangeCursor {
+    /// The same range, from its last entry to its first. For a cursor not yet used.
+    pub fn backwards(mut self) -> RangeCursor {
+        self.backwards = true;
+        self
+    }
+
     /// The next entry, or `None` at the end of the range.
     pub fn next(&mut self, pool: &mut BufferPool) -> Result<Option<Vec<u8>>> {
         loop {
             if let Some(e) = self.buffer.pop_front() {
-                if past_upper(&self.upper, &e) {
+                let outside = if self.backwards {
+                    before_lower(&self.lower, &e)
+                } else {
+                    past_upper(&self.upper, &e)
+                };
+                if outside {
                     self.done = true;
                     self.buffer.clear();
                     return Ok(None);
                 }
-                self.last = Some(e.clone());
+                if !self.backwards {
+                    self.last = Some(e.clone());
+                }
                 return Ok(Some(e));
             }
             if self.done {
                 return Ok(None);
             }
-            self.fill(pool)?;
+            if self.backwards {
+                self.fill_back(pool)?;
+            } else {
+                self.fill(pool)?;
+            }
+        }
+    }
+
+    /// Reads the entries before the cursor's place from the last leaf that has any.
+    fn fill_back(&mut self, pool: &mut BufferPool) -> Result<()> {
+        loop {
+            let (limit, upper) = (self.last.take(), &self.upper);
+            let still_ahead = |e: &[u8]| match &limit {
+                Some(limit) => e < limit.as_slice(),
+                None => !past_upper(upper, e),
+            };
+            let mut path = Path::new();
+            let (_, node) = self.tree.descend(pool, still_ahead, Some(&mut path))?;
+            // The leaf holds everything from its separator up; the next round looks
+            // below it. The separator gets smaller every round, so this ends.
+            self.last = path.iter().rev().find_map(|(_, node, taken)| match node {
+                Node::Internal { entries, .. } if *taken > 0 => Some(entries[*taken - 1].0.clone()),
+                _ => None,
+            });
+            self.done = self.last.is_none();
+            let Node::Leaf { mut entries, .. } = node else {
+                unreachable!("descend ends at a leaf")
+            };
+            entries.truncate(entries.partition_point(|e| still_ahead(e)));
+            self.buffer.extend(entries.into_iter().rev());
+            if self.done || !self.buffer.is_empty() {
+                return Ok(());
+            }
         }
     }
 

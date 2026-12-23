@@ -21,8 +21,10 @@
 //! The binder guarantees operand types. If one is wrong anyway (a bug), evaluation
 //! returns an "internal error" instead of panicking.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use rustdb_catalog::{Database, Row, Value};
 use rustdb_common::{Error, Result};
@@ -30,6 +32,7 @@ use rustdb_sql::BinaryOp;
 
 use crate::binder::BoundSelect;
 use crate::executor::SubqueryState;
+use crate::planner::{Actuals, Optimizer};
 
 /// An expression whose names are resolved and whose types are checked.
 #[derive(Debug, Clone, PartialEq)]
@@ -142,6 +145,10 @@ pub struct Env<'a> {
     pub(crate) subqueries: HashMap<usize, SubqueryState>,
     /// Per subquery number: how many times it has run.
     pub(crate) runs: HashMap<usize, u64>,
+    /// How SELECTs, subqueries among them, are planned.
+    pub optimizer: Optimizer,
+    /// For EXPLAIN ANALYZE: what each step did.
+    pub(crate) meter: Option<Rc<RefCell<Actuals>>>,
 }
 
 impl<'a> Env<'a> {
@@ -152,6 +159,8 @@ impl<'a> Env<'a> {
             outer: Vec::new(),
             subqueries: HashMap::new(),
             runs: HashMap::new(),
+            optimizer: Optimizer::Auto,
+            meter: None,
         }
     }
 
@@ -162,6 +171,8 @@ impl<'a> Env<'a> {
             outer: Vec::new(),
             subqueries: HashMap::new(),
             runs: HashMap::new(),
+            optimizer: Optimizer::Auto,
+            meter: None,
         }
     }
 

@@ -8,7 +8,7 @@ use rustdb_catalog::{Database, Row};
 use rustdb_common::Error;
 use rustdb_execution::executor::collect;
 use rustdb_execution::planner::rows;
-use rustdb_execution::{bind, execute, BoundStatement, Env, Plan, StatementResult};
+use rustdb_execution::{bind, execute, BoundStatement, Env, Optimizer, Plan, StatementResult};
 
 struct Db {
     db: Option<Database>,
@@ -86,12 +86,13 @@ impl Db {
         let BoundStatement::Delete {
             table,
             filter: bound,
-            indexes,
+            facts,
         } = bind(statement, self.db()).unwrap()
         else {
             panic!("{sql}")
         };
-        let Plan::Filter { input, .. } = rows(&table, bound.as_ref(), &indexes) else {
+        let Plan::Filter { input, .. } = rows(&table, bound.as_ref(), &facts, &Optimizer::Auto)
+        else {
             panic!("{sql}")
         };
         assert!(matches!(*input, Plan::IndexScan { .. }), "{filter}");
@@ -154,7 +155,15 @@ fn the_rules_pick_the_index() {
         ("id <> 7", "Scan t"),
         ("id = 7 OR id = 8", "Scan t"),
         ("NOT id = 7", "Scan t"),
-        ("id IN (7, 8)", "Scan t"),
+        ("id NOT IN (7, 8)", "Scan t"),
+        // An IN list: one lookup per value (Phase 8), better than a range, worse than
+        // more equal columns.
+        ("id IN (7, 8)", "IndexScan t using t_pkey (#0 IN (7, 8))"),
+        (
+            "a = 1 AND b IN (2, 3) AND b > 2",
+            "IndexScan t using t_ab (#1 = 1, #2 IN (2, 3))",
+        ),
+        ("id IN (7, b)", "Scan t"),
         ("id IS NULL", "Scan t"),
         // The subquery reads this table's row, so its value differs per row.
         ("id = (SELECT MAX(x) FROM s WHERE x < t.a)", "Scan t"),
@@ -169,10 +178,10 @@ fn the_rules_pick_the_index() {
         }
     }
     assert_eq!(db.source("SELECT * FROM t"), "Scan t");
-    // Joins keep their Phase 4b plans.
+    // In a join, WHERE's condition on one table finds its rows (Phase 8).
     assert_eq!(
         db.source("SELECT t.id FROM t JOIN s ON t.id = s.x WHERE t.id = 1"),
-        "Scan t"
+        "IndexScan t using t_pkey (#0 = 1)"
     );
 }
 

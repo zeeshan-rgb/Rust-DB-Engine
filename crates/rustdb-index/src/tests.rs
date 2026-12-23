@@ -8,7 +8,7 @@ use rustdb_storage::{BufferPool, PageId, PageType};
 
 use crate::node::{Node, MAX_ENTRY_SIZE};
 use crate::testutil::{Rng, TempDir};
-use crate::tree::{BTree, KeyBound};
+use crate::tree::{BTree, KeyBound, RangeCursor};
 
 fn pool(dir: &TempDir, capacity: usize) -> BufferPool {
     BufferPool::create(dir.file("t.rdb"), capacity).unwrap()
@@ -22,7 +22,14 @@ fn all(tree: &BTree, pool: &mut BufferPool) -> Vec<Vec<u8>> {
 const CURSOR_LIMIT: usize = 20_000;
 
 fn range(tree: &BTree, pool: &mut BufferPool, lo: KeyBound, hi: KeyBound) -> Vec<Vec<u8>> {
-    let mut c = tree.range(lo, hi);
+    let forwards = read_all(tree.range(lo.clone(), hi.clone()), pool);
+    let mut backwards = read_all(tree.range(lo, hi).backwards(), pool);
+    backwards.reverse();
+    assert_eq!(forwards, backwards, "the two directions differ");
+    forwards
+}
+
+fn read_all(mut c: RangeCursor, pool: &mut BufferPool) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     while let Some(e) = c.next(pool).unwrap() {
         out.push(e);
@@ -202,6 +209,36 @@ fn cursor_continues_after_the_tree_changes() {
     // Strictly increasing, nothing lost that was there all along.
     assert!(seen.windows(2).all(|w| w[0] < w[1]));
     for k in (0..100u32).filter(|k| !(50..60).contains(k)) {
+        assert!(seen.contains(&entry(k * 2, 500)), "{k}");
+    }
+}
+
+#[test]
+fn backwards_cursor_continues_after_the_tree_changes() {
+    let dir = TempDir::new();
+    let mut pool = pool(&dir, 8);
+    let tree = BTree::create(&mut pool, 1).unwrap();
+    for k in 0..100u32 {
+        tree.insert(&mut pool, &entry(k * 2, 500)).unwrap();
+    }
+    let unbounded = || tree.range(KeyBound::Unbounded, KeyBound::Unbounded);
+    let mut c = unbounded().backwards();
+    let mut seen: Vec<_> = (0..10)
+        .map(|_| c.next(&mut pool).unwrap().unwrap())
+        .collect();
+    for k in 0..100u32 {
+        tree.insert(&mut pool, &entry(k * 2 + 1, 500)).unwrap();
+    }
+    for k in 30..50u32 {
+        tree.delete(&mut pool, &entry(k * 2, 500)).unwrap();
+        tree.delete(&mut pool, &entry(k * 2 + 1, 500)).unwrap(); // leaves empty leaves
+    }
+    while let Some(e) = c.next(&mut pool).unwrap() {
+        seen.push(e);
+        assert!(seen.len() <= CURSOR_LIMIT, "the cursor does not end");
+    }
+    assert!(seen.windows(2).all(|w| w[0] > w[1]));
+    for k in (0..100u32).filter(|k| !(30..50).contains(k)) {
         assert!(seen.contains(&entry(k * 2, 500)), "{k}");
     }
 }

@@ -40,6 +40,7 @@
 //! reindex      := REINDEX name
 //! analyze      := ANALYZE [name]           (Phase 8)
 //! explain      := EXPLAIN statement        (not EXPLAIN again)
+//!               | EXPLAIN ANALYZE select   (Phase 8)
 //! ```
 //!
 //! Transactions (Phase 7):
@@ -229,6 +230,12 @@ impl Parser {
         if self.eat_word("explain") {
             if self.at_word("explain") {
                 return Err(self.unexpected("a statement to explain (not EXPLAIN again)"));
+            }
+            if self.eat_word("analyze") {
+                if !self.at_keyword(Keyword::Select) {
+                    return Err(self.unexpected("SELECT after EXPLAIN ANALYZE"));
+                }
+                return self.select().map(Statement::ExplainAnalyze);
             }
             return Ok(Statement::Explain(Box::new(self.statement()?)));
         }
@@ -1558,6 +1565,10 @@ mod tests {
                 "EXPLAIN SELECT a FROM t WHERE a = 1",
             ),
             ("explain delete from t", "EXPLAIN DELETE FROM t"),
+            (
+                "explain analyze select a from t",
+                "EXPLAIN ANALYZE SELECT a FROM t",
+            ),
             // The new words are not reserved.
             (
                 "create index index on index (index, unique)",
@@ -1632,6 +1643,8 @@ mod tests {
             ("index i", "expected a statement (SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, REINDEX, ANALYZE, EXPLAIN, BEGIN, COMMIT, ROLLBACK)"),
             ("analyze select", "SELECT is a reserved word"),
             ("analyze t u", "1:11"),
+            ("explain analyze t", "expected SELECT after EXPLAIN ANALYZE"),
+            ("explain analyze delete from t", "expected SELECT after EXPLAIN ANALYZE"),
         ] {
             let err = parse(sql).unwrap_err().to_string();
             assert!(err.contains(expected), "{sql}: {err}");

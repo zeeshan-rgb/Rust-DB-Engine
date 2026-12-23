@@ -659,6 +659,12 @@ pub struct IndexScan {
 }
 
 impl IndexScan {
+    /// The same rows from the last key to the first. For a scan not yet used.
+    pub fn backwards(mut self) -> IndexScan {
+        self.cursor = self.cursor.backwards();
+        self
+    }
+
     /// The next row, or `None` when the scan is finished.
     pub fn next(&mut self, db: &mut Database) -> Result<Option<(RowId, Row)>> {
         let types = match (db.catalog.get(&self.table), db.catalog.index(&self.index)) {

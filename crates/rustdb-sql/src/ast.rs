@@ -58,6 +58,9 @@ pub enum Statement {
     /// `EXPLAIN statement`: show the plan instead of running it (Phase 5, D9). Never
     /// holds another EXPLAIN.
     Explain(Box<Statement>),
+    /// `EXPLAIN ANALYZE SELECT ...`: run the query and show what each step of its plan
+    /// did (Phase 8).
+    ExplainAnalyze(Select),
     /// `BEGIN [TRANSACTION]` or `START TRANSACTION` (Phase 7, D1).
     Begin,
     /// `COMMIT [TRANSACTION]` or `END` (Phase 7, D1).
@@ -77,7 +80,10 @@ impl Statement {
 
     /// Whether this statement only reads (SELECT, EXPLAIN).
     pub fn is_read_only(&self) -> bool {
-        matches!(self, Statement::Select(_) | Statement::Explain(_))
+        matches!(
+            self,
+            Statement::Select(_) | Statement::Explain(_) | Statement::ExplainAnalyze(_)
+        )
     }
 }
 
@@ -657,6 +663,7 @@ impl fmt::Display for Statement {
             Statement::Analyze { table: None } => write!(f, "ANALYZE"),
             Statement::Analyze { table: Some(table) } => write!(f, "ANALYZE {table}"),
             Statement::Explain(statement) => write!(f, "EXPLAIN {statement}"),
+            Statement::ExplainAnalyze(select) => write!(f, "EXPLAIN ANALYZE {select}"),
             Statement::Begin => write!(f, "BEGIN"),
             Statement::Commit => write!(f, "COMMIT"),
             Statement::Rollback => write!(f, "ROLLBACK"),

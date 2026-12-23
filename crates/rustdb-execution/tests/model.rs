@@ -14,7 +14,7 @@ use std::cmp::Ordering;
 use std::path::PathBuf;
 
 use rustdb_common::Error;
-use rustdb_execution::{Session, StatementResult};
+use rustdb_execution::{Optimizer, Session, StatementResult};
 
 /// xorshift64*: a small, deterministic random generator (no dependency).
 struct Rng(u64);
@@ -448,6 +448,19 @@ fn run(s: &mut Session, sql: &str) -> Result<StatementResult, Error> {
     let mut results = s.execute(sql);
     assert_eq!(results.len(), 1, "{sql}");
     results.pop().unwrap()
+}
+
+/// How the statements of a run are planned (Phase 8).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Plans {
+    /// As in Phase 7.
+    Off,
+    /// By rules: the tables have no statistics.
+    Rules,
+    /// By cost, with ANALYZE every 100 steps, so mostly with old statistics.
+    Cost,
+    /// Anything possible, drawn at random.
+    Random,
 }
 
 fn select_all(s: &mut Session) -> Vec<Vec<String>> {
@@ -973,9 +986,9 @@ fn int_or_null(v: Option<i64>) -> String {
 
 /// With `indexed`, `t` and `u` also have secondary indexes on the columns the
 /// statements compare. The model does not know: no answer may change.
-fn model_run(seed: u64, steps: usize, indexed: bool) -> [u32; 10] {
+fn model_run(seed: u64, steps: usize, indexed: bool, plans: Plans) -> [u32; 10] {
     let dir = std::env::temp_dir().join(format!(
-        "rustdb-model-{}-{seed}-{indexed}",
+        "rustdb-model-{}-{seed}-{indexed}-{plans:?}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
@@ -1011,7 +1024,15 @@ fn model_run(seed: u64, steps: usize, indexed: bool) -> [u32; 10] {
         next_u: 0,
         seen: [0; 10],
     };
+    s.set_optimizer(match plans {
+        Plans::Off => Optimizer::Off,
+        Plans::Random => Optimizer::random(seed),
+        Plans::Rules | Plans::Cost => Optimizer::Auto,
+    });
     for step in 0..steps {
+        if plans == Plans::Cost && step % 100 == 20 {
+            run(&mut s, "ANALYZE").unwrap();
+        }
         match rng.below(14) {
             0..=3 => model.insert(&mut rng, &mut s),
             4..=5 => model.update(&mut rng, &mut s),
@@ -1048,13 +1069,13 @@ fn model_run(seed: u64, steps: usize, indexed: bool) -> [u32; 10] {
     model.seen
 }
 
-#[test]
-fn engine_agrees_with_the_model() {
+/// Each way of planning is a test of its own, so that they run at the same time.
+fn agrees(plans: Plans) {
     for (seed, indexed) in [1, 2, 3, 0x5eed, 0xdead_beef]
         .into_iter()
         .flat_map(|seed| [(seed, false), (seed, true)])
     {
-        let seen = model_run(seed, 800, indexed);
+        let seen = model_run(seed, 800, indexed, plans);
         assert!(
             seen.iter().all(|&n| n >= 3),
             "seed {seed} rarely reached some cases (refused insert, refused update, \
@@ -1062,4 +1083,24 @@ fn engine_agrees_with_the_model() {
              rows, rows chosen by a subquery, NULLs set by a subquery): {seen:?}"
         );
     }
+}
+
+#[test]
+fn engine_agrees_with_the_model_optimizer_off() {
+    agrees(Plans::Off);
+}
+
+#[test]
+fn engine_agrees_with_the_model_without_statistics() {
+    agrees(Plans::Rules);
+}
+
+#[test]
+fn engine_agrees_with_the_model_with_statistics() {
+    agrees(Plans::Cost);
+}
+
+#[test]
+fn engine_agrees_with_the_model_random_plans() {
+    agrees(Plans::Random);
 }

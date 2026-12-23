@@ -23,8 +23,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::sync::Arc;
 
-use rustdb_catalog::{Column, DataType, Database, IndexInfo, TableSchema, Value};
+use rustdb_catalog::{Column, DataType, Database, IndexInfo, TableSchema, TableStatistics, Value};
 use rustdb_common::{Error, Result};
 use rustdb_sql::{
     ast, BinaryOp, InSet, InsertSource, Literal, SelectItem, Statement, TypeName, UnaryOp,
@@ -41,6 +42,31 @@ pub trait Schemas {
     fn indexes(&self, _name: &str) -> Vec<IndexInfo> {
         Vec::new()
     }
+
+    /// What the last ANALYZE of the table called `name` found, for the planner.
+    fn statistics(&self, _name: &str) -> Option<Arc<TableStatistics>> {
+        None
+    }
+}
+
+/// What the planner knows about a table.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TableFacts {
+    /// Number of columns.
+    pub width: usize,
+    pub indexes: Vec<IndexInfo>,
+    /// `None` without an ANALYZE, and also when it found no rows: the table has most
+    /// likely been filled since, and plans made for an empty table would be the worst
+    /// ones for a full one.
+    pub statistics: Option<Arc<TableStatistics>>,
+}
+
+fn facts(schemas: &dyn Schemas, table: &TableSchema) -> TableFacts {
+    TableFacts {
+        width: table.columns.len(),
+        indexes: schemas.indexes(&table.name),
+        statistics: schemas.statistics(&table.name).filter(|s| s.rows > 0),
+    }
 }
 
 impl Schemas for Database {
@@ -51,6 +77,10 @@ impl Schemas for Database {
 
     fn indexes(&self, name: &str) -> Vec<IndexInfo> {
         self.table_indexes(name).unwrap_or_default()
+    }
+
+    fn statistics(&self, name: &str) -> Option<Arc<TableStatistics>> {
+        Database::statistics(self, name).ok().flatten()
     }
 }
 
@@ -94,13 +124,12 @@ pub enum BoundStatement {
         table: String,
         assignments: Vec<(usize, BoundExpr)>,
         filter: Option<BoundExpr>,
-        /// The table's indexes, for the planner.
-        indexes: Vec<IndexInfo>,
+        facts: TableFacts,
     },
     Delete {
         table: String,
         filter: Option<BoundExpr>,
-        indexes: Vec<IndexInfo>,
+        facts: TableFacts,
     },
     /// The table and its columns exist (names as the catalog spells them); the
     /// index name, repeated columns and the rows are checked by the database.
@@ -122,6 +151,8 @@ pub enum BoundStatement {
     },
     /// EXPLAIN of a SELECT, INSERT, UPDATE or DELETE: bound in full, never run.
     Explain(Box<BoundStatement>),
+    /// EXPLAIN ANALYZE of a SELECT: run, and shown with what each step did (Phase 8).
+    ExplainAnalyze(BoundSelect),
     /// `BEGIN`, `COMMIT`, `ROLLBACK` (Phase 7).
     Begin,
     Commit,
@@ -150,17 +181,16 @@ pub struct BoundSelect {
 pub struct BoundFrom {
     pub table: String,
     pub joins: Vec<BoundJoin>,
-    /// The first table's indexes, for the planner (used only without joins).
-    pub indexes: Vec<IndexInfo>,
+    pub facts: TableFacts,
 }
 
 impl BoundFrom {
-    /// One table, no joins, no indexes.
+    /// One table, no joins, nothing known about it.
     pub fn table(name: &str) -> BoundFrom {
         BoundFrom {
             table: name.into(),
             joins: Vec::new(),
-            indexes: Vec::new(),
+            facts: TableFacts::default(),
         }
     }
 }
@@ -171,6 +201,7 @@ impl BoundFrom {
 pub struct BoundJoin {
     pub kind: JoinKind,
     pub table: String,
+    pub facts: TableFacts,
     pub on: Option<BoundExpr>,
     /// Where the table's columns start in the joined row: ON's columns below this
     /// belong to the tables joined so far, the others to this table.
@@ -329,6 +360,9 @@ pub fn bind(statement: &Statement, schemas: &dyn Schemas) -> Result<BoundStateme
                 None => None,
             },
         }),
+        Statement::ExplainAnalyze(select) => {
+            bind_select(select, sub).map(BoundStatement::ExplainAnalyze)
+        }
         Statement::Explain(inner) => match inner.as_ref() {
             Statement::Select(_)
             | Statement::Insert { .. }
@@ -366,7 +400,7 @@ pub fn bind(statement: &Statement, schemas: &dyn Schemas) -> Result<BoundStateme
                 table: schema.name.clone(),
                 assignments: bound,
                 filter: bind_filter(&scope, filter.as_ref(), sub)?,
-                indexes: schemas.indexes(&schema.name),
+                facts: facts(schemas, schema),
             })
         }
         Statement::Delete {
@@ -377,7 +411,7 @@ pub fn bind(statement: &Statement, schemas: &dyn Schemas) -> Result<BoundStateme
             Ok(BoundStatement::Delete {
                 table: schema.name.clone(),
                 filter: bind_filter(&Scope::single(schema), filter.as_ref(), sub)?,
-                indexes: schemas.indexes(&schema.name),
+                facts: facts(schemas, schema),
             })
         }
     }
@@ -721,6 +755,7 @@ fn bind_from<'a>(
         joins.push(BoundJoin {
             kind,
             table: schema.name.clone(),
+            facts: facts(schemas, schema),
             on,
             offset,
         });
@@ -731,7 +766,7 @@ fn bind_from<'a>(
         BoundFrom {
             table: first.name.clone(),
             joins,
-            indexes: schemas.indexes(&first.name),
+            facts: facts(schemas, first),
         },
     ))
 }
@@ -1738,7 +1773,7 @@ mod tests {
             ]
         );
         assert_eq!(s.limit, Some(3));
-        assert_eq!(s.from, BoundFrom::table("users"));
+        assert_eq!((s.from.table.as_str(), s.from.joins.len()), ("users", 0));
         // ORDER BY may name an alias (Phase 4b decision D4; Phase 4 refused it).
         let s = select("SELECT age + 1 AS years FROM users ORDER BY years DESC");
         assert_eq!(
@@ -1944,7 +1979,10 @@ mod tests {
             BoundStatement::Delete {
                 table: "users".into(),
                 filter: None,
-                indexes: Vec::new(),
+                facts: TableFacts {
+                    width: users().columns.len(),
+                    ..TableFacts::default()
+                },
             }
         );
     }

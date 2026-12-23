@@ -23,18 +23,24 @@
 //! and UPDATE, DELETE and INSERT ... SELECT run them all before writing anything, so
 //! they see the tables as they were before the statement.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
+use std::time::Instant;
 
 use rustdb_catalog::{
     encode_key, Database, IndexInfo, IndexScan, KeyBound, Row, RowId, TableScan, Value,
 };
 use rustdb_common::{Error, Result};
+use rustdb_sql::BinaryOp;
 
 use crate::binder::{Aggregate, AggregateFunction, BoundStatement, JoinKind, SortKey};
 use crate::expr::{compare, in_result, BoundExpr, BoundSubquery, Env, SubqueryKind};
-use crate::planner::{plan_select, rows, IndexRange, Plan};
+use crate::planner::{
+    explain_rows, explain_select, plan_select_with, rows, Actuals, IndexEnd, IndexRange,
+    JoinMethod, Optimizer, Plan,
+};
 
 /// What a statement produced.
 #[derive(Debug, Clone, PartialEq)]
@@ -65,77 +71,167 @@ pub trait Operator {
 
 /// Builds the operators for `plan`. Nothing is read until the first `next`.
 pub fn start(plan: &Plan, db: &Database) -> Result<Box<dyn Operator>> {
-    Ok(match plan {
+    build(plan, db, None, &mut 0)
+}
+
+/// Builds the plan of subquery `id` (0: the main query), measuring every step if this
+/// is an EXPLAIN ANALYZE.
+fn start_measured(plan: &Plan, env: &mut Env, id: usize) -> Result<Box<dyn Operator>> {
+    let meter = env.meter.clone();
+    build(plan, env.db()?, meter.as_ref().map(|m| (m, id)), &mut 0)
+}
+
+/// `step` counts the steps built so far, in the order EXPLAIN prints them: a step, then
+/// its left side, then its right side.
+fn build(
+    plan: &Plan,
+    db: &Database,
+    meter: Option<(&Rc<RefCell<Actuals>>, usize)>,
+    step: &mut usize,
+) -> Result<Box<dyn Operator>> {
+    let number = *step;
+    *step += 1;
+    let mut input = |plan: &Plan| build(plan, db, meter, step);
+    let operator: Box<dyn Operator> = match plan {
         Plan::Scan { table } => Box::new(Scan(db.scan(table)?)),
-        Plan::IndexScan { table, range } => Box::new(IndexReader {
+        Plan::IndexScan {
+            table,
+            range,
+            backwards,
+        } => Box::new(IndexReader {
             table: table.clone(),
             range: range.clone(),
+            backwards: *backwards,
             state: ReaderState::New,
         }),
-        Plan::Filter { input, predicate } => Box::new(Filter {
-            input: start(input, db)?,
+        Plan::IndexEnds { ends, .. } => Box::new(EndsReader(Some(ends.clone()))),
+        Plan::Filter {
+            input: from,
+            predicate,
+        } => Box::new(Filter {
+            input: input(from)?,
             predicate: predicate.clone(),
         }),
         Plan::Aggregate {
-            input,
+            input: from,
             keys,
             aggregates,
         } => Box::new(Grouper {
-            input: start(input, db)?,
+            input: input(from)?,
             keys: keys.clone(),
             aggregates: aggregates.clone(),
             groups: None,
         }),
-        Plan::Sort { input, keys } => Box::new(Sort {
-            input: start(input, db)?,
+        Plan::Sort { input: from, keys } => Box::new(Sort {
+            input: input(from)?,
             keys: keys.clone(),
+            limit: None,
             sorted: None,
         }),
-        Plan::Limit { input, limit } => Box::new(Limit {
-            input: start(input, db)?,
+        Plan::TopN {
+            input: from,
+            keys,
+            limit,
+        } => Box::new(Sort {
+            input: input(from)?,
+            keys: keys.clone(),
+            limit: Some(*limit),
+            sorted: None,
+        }),
+        Plan::Limit { input: from, limit } => Box::new(Limit {
+            input: input(from)?,
             left: *limit,
         }),
-        Plan::Project { input, columns } => Box::new(Project {
-            input: start(input, db)?,
+        Plan::Project {
+            input: from,
+            columns,
+        } => Box::new(Project {
+            input: input(from)?,
             columns: columns.clone(),
         }),
-        Plan::NestedLoopJoin {
+        Plan::Join {
             left,
-            table,
+            left_offset,
             kind,
             on,
-        } => Box::new(Join {
-            left: start(left, db)?,
-            table: table.clone(),
-            width: db.table(table)?.columns.len(),
-            kind: *kind,
-            on: on.clone(),
-            keys: None,
-            right: None,
-            current: None,
-        }),
-        Plan::HashJoin {
-            left,
-            table,
-            kind,
-            on,
-            keys,
             offset,
-        } => Box::new(Join {
-            left: start(left, db)?,
-            table: table.clone(),
-            width: db.table(table)?.columns.len(),
-            kind: *kind,
-            on: Some(on.clone()),
-            keys: Some(HashKeys {
-                left: keys.iter().map(|&(l, _)| l).collect(),
-                right: keys.iter().map(|&(_, r)| r - offset).collect(),
-                map: HashMap::new(),
-            }),
-            right: None,
-            current: None,
+            width,
+            method,
+        } => {
+            let left = input(left)?;
+            let layout = Layout {
+                left_offset: *left_offset,
+                offset: *offset,
+                width: *width,
+            };
+            match method {
+                JoinMethod::Index { lookup, filter, .. } => Box::new(IndexJoin {
+                    left,
+                    layout,
+                    kind: *kind,
+                    on: on.clone(),
+                    lookup: lookup.as_ref().clone(),
+                    filter: filter.clone(),
+                    current: None,
+                }),
+                JoinMethod::NestedLoop { right } => Box::new(Join {
+                    left,
+                    right_input: input(right)?,
+                    layout,
+                    kind: *kind,
+                    on: on.clone(),
+                    keys: None,
+                    right: None,
+                    current: None,
+                }),
+                JoinMethod::Hash { right, keys } => Box::new(Join {
+                    left,
+                    right_input: input(right)?,
+                    layout,
+                    kind: *kind,
+                    on: on.clone(),
+                    keys: Some(HashKeys {
+                        left: keys.iter().map(|&(l, _)| l).collect(),
+                        right: keys.iter().map(|&(_, r)| r - offset).collect(),
+                        map: HashMap::new(),
+                    }),
+                    right: None,
+                    current: None,
+                }),
+            }
+        }
+    };
+    Ok(match meter {
+        None => operator,
+        Some((meter, id)) => Box::new(Measured {
+            inner: operator,
+            meter: Rc::clone(meter),
+            key: (id, number),
+            started: false,
         }),
     })
+}
+
+/// Counts a step's rows and time for EXPLAIN ANALYZE.
+struct Measured {
+    inner: Box<dyn Operator>,
+    meter: Rc<RefCell<Actuals>>,
+    key: (usize, usize),
+    started: bool,
+}
+
+impl Operator for Measured {
+    fn next(&mut self, env: &mut Env) -> Result<Option<Tuple>> {
+        let begin = Instant::now();
+        let result = self.inner.next(env);
+        let mut meter = self.meter.borrow_mut();
+        let actual = meter.entry(self.key).or_default();
+        actual.time += begin.elapsed();
+        actual.runs += u64::from(!self.started);
+        actual.rows += u64::from(matches!(result, Ok(Some(_))));
+        self.started = true;
+        result
+    }
 }
 
 struct Scan(TableScan);
@@ -152,12 +248,15 @@ impl Operator for Scan {
 struct IndexReader {
     table: String,
     range: IndexRange,
+    backwards: bool,
     state: ReaderState,
 }
 
 enum ReaderState {
     New,
-    Index(IndexScan),
+    /// The scan running now, and the parts of the index to read after it: one per value
+    /// of an IN list.
+    Index(IndexScan, VecDeque<(KeyBound, KeyBound)>),
     /// A value of the range failed (`id = 1 / 0`), so read every row and let the
     /// Filter above fail as it would without the index: at the first row that gets
     /// that far, and not at all in an empty table.
@@ -167,13 +266,25 @@ enum ReaderState {
 
 impl IndexReader {
     fn start(&self, env: &mut Env) -> Result<ReaderState> {
-        Ok(match index_bounds(&self.range, env) {
-            Ok(Some((lower, upper))) => {
-                ReaderState::Index(env.db()?.index_scan(&self.range.index, lower, upper)?)
+        Ok(match index_bounds(&self.range, &[], env) {
+            Ok(bounds) => {
+                let mut bounds = VecDeque::from(bounds);
+                match bounds.pop_front() {
+                    Some(first) => ReaderState::Index(self.scan(first, env)?, bounds),
+                    None => ReaderState::Empty,
+                }
             }
-            Ok(None) => ReaderState::Empty,
             Err(Error::InvalidInput(_)) => ReaderState::Table(env.db()?.scan(&self.table)?),
             Err(e) => return Err(e),
+        })
+    }
+
+    fn scan(&self, (lower, upper): (KeyBound, KeyBound), env: &mut Env) -> Result<IndexScan> {
+        let scan = env.db()?.index_scan(&self.range.index, lower, upper)?;
+        Ok(if self.backwards {
+            scan.backwards()
+        } else {
+            scan
         })
     }
 }
@@ -183,25 +294,77 @@ impl Operator for IndexReader {
         if matches!(self.state, ReaderState::New) {
             self.state = self.start(env)?;
         }
-        let found = match &mut self.state {
-            ReaderState::Index(scan) => scan.next(env.db()?)?,
-            ReaderState::Table(scan) => scan.next(env.db()?)?,
-            ReaderState::New | ReaderState::Empty => None,
+        let found = loop {
+            let next = match &mut self.state {
+                ReaderState::Index(scan, rest) => match scan.next(env.db()?)? {
+                    Some(found) => break Some(found),
+                    None => rest.pop_front(),
+                },
+                ReaderState::Table(scan) => break scan.next(env.db()?)?,
+                ReaderState::New | ReaderState::Empty => break None,
+            };
+            let Some(bounds) = next else { break None };
+            let scan = self.scan(bounds, env)?;
+            if let ReaderState::Index(old, _) = &mut self.state {
+                *old = scan;
+            }
         };
         Ok(found.map(|(rid, row)| (Some(rid), row)))
     }
 }
 
-/// The first and last keys of a range, or `None` if one of its values is NULL: a
-/// comparison with NULL is never TRUE, so no row can match.
-fn index_bounds(range: &IndexRange, env: &mut Env) -> Result<Option<(KeyBound, KeyBound)>> {
+/// The IndexEnds step: one row of MINs and MAXs. NULLs sort first in an index and are
+/// skipped by both, so MIN reads the first entry after them, and MAX the last entry.
+struct EndsReader(Option<Vec<IndexEnd>>);
+
+impl Operator for EndsReader {
+    fn next(&mut self, env: &mut Env) -> Result<Option<Tuple>> {
+        let Some(ends) = self.0.take() else {
+            return Ok(None);
+        };
+        let mut row = Row::with_capacity(ends.len());
+        for end in ends {
+            let db = env.db()?;
+            let after_nulls = KeyBound::Excluded(encode_key(&[Value::Null]));
+            let mut scan = db.index_scan(&end.index, after_nulls, KeyBound::Unbounded)?;
+            if end.function == AggregateFunction::Max {
+                scan = scan.backwards();
+            }
+            let found = scan.next(db)?.and_then(|(_, r)| r.get(end.column).cloned());
+            row.push(found.unwrap_or(Value::Null));
+        }
+        Ok(Some((None, row)))
+    }
+}
+
+/// The parts of an index that a range covers, as first and last keys: one, or one per
+/// different value of an IN list, in key order. A NULL value finds nothing: a comparison
+/// with NULL is never TRUE. `row` is the left row of an index join.
+fn index_bounds(
+    range: &IndexRange,
+    row: &[Value],
+    env: &mut Env,
+) -> Result<Vec<(KeyBound, KeyBound)>> {
     let mut prefix = Vec::new();
     for (_, value) in &range.equal {
-        let value = value.eval(&[], env)?;
+        let value = value.eval(row, env)?;
         if value.is_null() {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         prefix.extend(encode_key(&[value]));
+    }
+    if let Some((_, list)) = &range.list {
+        let mut keys = BTreeSet::new();
+        for value in list {
+            let value = value.eval(row, env)?;
+            if !value.is_null() {
+                let mut key = prefix.clone();
+                key.extend(encode_key(&[value]));
+                keys.insert(key);
+            }
+        }
+        let both = |key: Vec<u8>| (KeyBound::Included(key.clone()), KeyBound::Included(key));
+        return Ok(keys.into_iter().map(both).collect());
     }
     // A bound covers every key that starts with it, so the equal columns alone are
     // both ends when the next column has no range on that side.
@@ -213,9 +376,9 @@ fn index_bounds(range: &IndexRange, env: &mut Env) -> Result<Option<(KeyBound, K
     let mut ends = [whole.clone(), whole];
     for (end, limit) in ends.iter_mut().zip([&range.lower, &range.upper]) {
         let Some(limit) = limit else { continue };
-        let value = limit.value.eval(&[], env)?;
+        let value = limit.value.eval(row, env)?;
         if value.is_null() {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let mut key = prefix.clone();
         key.extend(encode_key(&[value]));
@@ -231,7 +394,106 @@ fn index_bounds(range: &IndexRange, env: &mut Env) -> Result<Option<(KeyBound, K
         ends[0] = KeyBound::Excluded(prefix);
     }
     let [lower, upper] = ends;
-    Ok(Some((lower, upper)))
+    Ok(vec![(lower, upper)])
+}
+
+/// Where a join puts its two sides in the joined row. Every column keeps the position
+/// it has with the tables in the order written, whatever order they are joined in;
+/// places of tables not joined yet hold NULL.
+#[derive(Clone, Copy)]
+struct Layout {
+    left_offset: usize,
+    offset: usize,
+    width: usize,
+}
+
+impl Layout {
+    /// A left row, moved to its place, with NULLs for the table.
+    fn left(&self, mut row: Row) -> Row {
+        if self.left_offset > 0 {
+            row.splice(0..0, std::iter::repeat_n(Value::Null, self.left_offset));
+        }
+        row.resize(row.len().max(self.offset + self.width), Value::Null);
+        row
+    }
+
+    /// `left` (from [`Layout::left`]) with the table's row in its place.
+    fn joined(&self, left: &[Value], right: &[Value]) -> Row {
+        let mut row = Vec::with_capacity(left.len());
+        row.extend_from_slice(&left[..self.offset]);
+        row.extend_from_slice(right);
+        row.extend_from_slice(&left[self.offset + self.width..]);
+        row
+    }
+}
+
+/// Whether a row or a pair is kept: only TRUE keeps it, not FALSE and not NULL; no
+/// condition keeps all. Of conditions joined by AND, those after the first that is not
+/// TRUE are not worked out: the planner relies on that (`safe_first` in `planner.rs`).
+fn is_true(condition: Option<&BoundExpr>, row: &[Value], env: &mut Env) -> Result<bool> {
+    match condition {
+        None => Ok(true),
+        Some(BoundExpr::Binary {
+            op: BinaryOp::And,
+            left,
+            right,
+        }) => Ok(is_true(Some(left), row, env)? && is_true(Some(right), row, env)?),
+        Some(c) => Ok(c.eval(row, env)? == Value::Boolean(true)),
+    }
+}
+
+/// The IndexJoin step (Phase 8): looks each left row's matches up in an index of the
+/// joined table. Gives the rows in left-row order; the matches of one left row come in
+/// index order.
+struct IndexJoin {
+    left: Box<dyn Operator>,
+    layout: Layout,
+    kind: JoinKind,
+    on: Option<BoundExpr>,
+    lookup: IndexRange,
+    filter: Option<BoundExpr>,
+    /// The left row in its place, its lookup (`None` for a NULL key), and whether
+    /// anything has matched yet.
+    current: Option<(Row, Option<IndexScan>, bool)>,
+}
+
+impl Operator for IndexJoin {
+    fn next(&mut self, env: &mut Env) -> Result<Option<Tuple>> {
+        loop {
+            if self.current.is_none() {
+                let Some((_, row)) = self.left.next(env)? else {
+                    return Ok(None);
+                };
+                let row = self.layout.left(row);
+                let mut scan = None;
+                if let Some((lower, upper)) = index_bounds(&self.lookup, &row, env)?.pop() {
+                    scan = Some(env.db()?.index_scan(&self.lookup.index, lower, upper)?);
+                }
+                self.current = Some((row, scan, false));
+            }
+            let Some((left, scan, matched)) = &mut self.current else {
+                continue;
+            };
+            while let Some((_, right)) = match scan {
+                Some(scan) => scan.next(env.db()?)?,
+                None => None,
+            } {
+                if !is_true(self.filter.as_ref(), &right, env)? {
+                    continue;
+                }
+                let joined = self.layout.joined(left, &right);
+                if is_true(self.on.as_ref(), &joined, env)? {
+                    *matched = true;
+                    return Ok(Some((None, joined)));
+                }
+            }
+            if let Some((left, _, matched)) = self.current.take() {
+                if self.kind == JoinKind::Left && !matched {
+                    return Ok(Some((None, left)));
+                }
+            }
+        }
+    }
 }
 
 /// The NestedLoopJoin and HashJoin steps (Phase 4b part 2 design note §6). Reads the
@@ -245,9 +507,9 @@ fn index_bounds(range: &IndexRange, env: &mut Env) -> Result<Option<(KeyBound, K
 /// both give the same rows in the same order.
 struct Join {
     left: Box<dyn Operator>,
-    table: String,
-    /// Columns of `table`: how many NULLs pad an unmatched left row.
-    width: usize,
+    /// The joined table's rows, already without those an early condition drops.
+    right_input: Box<dyn Operator>,
+    layout: Layout,
     kind: JoinKind,
     on: Option<BoundExpr>,
     /// Hash join only.
@@ -295,10 +557,8 @@ struct Current {
 impl Join {
     fn read_table(&mut self, env: &mut Env) -> Result<()> {
         // Read before the first left row, so no two scans are open at once.
-        let db = env.db()?;
-        let mut scan = db.scan(&self.table)?;
         let mut rows = Vec::new();
-        while let Some((_, row)) = scan.next(db)? {
+        while let Some((_, row)) = self.right_input.next(env)? {
             if let Some(keys) = &mut self.keys {
                 if let Some(key) = hash_key(&row, &keys.right) {
                     keys.map.entry(key).or_default().push(rows.len());
@@ -322,6 +582,7 @@ impl Operator for Join {
                 let Some((_, row)) = self.left.next(env)? else {
                     return Ok(None);
                 };
+                let row = self.layout.left(row);
                 let tries = self.keys.as_ref().map(|keys| {
                     hash_key(&row, &keys.left)
                         .and_then(|key| keys.map.get(&key).cloned())
@@ -344,26 +605,15 @@ impl Operator for Join {
                 };
                 let Some(i) = next else { break };
                 current.at += 1;
-                let mut joined = Vec::with_capacity(current.row.len() + self.width);
-                joined.extend(current.row.iter().cloned());
-                joined.extend(right[i].iter().cloned());
-                // Only TRUE keeps a pair, as in WHERE; CROSS keeps every pair.
-                let keep = match &self.on {
-                    None => true,
-                    Some(on) => on.eval(&joined, env)? == Value::Boolean(true),
-                };
-                if keep {
+                let joined = self.layout.joined(&current.row, &right[i]);
+                if is_true(self.on.as_ref(), &joined, env)? {
                     current.matched = true;
                     return Ok(Some((None, joined)));
                 }
             }
             // Every candidate tried. LEFT keeps an unmatched left row, padded.
-            if let Some(Current {
-                mut row, matched, ..
-            }) = self.current.take()
-            {
+            if let Some(Current { row, matched, .. }) = self.current.take() {
                 if self.kind == JoinKind::Left && !matched {
-                    row.extend(std::iter::repeat_n(Value::Null, self.width));
                     return Ok(Some((None, row)));
                 }
             }
@@ -379,8 +629,7 @@ struct Filter {
 impl Operator for Filter {
     fn next(&mut self, env: &mut Env) -> Result<Option<Tuple>> {
         while let Some((rid, row)) = self.input.next(env)? {
-            // Only TRUE keeps the row; FALSE and NULL do not.
-            if self.predicate.eval(&row, env)? == Value::Boolean(true) {
+            if is_true(Some(&self.predicate), &row, env)? {
                 return Ok(Some((rid, row)));
             }
         }
@@ -528,16 +777,29 @@ impl Running {
     }
 }
 
+/// The Sort step; with `limit`, the TopN step, which gives the first `limit` rows of the
+/// same order. It keeps at most about twice that many rows: whenever that is reached, it
+/// sorts them and drops the rest.
 struct Sort {
     input: Box<dyn Operator>,
     keys: Vec<SortKey>,
+    limit: Option<u64>,
     /// Filled on the first `next`: every input row, sorted.
     sorted: Option<std::vec::IntoIter<Tuple>>,
 }
 
 impl Operator for Sort {
     fn next(&mut self, env: &mut Env) -> Result<Option<Tuple>> {
+        if self.limit == Some(0) {
+            return Ok(None); // As Limit does: the input is not asked at all.
+        }
         if self.sorted.is_none() {
+            let limit = self
+                .limit
+                .map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
+            let most = limit.saturating_mul(2).max(256);
+            // The last row that can still be among the first `limit`, once known.
+            let mut worst: Option<Vec<Value>> = None;
             // Each row's key values are computed once (a key can be an expression,
             // through an alias), then the rows are sorted on them.
             let mut all = Vec::new();
@@ -547,10 +809,22 @@ impl Operator for Sort {
                     .iter()
                     .map(|k| k.expr.eval(&tuple.1, env))
                     .collect::<Result<Vec<Value>>>()?;
+                // A row that ties with the worst one comes after it, so it is out too.
+                if let Some(worst) = &worst {
+                    if sort_order(&self.keys, &key, worst) != Ordering::Less {
+                        continue;
+                    }
+                }
                 all.push((key, tuple));
+                if all.len() >= most {
+                    all.sort_by(|(a, _), (b, _)| sort_order(&self.keys, a, b));
+                    all.truncate(limit);
+                    worst = all.last().map(|(key, _)| key.clone());
+                }
             }
             // `sort_by` is stable: rows with equal keys keep their scan order.
             all.sort_by(|(a, _), (b, _)| sort_order(&self.keys, a, b));
+            all.truncate(limit);
             let sorted: Vec<Tuple> = all.into_iter().map(|(_, tuple)| tuple).collect();
             self.sorted = Some(sorted.into_iter());
         }
@@ -676,11 +950,12 @@ pub(crate) fn subquery(sub: &BoundSubquery, row: &[Value], env: &mut Env) -> Res
         SubqueryKind::In { expr, .. } => Some(expr.eval(row, env)?),
         _ => None,
     };
+    let optimizer = env.optimizer.clone();
     let state = env
         .subqueries
         .entry(sub.id)
         .or_insert_with(|| SubqueryState {
-            plan: Rc::new(plan_select(&sub.select)),
+            plan: Rc::new(plan_select_with(&sub.select, &optimizer)),
             answer: None,
         });
     if let Some(answer) = &state.answer {
@@ -708,7 +983,7 @@ fn run_subquery(
     x: Option<&Value>,
     env: &mut Env,
 ) -> Result<Answer> {
-    let mut op = start(plan, env.db()?)?;
+    let mut op = start_measured(plan, env, sub.id)?;
     match &sub.kind {
         SubqueryKind::Exists => Ok(Answer::Exists(op.next(env)?.is_some())),
         SubqueryKind::Scalar => {
@@ -771,7 +1046,7 @@ fn run_subquery(
 
 /// Runs a plan to the end and returns every row.
 pub fn collect(plan: &Plan, env: &mut Env) -> Result<Vec<Tuple>> {
-    let mut op = start(plan, env.db()?)?;
+    let mut op = start_measured(plan, env, 0)?;
     let mut out = Vec::new();
     while let Some(tuple) = op.next(env)? {
         out.push(tuple);
@@ -806,8 +1081,20 @@ fn collect_stored(plan: &Plan, env: &mut Env) -> Result<Vec<(RowId, Row)>> {
 /// `BEGIN`, `COMMIT` and `ROLLBACK` act on the database's one transaction. Sessions
 /// sharing a database (Phase 7 §3) handle them before they reach this function.
 pub fn execute(statement: &BoundStatement, db: &mut Database) -> Result<StatementResult> {
+    execute_with(statement, db, &Optimizer::Auto)
+}
+
+/// [`execute`], with plans chosen as `optimizer` says (EXPLAIN always shows and runs
+/// the plans of `Auto`).
+pub fn execute_with(
+    statement: &BoundStatement,
+    db: &mut Database,
+    optimizer: &Optimizer,
+) -> Result<StatementResult> {
     match statement {
-        BoundStatement::Select(_) | BoundStatement::Explain(_) => run_statement(statement, db),
+        BoundStatement::Select(_)
+        | BoundStatement::Explain(_)
+        | BoundStatement::ExplainAnalyze(_) => run_statement(statement, db, optimizer),
         BoundStatement::Begin => {
             if db.in_transaction() {
                 return Err(Error::InvalidInput(
@@ -827,7 +1114,7 @@ pub fn execute(statement: &BoundStatement, db: &mut Database) -> Result<Statemen
             db.rollback();
             done("rolled back")
         }
-        _ => db.atomic(|db| run_statement(statement, db)),
+        _ => db.atomic(|db| run_statement(statement, db, optimizer)),
     }
 }
 
@@ -845,8 +1132,13 @@ fn done(message: &str) -> Result<StatementResult> {
     })
 }
 
-fn run_statement(statement: &BoundStatement, db: &mut Database) -> Result<StatementResult> {
+fn run_statement(
+    statement: &BoundStatement,
+    db: &mut Database,
+    optimizer: &Optimizer,
+) -> Result<StatementResult> {
     let env = &mut Env::new(db);
+    env.optimizer = optimizer.clone();
     match statement {
         BoundStatement::CreateDatabase { .. } => Err(Error::InvalidInput(
             "CREATE DATABASE is run by the session, not the executor".into(),
@@ -869,7 +1161,7 @@ fn run_statement(statement: &BoundStatement, db: &mut Database) -> Result<Statem
             })
         }
         BoundStatement::Select(select) => {
-            let plan = plan_select(select);
+            let plan = plan_select_with(select, &env.optimizer);
             let rows = collect(&plan, env)?
                 .into_iter()
                 .map(|(_, row)| row)
@@ -900,7 +1192,7 @@ fn run_statement(statement: &BoundStatement, db: &mut Database) -> Result<Statem
             //    INSERT from the table itself adds each row once.
             let width = env.db()?.table(table)?.columns.len();
             let mut new_rows = Vec::new();
-            for (_, got) in collect(&plan_select(select), env)? {
+            for (_, got) in collect(&plan_select_with(select, &env.optimizer), env)? {
                 let mut row = vec![Value::Null; width];
                 for (value, &i) in got.into_iter().zip(targets) {
                     row[i] = value;
@@ -913,12 +1205,12 @@ fn run_statement(statement: &BoundStatement, db: &mut Database) -> Result<Statem
             table,
             assignments,
             filter,
-            indexes,
+            facts,
         } => update(
             env,
             table,
             assignments,
-            &rows(table, filter.as_ref(), indexes),
+            &rows(table, filter.as_ref(), facts, &env.optimizer.clone()),
         ),
         BoundStatement::CreateIndex {
             name,
@@ -963,13 +1255,23 @@ fn run_statement(statement: &BoundStatement, db: &mut Database) -> Result<Statem
         BoundStatement::Explain(statement) => Ok(StatementResult::Explain {
             plan: explain(statement)?,
         }),
+        BoundStatement::ExplainAnalyze(select) => {
+            let meter = Rc::new(RefCell::new(Actuals::new()));
+            env.meter = Some(Rc::clone(&meter));
+            let rows = collect(&plan_select_with(select, &Optimizer::Auto), env)?.len();
+            let mut plan = explain_select(select, Some(&meter.borrow()));
+            let s = if rows == 1 { "" } else { "s" };
+            plan.push_str(&format!("{rows} row{s}\n"));
+            Ok(StatementResult::Explain { plan })
+        }
         BoundStatement::Delete {
             table,
             filter,
-            indexes,
+            facts,
         } => {
             // Collect first, then delete: never change a table while scanning it.
-            let doomed = collect_stored(&rows(table, filter.as_ref(), indexes), env)?;
+            let doomed = rows(table, filter.as_ref(), facts, &env.optimizer);
+            let doomed = collect_stored(&doomed, env)?;
             for (rid, _) in &doomed {
                 env.db()?.delete(table, *rid)?;
             }
@@ -1101,9 +1403,9 @@ fn update(
 
 /// The text EXPLAIN prints: the plan of a statement that reads rows, never run.
 fn explain(statement: &BoundStatement) -> Result<String> {
-    let under = |head: String, plan: Plan| {
+    let under = |head: String, plan: String| {
         let mut text = head;
-        for line in plan.to_string().lines() {
+        for line in plan.lines() {
             text.push_str("\n  ");
             text.push_str(line);
         }
@@ -1111,30 +1413,30 @@ fn explain(statement: &BoundStatement) -> Result<String> {
         text
     };
     Ok(match statement {
-        BoundStatement::Select(select) => plan_select(select).to_string(),
+        BoundStatement::Select(select) => explain_select(select, None),
         BoundStatement::Insert { table, rows } => {
             let s = if rows.len() == 1 { "" } else { "s" };
             format!("Insert {table} ({} row{s})\n", rows.len())
         }
         BoundStatement::InsertSelect { table, select, .. } => {
-            under(format!("Insert {table}"), plan_select(select))
+            under(format!("Insert {table}"), explain_select(select, None))
         }
         BoundStatement::Update {
             table,
             filter,
-            indexes,
+            facts,
             ..
         } => under(
             format!("Update {table}"),
-            rows(table, filter.as_ref(), indexes),
+            explain_rows(table, filter.as_ref(), facts),
         ),
         BoundStatement::Delete {
             table,
             filter,
-            indexes,
+            facts,
         } => under(
             format!("Delete {table}"),
-            rows(table, filter.as_ref(), indexes),
+            explain_rows(table, filter.as_ref(), facts),
         ),
         _ => {
             return Err(Error::InvalidInput(
@@ -1280,7 +1582,7 @@ mod tests {
                 panic!("{sql}");
             };
             let mut env = Env::new(&mut db);
-            let got = collect(&plan_select(&select), &mut env).unwrap();
+            let got = collect(&crate::planner::plan_select(&select), &mut env).unwrap();
             assert_eq!(got.len(), want_rows, "{sql}");
             assert_eq!([env.runs(1), env.runs(2)], want_runs, "{sql}");
         }
@@ -1311,7 +1613,7 @@ mod tests {
             (u64::MAX, 100, 101),
         ] {
             let asked = std::rc::Rc::new(std::cell::Cell::new(0));
-            let scan = start(&rows("t", None, &[]), &db).unwrap();
+            let scan = start(&rows("t", None, &Default::default(), &Optimizer::Auto), &db).unwrap();
             let mut op = Limit {
                 input: Box::new(Counting {
                     inner: scan,

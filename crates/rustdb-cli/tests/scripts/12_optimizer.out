@@ -1,0 +1,76 @@
+created table customers
+created table orders
+created index orders_customer
+created index orders_amount
+4 rows affected
+5 rows affected
+Project #0, #1, #2
+  Filter (#2 > 0)
+    IndexScan orders using orders_amount (#2 > 0)
+Project #1, #4
+  Filter (#0 = 1)
+    IndexJoin INNER orders using orders_customer (#3 = #0) on (#3 = #0)
+      Filter (#0 = 1)
+        IndexScan customers using customers_pkey (#0 = 1)
+name | amount
+-----+-------
+ada  |     30
+ada  |     50
+(2 rows)
+Project #0
+  Filter (#0 IN (5, 2, 5, NULL))
+    IndexScan orders using orders_pkey (#0 IN (5, 2, 5, NULL))
+id
+--
+ 2
+ 5
+(2 rows)
+Project #0
+  Limit 2
+    IndexScan orders using orders_amount backwards
+id
+--
+ 5
+ 2
+(2 rows)
+Project #0
+  TopN 2 by #1 DESC, #0
+    Scan orders
+id
+--
+ 4
+ 5
+(2 rows)
+Project #0, #1
+  IndexEnds orders MIN(#2) using orders_amount, MAX(#2) using orders_amount
+MIN(amount) | MAX(amount)
+------------+------------
+         20 |          70
+(1 row)
+analyzed table orders: 5 rows
+analyzed 2 tables: 9 rows
+Project #0, #1, #2  (rows 4, cost 7)
+  Filter (#2 > 0)   (rows 4, cost 6)
+    Scan orders     (rows 5, cost 5)
+Project #1, #4                                             (rows 4, cost 16)
+  HashJoin LEFT keys #0 = #3 on ((#3 = #0) AND (#4 > 40))  (rows 4, cost 14)
+    Scan customers                                         (rows 4, cost 4)
+    Filter (#4 > 40)                                       (rows 1, cost 6)
+      Scan orders                                          (rows 5, cost 5)
+name | amount
+-----+-------
+ada  |     50
+bob  | NULL
+cyd  |     70
+dan  | NULL
+(4 rows)
+Delete orders
+  Filter (#0 = 3)  (rows 1, cost 6)
+    Scan orders    (rows 5, cost 5)
+error: invalid input: no table named nothing (line 33)
+error: syntax error at 34:17: expected SELECT after EXPLAIN ANALYZE, found DELETE
+error: syntax error at 35:16: expected SELECT after EXPLAIN ANALYZE, found ';'
+COUNT(*)
+--------
+       5
+(1 row)

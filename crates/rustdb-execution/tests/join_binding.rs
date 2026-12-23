@@ -4,7 +4,7 @@
 
 use rustdb_catalog::{Column, DataType, TableSchema};
 use rustdb_common::Error;
-use rustdb_execution::{bind, BoundFrom, BoundJoin, BoundSelect, BoundStatement, JoinKind};
+use rustdb_execution::{bind, BoundJoin, BoundSelect, BoundStatement, JoinKind};
 
 fn schemas() -> Vec<TableSchema> {
     let table = |id, name: &str, columns| TableSchema {
@@ -100,10 +100,8 @@ fn the_joined_row_is_the_tables_side_by_side() {
     assert_eq!(s.from.joins[1].on, None);
 
     // One table binds as it always did.
-    assert_eq!(
-        select("SELECT id FROM orders").from,
-        BoundFrom::table("orders")
-    );
+    let from = select("SELECT id FROM orders").from;
+    assert_eq!((from.table.as_str(), from.joins.len()), ("orders", 0));
 }
 
 #[test]

@@ -31,12 +31,14 @@ use rustdb_sql::Statement;
 use rustdb_transaction::{Connection, Engine};
 
 use crate::binder::bind;
-use crate::executor::{execute, StatementResult};
+use crate::executor::{execute_with, StatementResult};
+use crate::planner::Optimizer;
 
 /// The open database, and the place SQL statements run.
 #[derive(Default)]
 pub struct Session {
     open: Option<Open>,
+    optimizer: Optimizer,
 }
 
 struct Open {
@@ -61,6 +63,7 @@ impl Session {
                 connection: engine.connect(),
                 engine: engine.clone(),
             }),
+            optimizer: Optimizer::Auto,
         }
     }
 
@@ -75,7 +78,7 @@ impl Session {
         } else {
             Engine::create(path)?
         };
-        *self = Session::connect(&engine);
+        self.open = Session::connect(&engine).open;
         Ok(())
     }
 
@@ -117,6 +120,12 @@ impl Session {
         if let Some(open) = self.open.as_mut() {
             open.connection.set_busy_timeout(timeout);
         }
+    }
+
+    /// How this session's statements are planned from now on. Only for tests and
+    /// benchmarks: the default is the one to use.
+    pub fn set_optimizer(&mut self, optimizer: Optimizer) {
+        self.optimizer = optimizer;
     }
 
     /// Runs `f` on the database as this session sees it, for things that are not SQL
@@ -164,6 +173,7 @@ impl Session {
         if let Statement::CreateDatabase { name } = statement {
             return self.create_database(name);
         }
+        let optimizer = self.optimizer.clone();
         let connection = self.connection()?;
         let done = |message: &str| {
             Ok(StatementResult::Done {
@@ -183,8 +193,10 @@ impl Session {
                 connection.rollback()?;
                 done("rolled back")
             }
-            s if s.is_read_only() => connection.read(|db| execute(&bind(s, db)?, db)),
-            s => connection.write(|db| execute(&bind(s, db)?, db)),
+            s if s.is_read_only() => {
+                connection.read(|db| execute_with(&bind(s, db)?, db, &optimizer))
+            }
+            s => connection.write(|db| execute_with(&bind(s, db)?, db, &optimizer)),
         }
     }
 
