@@ -1,6 +1,7 @@
 # Phase 7 — Transactions and Concurrency: Design Note
 
 Status: **approved** by the owner on 2026-12-23: all nine recommendations in §12.
+Built as described in §14; the finished phase was approved on 2026-12-23.
 
 Phase 7 lets several statements form one transaction (`BEGIN` … `COMMIT`), and lets
 several sessions use one open database at the same time without seeing each other's
