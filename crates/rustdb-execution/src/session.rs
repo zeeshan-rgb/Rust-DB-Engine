@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use rustdb_catalog::{Database, Rights, TablesReport, Value};
+use rustdb_catalog::{create_index_sql, Database, Rights, TablesReport, Value};
 use rustdb_common::{Error, Result, StopSignal};
 use rustdb_sql::ast::Right;
 use rustdb_sql::Statement;
@@ -40,6 +40,7 @@ use rustdb_transaction::{Connection, Engine};
 use crate::access::{Identity, Power};
 use crate::binder::bind;
 use crate::executor::{execute_with, Limits, StatementResult};
+use crate::host::{Host, SESSION_COLUMNS};
 use crate::password;
 use crate::planner::Optimizer;
 
@@ -56,6 +57,7 @@ pub struct Session {
     remote: bool,
     identity: Identity,
     audit: Option<Audit>,
+    host: Option<Arc<dyn Host>>,
 }
 
 struct Open {
@@ -174,6 +176,19 @@ impl Session {
         self.audit = Some(audit);
     }
 
+    /// The server this session belongs to.
+    pub fn set_host(&mut self, host: Arc<dyn Host>) {
+        self.host = Some(host);
+    }
+
+    /// The user who logged in, if one did.
+    pub fn user(&self) -> Option<&str> {
+        match &self.identity {
+            Identity::User { name, .. } => Some(name),
+            _ => None,
+        }
+    }
+
     /// Whether the database has users, so that a remote session must log in.
     /// Does not wait for other sessions.
     pub fn has_users(&self) -> bool {
@@ -273,18 +288,7 @@ impl Session {
                     if index.primary {
                         continue;
                     }
-                    let columns: Vec<&str> = index
-                        .columns
-                        .iter()
-                        .map(|&c| schema.columns[c].name.as_str())
-                        .collect();
-                    let unique = if index.unique { "UNIQUE " } else { "" };
-                    text.push_str(&format!(
-                        "CREATE {unique}INDEX {} ON {} ({});\n",
-                        index.name,
-                        schema.name,
-                        columns.join(", ")
-                    ));
+                    text.push_str(&format!("{};\n", create_index_sql(&schema, &index)));
                 }
             }
             Ok(text)
@@ -384,6 +388,10 @@ impl Session {
                 connection.rollback()?;
                 done("rolled back")
             }
+            Statement::Backup { .. }
+            | Statement::ShowStatus
+            | Statement::ShowSessions
+            | Statement::StopSession { .. } => self.administer(statement),
             Statement::CreateUser { .. }
             | Statement::SetPassword { .. }
             | Statement::DropUser { .. }
@@ -435,6 +443,81 @@ impl Session {
                 }
             }
         }
+    }
+
+    /// BACKUP, SHOW STATUS, SHOW SESSIONS and STOP SESSION. None of them waits behind
+    /// the statements of others: they are for finding out what takes so long.
+    fn administer(&mut self, statement: &Statement) -> Result<StatementResult> {
+        let engine = match &self.open {
+            Some(open) => open.engine.clone(),
+            None => return self.connection().map(|_| unreachable!()),
+        };
+        self.identity
+            .power_among(&engine.users())?
+            .need_admin("manage the server")?;
+        let host = self.host.clone();
+        let server = || {
+            host.as_ref().ok_or_else(|| {
+                Error::InvalidInput(
+                    "this works on a server only (rustdb serve); to back up a file nobody is \
+                     using: rustdb backup FILE TARGET"
+                        .into(),
+                )
+            })
+        };
+        let message = match statement {
+            Statement::ShowSessions => {
+                return Ok(StatementResult::Rows {
+                    columns: SESSION_COLUMNS.map(String::from).to_vec(),
+                    rows: server()?.sessions(),
+                })
+            }
+            Statement::ShowStatus => {
+                let facts = engine.facts();
+                let kb = |bytes: u64| format!("{} KB", bytes / 1024);
+                let asked = facts.cache.hits + facts.cache.misses;
+                let mut status = vec![
+                    ("version".to_string(), rustdb_common::VERSION.to_string()),
+                    ("file".into(), engine.path().display().to_string()),
+                    ("file size".into(), kb(facts.file_bytes)),
+                    ("log size".into(), kb(facts.log_bytes)),
+                    (
+                        "pages found in memory".into(),
+                        // Without a page read there is no share.
+                        match (facts.cache.hits * 100).checked_div(asked) {
+                            Some(percent) => format!("{percent} %"),
+                            None => "-".into(),
+                        },
+                    ),
+                    ("commits".into(), facts.cache.commits.to_string()),
+                ];
+                if let Some(host) = &self.host {
+                    status.extend(host.status());
+                }
+                return Ok(StatementResult::Rows {
+                    columns: vec!["name".into(), "value".into()],
+                    rows: status
+                        .into_iter()
+                        .map(|(name, value)| vec![Value::Text(name), Value::Text(value)])
+                        .collect(),
+                });
+            }
+            Statement::StopSession { id } => {
+                server()?.stop_session(*id)?;
+                format!("stopped session {id}")
+            }
+            Statement::Backup { name } => {
+                let host = server()?;
+                let result = host.backup(self.connection()?, name.as_deref());
+                if let Err(e) = &result {
+                    self.report(&format!("backup failed: {e}"));
+                }
+                result?.to_string()
+            }
+            _ => return Err(Error::InvalidInput("not for administrators".into())),
+        };
+        self.report(&message);
+        Ok(StatementResult::Done { message })
     }
 
     /// CREATE, ALTER and DROP USER, GRANT and REVOKE.

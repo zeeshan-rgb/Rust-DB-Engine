@@ -39,8 +39,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
-use rustdb_catalog::{Database, Users};
+use rustdb_catalog::{copy_database, BackupReport, Database, Facts, Users};
 use rustdb_common::{Error, Result, StopSignal, Watch};
+use rustdb_storage::OsFs;
 
 /// How long a connection waits for the writer token by default (decision D5).
 pub const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -63,6 +64,8 @@ struct Shared {
     db: Mutex<Option<Database>>,
     /// The users as of the last commit, for those who must not wait for a turn.
     users: Mutex<Arc<Users>>,
+    /// As the last statement left them, for the same reason.
+    facts: Mutex<Facts>,
 }
 
 /// Who may do what, and who waits for it.
@@ -125,6 +128,7 @@ impl Engine {
                 path: path.to_path_buf(),
                 queues: Mutex::default(),
                 users: Mutex::new(Arc::clone(db.users_shared())),
+                facts: Mutex::new(db.facts()),
                 db: Mutex::new(Some(db)),
             }),
         }
@@ -133,6 +137,11 @@ impl Engine {
     /// The database file.
     pub fn path(&self) -> &Path {
         &self.shared.path
+    }
+
+    /// Sizes and counters, as the last statement left them. Does not wait for a turn.
+    pub fn facts(&self) -> Facts {
+        *self.shared.facts()
     }
 
     /// A new session on this database, with the default busy timeout.
@@ -296,6 +305,24 @@ impl Connection {
         self.run(f)
     }
 
+    /// Copies the database, as one commit leaves it, to the new file `target`, while the
+    /// others go on (Phase 11). No time limit holds. Refused inside this connection's
+    /// transaction, whose changes the copy would not have.
+    pub fn backup(&mut self, target: &Path) -> Result<BackupReport> {
+        if self.in_transaction {
+            return Err(Error::InvalidInput(
+                "a backup is not possible while a transaction is open: COMMIT or ROLLBACK \
+                 first"
+                    .into(),
+            ));
+        }
+        let stop = self.stop.clone().unwrap_or_default();
+        copy_database(&OsFs, target, &stop, |f| {
+            let mut turn = self.shared.turn(Some(&stop))?;
+            f(turn.database()?)
+        })
+    }
+
     /// Waits for this connection's turn, then runs `f`, which stops when the signal is
     /// set or the time is up.
     fn run<R>(&self, f: impl FnOnce(&mut Database) -> Result<R>) -> Result<R> {
@@ -363,6 +390,7 @@ impl Turn<'_> {
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
         if let Some(db) = self.db.as_ref().and_then(|db| db.as_ref()) {
+            *self.shared.facts() = db.facts();
             // Everything that is changed is changed in a turn.
             if !thread::panicking() && !db.in_transaction() {
                 let mut users = self.shared.users();
@@ -395,6 +423,10 @@ impl Queues {
 }
 
 impl Shared {
+    fn facts(&self) -> MutexGuard<'_, Facts> {
+        self.facts.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn users(&self) -> MutexGuard<'_, Arc<Users>> {
         self.users.lock().unwrap_or_else(|e| e.into_inner())
     }

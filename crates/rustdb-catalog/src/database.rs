@@ -16,9 +16,9 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use rustdb_common::{Error, Result, Watch};
+use rustdb_common::{Error, Result, Watch, PAGE_SIZE};
 use rustdb_storage::{
-    BufferPool, DatabaseHeader, FileSystem, LogReport, OsFs, PageType, StorageReport,
+    BufferPool, BufferStats, DatabaseHeader, FileSystem, LogReport, OsFs, PageType, StorageReport,
 };
 
 use crate::catalog::{primary_key_index_name, Catalog, IndexInfo, TableInfo};
@@ -44,6 +44,16 @@ pub struct Database {
 
 fn committed_view_error() -> Error {
     Error::InvalidInput("a session that is only reading cannot change the database".into())
+}
+
+/// Sizes and counters of an open database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Facts {
+    /// The data file, as of the last commit.
+    pub file_bytes: u64,
+    pub log_bytes: u64,
+    /// Since the file was opened.
+    pub cache: BufferStats,
 }
 
 /// Space used by one table, counted by walking its pages (not stored anywhere).
@@ -680,6 +690,15 @@ impl Database {
             count(PageType::Table) + count(PageType::Metadata) + count(PageType::Index);
         report.unreachable_pages = chain_pages.saturating_sub(report.pages_in_use);
         Ok(report)
+    }
+
+    /// Sizes and counters, for an administrator.
+    pub fn facts(&self) -> Facts {
+        Facts {
+            file_bytes: u64::from(self.pool.committed_page_count()) * PAGE_SIZE as u64,
+            log_bytes: self.pool.log_bytes(),
+            cache: self.pool.stats(),
+        }
     }
 
     /// Checks every page of the file (Phase 2 `verify`).

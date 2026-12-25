@@ -1,13 +1,15 @@
 //! `rustdb` command-line program.
 
-use std::io::IsTerminal;
+use std::io::{BufWriter, IsTerminal, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
-use rustdb_catalog::Database;
+use rustdb_catalog::{copy_file, BackupReport, Database};
 use rustdb_cli::serve::{options, run_shell, Connect, Serve, CONNECT_HELP, SERVE_HELP};
 use rustdb_cli::shell::{Output, Shell, StdOutput};
+use rustdb_common::Error;
 use rustdb_execution::Session;
-use rustdb_storage::{BufferPool, LogReport, PageType};
+use rustdb_storage::{BufferPool, LogReport, OsFs, PageType};
 
 const HELP: &str = "\
 RustDB - a relational database written in Rust
@@ -19,11 +21,21 @@ Commands:
   info <FILE>     Show the database header and its log
   check <FILE>    Read every page and report damage
   tables <FILE>   List the tables, their columns and their indexes
-  upgrade <FILE>  Convert a file of an older format (1, 2 or 3) to the current
-                  one (4), adding the write-ahead log and the PRIMARY KEY
+  upgrade <FILE>  Convert a file of an older format (1 to 4) to the current
+                  one (5), adding the write-ahead log and the PRIMARY KEY
                   indexes where they are missing; back the file up first
+  backup <FILE> <TARGET>
+                  Copy a database that nobody is using to the new file TARGET,
+                  and check the copy (served: see rustdb serve --help)
+  restore <BACKUP> <FILE>
+                  Check a backup and make the new database FILE from it
+  dump <FILE> [TARGET]
+                  Write the tables, rows and indexes as an SQL script, for
+                  rustdb sql, to the new file TARGET or to the screen
+  compact <FILE>  Give the space of deleted rows back to the disk; needs room for
+                  a second copy, and that nobody uses FILE
 
-info, check and tables write nothing: changes still in the log (after a
+info, check, tables, backup and dump write nothing to FILE: changes still in the log (after a
 crash) are applied in memory only.
   sql [FILE]      Run SQL against FILE (created if missing): interactive at a
                   terminal, or a script piped in (rustdb sql db.rdb < script.sql)
@@ -47,6 +59,10 @@ enum Action {
     Check(String),
     Tables(String),
     Upgrade(String),
+    Backup(String, String),
+    Restore(String, String),
+    Dump(String, Option<String>),
+    Compact(String),
     Sql(Option<String>),
     Serve(Vec<String>),
     Connect(Vec<String>),
@@ -61,6 +77,20 @@ fn parse_args(args: &[String]) -> Action {
         Some("connect") => return Action::Connect(args[1..].to_vec()),
         _ => {}
     }
+    if let Some(command @ ("backup" | "restore")) = first {
+        return match &args[1..] {
+            [from, to] if command == "backup" => Action::Backup(from.clone(), to.clone()),
+            [from, to] => Action::Restore(from.clone(), to.clone()),
+            _ => Action::Unknown(format!("{command} (needs two file names)")),
+        };
+    }
+    if first == Some("dump") {
+        return match &args[1..] {
+            [file] => Action::Dump(file.clone(), None),
+            [file, target] => Action::Dump(file.clone(), Some(target.clone())),
+            _ => Action::Unknown("dump (needs FILE and perhaps TARGET)".into()),
+        };
+    }
     if args.len() > 2 {
         return Action::Unknown(args[2].clone());
     }
@@ -72,8 +102,9 @@ fn parse_args(args: &[String]) -> Action {
         (Some("check"), Some(f)) => Action::Check(f),
         (Some("tables"), Some(f)) => Action::Tables(f),
         (Some("upgrade"), Some(f)) => Action::Upgrade(f),
+        (Some("compact"), Some(f)) => Action::Compact(f),
         (Some("sql"), f) => Action::Sql(f),
-        (Some(cmd @ ("create" | "info" | "check" | "tables" | "upgrade")), None) => {
+        (Some(cmd @ ("create" | "info" | "check" | "tables" | "upgrade" | "compact")), None) => {
             Action::Unknown(format!("{cmd} (missing FILE)"))
         }
         (Some(other), _) => Action::Unknown(other.to_string()),
@@ -98,7 +129,7 @@ fn page_or_none(page: Option<rustdb_storage::PageId>) -> String {
 fn open_read_only(file: &str) -> rustdb_common::Result<Database> {
     let db = Database::open_read_only(file)?;
     if db.format_version() != rustdb_common::FORMAT_VERSION {
-        return Err(rustdb_common::Error::InvalidInput(format!(
+        return Err(Error::InvalidInput(format!(
             "{file} uses file format {}; run `rustdb upgrade {file}` to convert it to format {}",
             db.format_version(),
             rustdb_common::FORMAT_VERSION
@@ -123,6 +154,40 @@ fn print_log(log: &LogReport) {
             log.ignored_bytes
         );
     }
+}
+
+fn dump(file: &str, target: Option<&str>) -> rustdb_common::Result<()> {
+    let mut db = open_read_only(file)?;
+    let Some(target) = target else {
+        let mut out = BufWriter::new(std::io::stdout().lock());
+        db.dump(&mut out)?;
+        out.flush()?;
+        return Ok(());
+    };
+    let made = std::fs::File::create_new(target)
+        .map_err(|e| Error::InvalidInput(format!("cannot create {target}: {e}")))?;
+    let mut out = BufWriter::new(made);
+    let written = db.dump(&mut out).and_then(|()| {
+        let file = out.into_inner().map_err(|e| e.into_error())?;
+        Ok(file.sync_all()?)
+    });
+    if written.is_err() {
+        // Half a script must not look like a whole one.
+        let _ = std::fs::remove_file(target);
+    }
+    written?;
+    println!("wrote {target}");
+    Ok(())
+}
+
+/// Copies a database nobody is using.
+fn copy(from: &str, to: &str) -> rustdb_common::Result<BackupReport> {
+    copy_file(&OsFs, Path::new(from), Path::new(to)).map_err(|e| match e {
+        Error::Locked(what) => Error::Locked(format!(
+            "{what}. If a server has it: BACKUP, in `rustdb connect` (rustdb serve --help)"
+        )),
+        e => e,
+    })
 }
 
 fn run(action: Action) -> rustdb_common::Result<()> {
@@ -228,6 +293,28 @@ fn run(action: Action) -> rustdb_common::Result<()> {
                 }
             }
         }
+        Action::Backup(file, target) => {
+            println!("{}", copy(&file, &target)?);
+        }
+        Action::Restore(backup, file) => {
+            let r = copy(&backup, &file)?;
+            println!("{r}");
+            if r.format_version != rustdb_common::FORMAT_VERSION {
+                println!(
+                    "it uses file format {}: run `rustdb upgrade {file}` before using it",
+                    r.format_version
+                );
+            }
+        }
+        Action::Dump(file, target) => dump(&file, target.as_deref())?,
+        Action::Compact(file) => {
+            let r = Database::compact(&file)?;
+            println!(
+                "{file}: {} KB, was {} KB",
+                r.bytes_after / 1024,
+                r.bytes_before / 1024
+            );
+        }
         Action::Upgrade(file) => {
             let r = Database::upgrade(&file)?;
             println!(
@@ -303,7 +390,7 @@ fn finish(result: rustdb_common::Result<bool>) -> ExitCode {
         Ok(false) => ExitCode::FAILURE,
         Err(e) => {
             eprintln!("rustdb: {e}");
-            if matches!(e, rustdb_common::Error::Locked(_)) {
+            if matches!(e, Error::Locked(_)) {
                 eprintln!("If `rustdb serve` has it open, use `rustdb connect` instead.");
             }
             ExitCode::FAILURE

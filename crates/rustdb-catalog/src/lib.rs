@@ -10,6 +10,8 @@
 //! - [`index`]: index upkeep, index scans and the format upgrade (Phase 5)
 //! - [`stats`]: what `ANALYZE` counts, and its catalog records (Phase 8)
 //! - [`users`]: users and what they may do (Phase 10)
+//! - [`backup`]: copying a database while it is used (Phase 11)
+//! - [`compact`], [`dump`]: a smaller file, and an SQL script (Phase 11)
 //! - [`Database`]: one handle that ties it together (used by Phase 4)
 //!
 //! All page changes go through the `BufferPool`, inside its transactions: every
@@ -17,8 +19,11 @@
 //! Several users share a `Database` through `rustdb-transaction` (Phase 7), which
 //! uses [`Database::read_committed`] and the statement marks of [`Database::atomic`].
 
+pub mod backup;
 pub mod catalog;
+pub mod compact;
 pub mod database;
+pub mod dump;
 pub mod heap;
 pub mod index;
 pub mod key;
@@ -31,11 +36,14 @@ pub mod users;
 #[cfg(test)]
 pub(crate) mod testutil;
 
+pub use backup::{copy_database, copy_file, BackupReport};
 pub use catalog::{
     catalog_record_size, primary_key_index_name, IndexInfo, TableInfo, MAX_CATALOG_RECORD_SIZE,
     MAX_INDEX_COLUMNS,
 };
-pub use database::{Database, TableScan, TableStats, TablesReport, DEFAULT_CACHE_PAGES};
+pub use compact::CompactReport;
+pub use database::{Database, Facts, TableScan, TableStats, TablesReport, DEFAULT_CACHE_PAGES};
+pub use dump::create_index_sql;
 pub use heap::RowId;
 pub use index::{IndexScan, UpgradeReport};
 pub use key::{decode_key, encode_key, MAX_KEY_SIZE};

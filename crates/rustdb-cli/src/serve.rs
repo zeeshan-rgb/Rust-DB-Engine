@@ -5,12 +5,13 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
+use rustdb_common::time::utc_now;
 use rustdb_common::{Error, Result};
 use rustdb_execution::{Audit, Engine};
 use rustdb_protocol::{Client, Login, TlsClient, TlsServer, DEFAULT_PORT};
-use rustdb_server::{Config, Server};
+use rustdb_server::{Backups, Config, Server};
 
 use crate::shell::{Interrupt, Options, Output, Shell, StdOutput};
 
@@ -31,6 +32,13 @@ Options:
   --max-memory <MB>             Memory for the rows of one statement (default 256)
   --audit-log <FILE>            Also append logins, refused statements and changes of
                                 users to FILE (they are always shown here)
+
+Backups, while clients go on:
+  --backup-dir <DIR>            Folder that BACKUP writes to
+  --backup-every <TIME>         Also make a backup this often, by itself: 30m, 24h, 7d
+  --keep <N>                    After each of those, delete all but the newest N of the
+                                backups named <database>-<date>-<time>.rdb (default: keep
+                                all)
 
 Other computers can connect if the database has users and there is a certificate:
   --listen <IP>                 Address to listen on (0.0.0.0: all of this computer's)
@@ -69,6 +77,7 @@ impl Serve {
         let mut config = Config::default();
         let mut file = None;
         let (mut certificate, mut key, mut audit_log) = (None, None, None);
+        let (mut folder, mut every, mut keep) = (None, None, None);
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             if !arg.starts_with("--") {
@@ -102,6 +111,19 @@ impl Serve {
                     audit_log = Some(value("a file")?.into());
                     continue;
                 }
+                "--backup-dir" => {
+                    folder = Some(PathBuf::from(value("a folder")?));
+                    continue;
+                }
+                "--backup-every" => {
+                    let time = value("a time")?;
+                    every = Some(interval(time).ok_or_else(|| {
+                        wrong(format!(
+                            "{arg} needs a time like 30m, 24h or 7d, not {time}"
+                        ))
+                    })?);
+                    continue;
+                }
                 _ => {}
             }
             let mut number = |most: u64| -> Result<u64> {
@@ -124,9 +146,24 @@ impl Serve {
                     let bytes = number(1024 * 1024)? * 1024 * 1024;
                     config.max_memory = Some(usize::try_from(bytes).unwrap_or(usize::MAX));
                 }
+                "--keep" => match number(1_000_000)? {
+                    0 => return Err(wrong("--keep needs at least 1")),
+                    n => keep = Some(n as usize),
+                },
                 _ => return Err(wrong(format!("unknown option {arg}"))),
             }
         }
+        if keep.is_some() && every.is_none() {
+            return Err(wrong("--keep goes with --backup-every"));
+        }
+        if every.is_some() && folder.is_none() {
+            return Err(wrong("--backup-every needs --backup-dir"));
+        }
+        config.backups = folder.map(|folder| Backups {
+            folder,
+            every,
+            keep,
+        });
         if certificate.is_some() != key.is_some() {
             return Err(wrong("--tls-cert and --tls-key go together"));
         }
@@ -205,6 +242,21 @@ impl Serve {
         }
         stopped
     }
+}
+
+/// `30m`, `24h` or `7d`: at least a minute, at most ten years.
+fn interval(text: &str) -> Option<Duration> {
+    let (number, unit) = text.split_at_checked(text.len().checked_sub(1)?)?;
+    let unit = match unit {
+        "m" => 60,
+        "h" => 60 * 60,
+        "d" => 24 * 60 * 60,
+        _ => return None,
+    };
+    let seconds = number.parse::<u64>().ok()?.checked_mul(unit)?;
+    (60..=3650 * 24 * 60 * 60)
+        .contains(&seconds)
+        .then(|| Duration::from_secs(seconds))
 }
 
 /// Shows security events on stderr, and appends them to a file.
@@ -366,53 +418,6 @@ fn full_address(given: &str) -> String {
     format!("{given}:{DEFAULT_PORT}")
 }
 
-/// `2026-12-25 14:03:07Z`.
-pub fn utc_now() -> String {
-    let since = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    utc(since.as_secs())
-}
-
-/// Seconds since 1970 as a date and time, in the Gregorian calendar without leap seconds.
-fn utc(seconds: u64) -> String {
-    let (days, rest) = (seconds / 86_400, seconds % 86_400);
-    let every = |y: u64, n: u64| y.is_multiple_of(n);
-    let leap = |y: u64| (every(y, 4) && !every(y, 100)) || every(y, 400);
-    let (mut year, mut day) = (1970, days);
-    while day >= 365 + u64::from(leap(year)) {
-        day -= 365 + u64::from(leap(year));
-        year += 1;
-    }
-    let mut month = 1;
-    for length in [
-        31,
-        28 + u64::from(leap(year)),
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-    ] {
-        if day < length {
-            break;
-        }
-        day -= length;
-        month += 1;
-    }
-    format!(
-        "{year:04}-{month:02}-{:02} {:02}:{:02}:{:02}Z",
-        day + 1,
-        rest / 3600,
-        rest / 60 % 60,
-        rest % 60
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -464,6 +469,19 @@ mod tests {
         assert_eq!(s.config.address.to_string(), "[::]:4747");
         let files = [s.certificate, s.key, s.audit_log].map(|f| f.unwrap());
         assert_eq!(files, ["c", "k", "l"].map(PathBuf::from));
+        let s = Serve::parse(&args(&[
+            "a.rdb",
+            "--backup-dir",
+            "d",
+            "--backup-every",
+            "2d",
+            "--keep",
+            "7",
+        ]))
+        .unwrap();
+        let backups = s.config.backups.unwrap();
+        assert_eq!(backups.every, Some(Duration::from_secs(172_800)));
+        assert_eq!((backups.folder, backups.keep), ("d".into(), Some(7)));
         for (bad, why) in [
             (&["a.rdb", "--listen", "here"][..], "here is not an IP"),
             (&["a.rdb", "--tls-cert", "c"], "go together"),
@@ -474,6 +492,12 @@ mod tests {
             (&["a.rdb", "--port", "70000"], "0 to 65535, not 70000"),
             (&["a.rdb", "--port", "x"], "not x"),
             (&["a.rdb", "--open"], "unknown option --open"),
+            (&["a.rdb", "--backup-every", "1h"], "needs --backup-dir"),
+            (&["a.rdb", "--backup-dir", "d", "--keep", "2"], "goes with"),
+            (&["a.rdb", "--keep", "0"], "at least 1"),
+            (&["a.rdb", "--backup-every", "5s"], "30m, 24h or 7d, not 5s"),
+            (&["a.rdb", "--backup-every", "0h"], "not 0h"),
+            (&["a.rdb", "--backup-every", "é"], "not é"),
         ] {
             let err = Serve::parse(&args(bad)).err().unwrap().to_string();
             assert!(err.contains(why), "{bad:?}: {err}");
@@ -506,19 +530,5 @@ mod tests {
                 ca: Some("c".into()),
             }
         );
-    }
-
-    #[test]
-    fn times() {
-        for (seconds, text) in [
-            (0, "1970-01-01 00:00:00Z"),
-            (951_782_399, "2000-02-28 23:59:59Z"),
-            (951_782_400, "2000-02-29 00:00:00Z"),
-            (978_307_199, "2000-12-31 23:59:59Z"),
-            (1_709_251_200, "2024-03-01 00:00:00Z"),
-            (4_107_542_400, "2100-03-01 00:00:00Z"),
-        ] {
-            assert_eq!(utc(seconds), text);
-        }
     }
 }

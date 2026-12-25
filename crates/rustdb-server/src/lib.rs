@@ -13,20 +13,25 @@
 //! other runs the statements and answers. Statements of different connections take
 //! turns in the engine.
 
+mod backups;
 mod connection;
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use rustdb_catalog::{BackupReport, Row, Value};
+use rustdb_common::time::utc_now;
 use rustdb_common::{Error, Result, StopSignal};
-use rustdb_execution::{Audit, Engine};
+use rustdb_execution::{Audit, Connection, Engine, Host};
 use rustdb_protocol::{Control, TlsServer, Transport, DEFAULT_PORT};
 
+pub use backups::Backups;
+use backups::Keeper;
 use connection::Event;
 
 /// How the server behaves. The defaults are those of `rustdb serve`.
@@ -58,6 +63,8 @@ pub struct Config {
     pub audit: Audit,
     /// Encrypts every connection.
     pub tls: Option<TlsServer>,
+    /// Without it, BACKUP is refused.
+    pub backups: Option<Backups>,
 }
 
 impl Default for Config {
@@ -75,6 +82,7 @@ impl Default for Config {
             log: Arc::new(|_| {}),
             audit: Arc::new(|_| {}),
             tls: None,
+            backups: None,
         }
     }
 }
@@ -84,6 +92,8 @@ pub struct Server {
     shared: Arc<Shared>,
     address: SocketAddr,
     listener: Option<JoinHandle<()>>,
+    /// Makes the automatic backups.
+    backups: Option<JoinHandle<()>>,
 }
 
 pub(crate) struct Shared {
@@ -96,6 +106,11 @@ pub(crate) struct Shared {
     changed: Condvar,
     /// Held while a password is checked: that takes 19 MB each time.
     pub(crate) login: Mutex<()>,
+    pub(crate) backups: Option<Keeper>,
+    /// Stops the automatic backup that is being made.
+    stop_backup: StopSignal,
+    started: String,
+    pub(crate) statements: AtomicU64,
 }
 
 #[derive(Default)]
@@ -118,6 +133,17 @@ pub(crate) struct SessionHandle {
     pub(crate) events: Sender<Event>,
     /// The signal of the request being answered, or of the last one.
     pub(crate) running: Arc<Mutex<StopSignal>>,
+    pub(crate) activity: Arc<Mutex<Activity>>,
+}
+
+/// What SHOW SESSIONS tells about a connection. Never its SQL.
+pub(crate) struct Activity {
+    pub(crate) user: Option<String>,
+    pub(crate) address: String,
+    pub(crate) since: Instant,
+    pub(crate) in_transaction: bool,
+    /// When the request being answered came.
+    pub(crate) running: Option<Instant>,
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -143,6 +169,10 @@ impl Server {
                 )));
             }
         }
+        let backups = match &config.backups {
+            Some(options) => Some(Keeper::new(options.clone(), engine.path())?),
+            None => None,
+        };
         let listener = TcpListener::bind(config.address).map_err(|e| {
             Error::Io(std::io::Error::new(
                 e.kind(),
@@ -157,7 +187,19 @@ impl Server {
             connections: Mutex::default(),
             changed: Condvar::new(),
             login: Mutex::default(),
+            backups,
+            stop_backup: StopSignal::new(),
+            started: utc_now(),
+            statements: AtomicU64::new(0),
         });
+        let backups = match shared.backups.as_ref().and_then(Keeper::every) {
+            Some(every) => {
+                let shared = Arc::clone(&shared);
+                let thread = thread::Builder::new().name("backups".into());
+                Some(thread.spawn(move || shared.make_backups(every))?)
+            }
+            None => None,
+        };
         let accepting = Arc::clone(&shared);
         let listener = thread::Builder::new()
             .name("listener".into())
@@ -166,6 +208,7 @@ impl Server {
             shared,
             address,
             listener: Some(listener),
+            backups,
         })
     }
 
@@ -217,6 +260,8 @@ impl Server {
         let _ = listener.join();
 
         let mut connections = lock(&shared.connections);
+        shared.stop_backup.stop();
+        shared.changed.notify_all(); // The backup thread may be waiting.
         for handle in connections.open.values() {
             match &handle.session {
                 Some(session) => {
@@ -251,6 +296,9 @@ impl Server {
                 .unwrap_or_else(|e| e.into_inner());
         }
         drop(connections);
+        if let Some(backups) = self.backups.take() {
+            let _ = backups.join();
+        }
         match lock(&shared.engine).take() {
             Some(engine) => engine.close(),
             None => Ok(()),
@@ -283,9 +331,138 @@ impl Shared {
         !self.stopping.load(Ordering::SeqCst)
     }
 
+    /// The backup thread.
+    fn make_backups(&self, every: Duration) {
+        let Some((keeper, engine)) = self.backups.as_ref().zip(self.engine()) else {
+            return;
+        };
+        let mut wait = keeper.first_wait(every);
+        loop {
+            // A wait beyond the clock's range never ends.
+            let until = Instant::now().checked_add(wait);
+            let mut connections = lock(&self.connections);
+            loop {
+                if self.stopping.load(Ordering::SeqCst) || connections.broken {
+                    return;
+                }
+                let left = until.map_or(Duration::MAX, |until| {
+                    until.saturating_duration_since(Instant::now())
+                });
+                if left.is_zero() {
+                    break;
+                }
+                connections = self
+                    .changed
+                    .wait_timeout(connections, left.min(Duration::from_secs(3600)))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+            drop(connections);
+            let mut connection = engine.connect();
+            connection.set_stop_signal(self.stop_backup.clone());
+            let (next, lines) = keeper.make_automatic(&mut connection, every);
+            wait = next;
+            for line in lines {
+                (self.config.audit)(&format!("(automatic): {line}"));
+            }
+        }
+    }
+
     pub(crate) fn broken(&self) {
         lock(&self.connections).broken = true;
         self.changed.notify_all();
+    }
+}
+
+/// The server, as a session's administrator statements see it.
+pub(crate) struct HostFor {
+    shared: Arc<Shared>,
+    /// The session's connection.
+    id: u64,
+}
+
+impl HostFor {
+    pub(crate) fn new(place: &Place) -> HostFor {
+        HostFor {
+            shared: Arc::clone(&place.shared),
+            id: place.id,
+        }
+    }
+}
+
+impl Host for HostFor {
+    fn backup(&self, connection: &mut Connection, name: Option<&str>) -> Result<BackupReport> {
+        match &self.shared.backups {
+            Some(keeper) => keeper.make(connection, name),
+            None => Err(Error::InvalidInput(
+                "this server has no folder for backups: start it with --backup-dir DIR".into(),
+            )),
+        }
+    }
+
+    fn status(&self) -> Vec<(String, String)> {
+        let shared = &self.shared;
+        let backup = shared.backups.as_ref().map(Keeper::last);
+        [
+            ("running since", shared.started.clone()),
+            (
+                "clients",
+                format!(
+                    "{} of at most {}",
+                    lock(&shared.connections).open.len(),
+                    shared.config.max_connections
+                ),
+            ),
+            (
+                "statements",
+                shared.statements.load(Ordering::Relaxed).to_string(),
+            ),
+            (
+                "last backup",
+                backup.unwrap_or_else(|| "no backup folder".into()),
+            ),
+        ]
+        .map(|(name, value)| (name.to_string(), value))
+        .to_vec()
+    }
+
+    fn sessions(&self) -> Vec<Row> {
+        let seconds = |since: Instant| Value::Integer(since.elapsed().as_secs() as i64);
+        let connections = lock(&self.shared.connections);
+        let mut rows: Vec<(u64, Row)> = Vec::new();
+        for (&id, handle) in &connections.open {
+            // Those who are logging in are not sessions yet.
+            let Some(session) = &handle.session else {
+                continue;
+            };
+            let activity = lock(&session.activity);
+            let row = vec![
+                Value::Integer(id as i64),
+                activity.user.clone().map_or(Value::Null, Value::Text),
+                Value::Text(activity.address.clone()),
+                seconds(activity.since),
+                Value::Boolean(activity.in_transaction),
+                activity.running.map_or(Value::Null, seconds),
+            ];
+            rows.push((id, row));
+        }
+        rows.sort_unstable_by_key(|(id, _)| *id);
+        rows.into_iter().map(|(_, row)| row).collect()
+    }
+
+    fn stop_session(&self, id: u64) -> Result<()> {
+        if id == self.id {
+            return Err(Error::InvalidInput(format!("session {id} is your own")));
+        }
+        let connections = lock(&self.shared.connections);
+        let session = connections.open.get(&id).and_then(|h| h.session.as_ref());
+        let Some(session) = session else {
+            return Err(Error::InvalidInput(format!("there is no session {id}")));
+        };
+        // Sent first: the session looks for it as soon as its statement has stopped.
+        let _ = session.events.send(Event::Ended);
+        lock(&session.running).stop();
+        Ok(())
     }
 }
 

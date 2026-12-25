@@ -354,8 +354,12 @@ pub fn bind(statement: &Statement, schemas: &dyn Schemas) -> Result<BoundStateme
         | Statement::Grant { .. }
         | Statement::Revoke { .. }
         | Statement::ShowUsers
-        | Statement::ShowGrants => Err(Error::InvalidInput(
-            "users are managed by the session, not the executor".into(),
+        | Statement::ShowGrants
+        | Statement::Backup { .. }
+        | Statement::ShowStatus
+        | Statement::ShowSessions
+        | Statement::StopSession { .. } => Err(Error::InvalidInput(
+            "this statement is run by the session, not the executor".into(),
         )),
         Statement::Begin => Ok(BoundStatement::Begin),
         Statement::Commit => Ok(BoundStatement::Commit),

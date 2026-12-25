@@ -10,6 +10,4 @@ repository.workspace = true
 [dependencies]
 rustdb-common.workspace = true
 rustdb-catalog.workspace = true
-
-[dev-dependencies]
 rustdb-storage.workspace = true

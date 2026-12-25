@@ -3,6 +3,7 @@
 pub mod error;
 pub mod log;
 pub mod stop;
+pub mod time;
 
 pub use error::{Error, Result};
 pub use stop::{StopSignal, Watch};

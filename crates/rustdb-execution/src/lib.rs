@@ -10,6 +10,7 @@
 //! - [`cost`]: how many rows a condition keeps and what a step costs.
 //! - [`executor`]: runs plans with pull-based operators, and runs INSERT, UPDATE and
 //!   DELETE by checking every row before writing any.
+//! - [`host`]: what a session can ask of its server (Phase 11).
 //! - [`session`]: the open database; runs SQL text statement by statement.
 //!
 //! Design: docs/phase4/SQL_ENGINE_DESIGN.md §6–§11.
@@ -19,6 +20,7 @@ pub mod binder;
 pub mod cost;
 pub mod executor;
 pub mod expr;
+pub mod host;
 pub mod password;
 pub mod planner;
 pub mod session;
@@ -29,6 +31,7 @@ pub use binder::{
 };
 pub use executor::{execute, execute_with, Limits, Operator, StatementResult};
 pub use expr::{compare, BoundExpr, BoundSubquery, Env, SubqueryKind};
+pub use host::Host;
 pub use planner::{plan_select, plan_select_with, IndexRange, JoinMethod, Optimizer, Plan};
-pub use rustdb_transaction::{Engine, DEFAULT_BUSY_TIMEOUT};
+pub use rustdb_transaction::{Connection, Engine, DEFAULT_BUSY_TIMEOUT};
 pub use session::{Audit, Session};

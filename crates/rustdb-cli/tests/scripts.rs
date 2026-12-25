@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
+use rustdb_catalog::{Column, DataType, Database, Value};
 use rustdb_cli::shell::{Capture, Options, Shell, Target};
 use rustdb_execution::{Engine, Session};
 use rustdb_protocol::{Client, Login};
@@ -46,6 +47,85 @@ fn run_in(target: impl Into<Target>, sql: &str) -> String {
     shell.run(sql.as_bytes(), &mut out);
     shell.close().unwrap();
     out.text
+}
+
+fn dump(db: &Path) -> String {
+    let mut text = Vec::new();
+    let mut db = Database::open(db).unwrap();
+    db.check_tables().unwrap();
+    db.dump(&mut text).unwrap();
+    db.close().unwrap();
+    String::from_utf8(text).unwrap()
+}
+
+/// The script that `rustdb dump` writes makes the same database, and `rustdb compact`
+/// changes nothing (Phase 11).
+fn same_after_dump_and_compact(db: &Path, name: &str) {
+    let text = dump(db);
+    let copy = db.with_extension("copy.rdb");
+    let output = run_script(&text, &copy);
+    assert!(!output.contains("error"), "{name}: {output}\n{text}");
+    assert_eq!(dump(&copy), text, "{name}");
+    std::fs::remove_file(&copy).unwrap();
+    let _ = std::fs::remove_file(rustdb_storage::wal_path(&copy));
+    Database::compact(db).unwrap();
+    assert_eq!(dump(db), text, "{name}: compact");
+}
+
+#[test]
+fn a_dump_keeps_odd_values() {
+    let dir = std::env::temp_dir().join(format!("rustdb-dump-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("a.rdb");
+    let mut db = Database::create(&file).unwrap();
+    let columns = vec![
+        Column::new("n", DataType::Integer),
+        Column::new("s", DataType::Text),
+        Column::new("b", DataType::Boolean),
+    ];
+    db.create_table("t", columns).unwrap();
+    let long = "\n;".repeat(1_500);
+    let texts = [
+        "",
+        "it's",
+        "''",
+        "a;\nb",
+        "\r\n",
+        "\r",
+        "\n\n.quit\n.open x",
+        "-- no comment",
+        "/* */",
+        "tab\t",
+        "\0",
+        "\u{FEFF}x",
+        "日本 é 🦀",
+        "\\",
+        "\"q\"",
+        "NULL",
+        " x ",
+        "\u{1b}[31m",
+        &long,
+    ];
+    let numbers = [i64::MIN, i64::MIN + 1, -1, 0, i64::MAX];
+    for (i, text) in texts.iter().enumerate() {
+        let n = numbers.get(i).map_or(Value::Null, |&n| Value::Integer(n));
+        let b = [Value::Boolean(true), Value::Boolean(false), Value::Null][i % 3].clone();
+        db.insert("t", vec![n, Value::from(*text), b]).unwrap();
+    }
+    for i in 0..250 {
+        db.insert("t", vec![Value::Integer(i), Value::Null, Value::Null])
+            .unwrap();
+    }
+    db.create_index("t_s", "t", &["b", "n"], false).unwrap();
+    db.close().unwrap();
+    same_after_dump_and_compact(&file, "odd");
+    let mut db = Database::open(&file).unwrap();
+    let mut scan = db.scan("t").unwrap();
+    for text in texts {
+        assert_eq!(scan.next(&mut db).unwrap().unwrap().1[1], Value::from(text));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -88,7 +168,9 @@ fn scripts_give_their_expected_output() {
                 "{name}: output differs\n--- expected\n{expected}--- actual\n{actual}"
             ));
         }
+        same_after_dump_and_compact(&db, &name);
         std::fs::remove_file(&db).unwrap();
+        let _ = std::fs::remove_file(rustdb_storage::wal_path(&db));
         let actual = run_on_server(&sql, &db);
         // The one thing a server refuses for a reason of its own.
         let expected = expected.replace(

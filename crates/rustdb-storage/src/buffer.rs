@@ -24,8 +24,9 @@
 //! **Recovery** runs when the file is opened: the committed transactions of the log
 //! are written into the data file, then a checkpoint empties the log.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
+use std::sync::{Arc, Mutex, Weak};
 
 use rustdb_common::{debug, warn, Error, Result, FORMAT_VERSION};
 
@@ -136,6 +137,29 @@ pub struct BufferPool {
     max_txn_pages: usize,
     checkpoint_bytes: u64,
     log_report: LogReport,
+    /// The copy being made, if there is one.
+    copy: Weak<Changed>,
+}
+
+/// Pages that commits changed since somebody started to copy the database (Phase 11).
+#[derive(Debug, Default)]
+struct Changed(Mutex<BTreeSet<PageId>>);
+
+/// A copy of the database being made while others change it: see
+/// [`BufferPool::start_copy`]. Dropping it ends the copy.
+#[derive(Debug)]
+pub struct CopyInProgress(Arc<Changed>);
+
+impl CopyInProgress {
+    /// The pages changed since the start or the last call.
+    pub fn take_changed(&self) -> BTreeSet<PageId> {
+        std::mem::take(&mut *self.0 .0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// How many [`CopyInProgress::take_changed`] would give now.
+    pub fn changed(&self) -> usize {
+        self.0 .0.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
 }
 
 impl BufferPool {
@@ -159,6 +183,7 @@ impl BufferPool {
             max_txn_pages: DEFAULT_MAX_TRANSACTION_PAGES,
             checkpoint_bytes: CHECKPOINT_LOG_BYTES,
             log_report: LogReport::default(),
+            copy: Weak::new(),
         }
     }
 
@@ -491,6 +516,15 @@ impl BufferPool {
             self.durable_lsn = wal.last_lsn();
         }
         self.stats.commits += 1;
+        if let Some(copy) = self.copy.upgrade() {
+            let mut changed = copy.0.lock().unwrap_or_else(|e| e.into_inner());
+            changed.extend(
+                pages
+                    .iter()
+                    .map(Page::id)
+                    .filter(|&id| id != PageId::HEADER),
+            );
+        }
         for page in pages {
             if page.id() == PageId::HEADER {
                 self.disk.set_header(txn.header);
@@ -774,6 +808,54 @@ impl BufferPool {
     /// What the log held when the file was opened.
     pub fn log_report(&self) -> &LogReport {
         &self.log_report
+    }
+
+    /// Starts copying the database, page by page, while transactions go on. From now on
+    /// the ids of all pages that commits change are kept for the copy, which must read
+    /// them (again). Copies of all pages as of one moment, and [`BufferPool::copy_header`]
+    /// of the same moment, are a complete database. One copy at a time.
+    pub fn start_copy(&mut self) -> Result<CopyInProgress> {
+        self.usable()?;
+        if self.copy.strong_count() > 0 {
+            return Err(Error::Busy("another backup is running".into()));
+        }
+        let changed = Arc::new(Changed::default());
+        self.copy = Arc::downgrade(&changed);
+        Ok(CopyInProgress(changed))
+    }
+
+    /// Page `id` as of the last commit, free pages included. Does not touch the cache.
+    pub fn copy_page(&mut self, id: PageId) -> Result<Page> {
+        self.usable()?;
+        self.peek(id)
+    }
+
+    /// Page 0 for a copy of the database as of the last commit, under database id `id`
+    /// of its own. It needs no log.
+    pub fn copy_header(&self, id: u64) -> Result<Page> {
+        self.usable()?;
+        let mut header = *self.disk.header();
+        if header.format_version < 3 {
+            return Err(Error::InvalidInput(format!(
+                "file format {} is too old to copy like this",
+                header.format_version
+            )));
+        }
+        header.database_id = id;
+        header.checkpoint_lsn = self.durable_lsn;
+        let mut page = header.to_page();
+        page.set_lsn(self.durable_lsn);
+        Ok(page)
+    }
+
+    /// Bytes in the log now.
+    pub fn log_bytes(&self) -> u64 {
+        self.wal.as_ref().map_or(0, Wal::size)
+    }
+
+    /// How many pages the last commit left.
+    pub fn committed_page_count(&self) -> u32 {
+        self.disk.header().page_count
     }
 
     /// Checks every page: checkpoints first (unless read-only), then reads each page
@@ -1459,7 +1541,7 @@ mod tests {
         let good = fs.read(&log).unwrap();
 
         // A cleanly closed database opens without its log, and makes a new one.
-        fs.remove(&log);
+        fs.lose(&log);
         assert_eq!(read_tag(&mut reopen(&fs, 4), a), 1);
         // Another database's log is refused.
         let other = MemFs::new();
@@ -1562,7 +1644,7 @@ mod tests {
         disk.set_header(header);
         disk.write_header(0).unwrap();
         drop(disk);
-        fs.remove(wal_path(Path::new(DB)));
+        fs.lose(wal_path(Path::new(DB)));
         let err = BufferPool::open_in(&fs, Path::new(DB), 4).err().unwrap();
         assert!(err.to_string().contains("rustdb upgrade"), "{err}");
 

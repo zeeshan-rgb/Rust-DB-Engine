@@ -267,11 +267,11 @@ Phase 10 complete on 2026-12-26.
 Design: [phase11/BACKUP_DESIGN.md](phase11/BACKUP_DESIGN.md).
 
 - [x] Design note written
-- [ ] Decisions D1–D9 approved (owner)
-- [ ] Step 1: copying a running database, `rustdb backup` and `restore`
-- [ ] Step 2: `BACKUP` on a server, automatic backups
-- [ ] Step 3: `dump` and `compact`
-- [ ] Step 4: `SHOW STATUS`, `SHOW SESSIONS`, `STOP SESSION`
+- [x] Decisions D1–D9 approved (owner), 2026-12-26
+- [x] Step 1: copying a running database, `rustdb backup` and `restore`
+- [x] Step 2: `BACKUP` on a server, automatic backups
+- [x] Step 3: `dump` and `compact`
+- [x] Step 4: `SHOW STATUS`, `SHOW SESSIONS`, `STOP SESSION`
 - [ ] Step 5: crash tests, mutation check, benchmark, guide, docs
 - [ ] Phase approval (owner)
 

@@ -357,3 +357,81 @@ fn users_log_in_through_the_program() {
     assert_eq!(code, Some(1));
     assert!(err.contains("there is no certificate"), "{err}");
 }
+
+/// The commands of Phase 11, as a person would use them.
+#[test]
+fn backup_restore_dump_and_compact() {
+    let dir = Dir::new("backup");
+    let sql = "CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT);\n\
+               INSERT INTO t VALUES (1, 'one'), (2, 'two');\n";
+    let ok = |args: &[&str], input: &str| {
+        let (code, out, err) = run(&dir.0, args, input);
+        assert_eq!(code, Some(0), "{args:?}: {out}{err}");
+        out
+    };
+    let fails = |args: &[&str], why: &str| {
+        let (code, out, err) = run(&dir.0, args, "");
+        assert_ne!(code, Some(0), "{args:?}: {out}");
+        assert!(err.contains(why), "{args:?}: {err}");
+    };
+    ok(&["sql", "t.rdb"], sql);
+    let out = ok(&["backup", "t.rdb", "b.rdb"], "");
+    assert!(
+        out.starts_with("wrote and checked b.rdb: 1 tables, 2 rows"),
+        "{out}"
+    );
+    fails(&["backup", "t.rdb", "b.rdb"], "b.rdb already exists");
+    fails(&["backup", "t.rdb"], "two file names");
+    fails(&["restore", "b.rdb", "t.rdb"], "t.rdb already exists");
+    fails(&["restore", "missing.rdb", "x.rdb"], "");
+    assert!(!dir.0.join("x.rdb").exists() && !dir.0.join("x.rdb.partial").exists());
+    ok(&["restore", "b.rdb", "r.rdb"], "");
+    let rows = ok(&["sql", "r.rdb"], "SELECT * FROM t;");
+    assert!(rows.contains("two"), "{rows}");
+
+    let script = ok(&["dump", "r.rdb"], "");
+    assert!(script.contains("(1, 'one'), (2, 'two');"), "{script}");
+    ok(&["dump", "r.rdb", "r.sql"], "");
+    let file = std::fs::read_to_string(dir.0.join("r.sql")).unwrap();
+    assert_eq!(file, script);
+    fails(&["dump", "r.rdb", "r.sql"], "cannot create r.sql");
+    ok(&["sql", "again.rdb"], &script);
+    assert_eq!(ok(&["dump", "again.rdb"], ""), script);
+
+    ok(&["sql", "r.rdb"], "DELETE FROM t WHERE id = 1;");
+    let out = ok(&["compact", "r.rdb"], "");
+    assert!(out.contains("KB, was"), "{out}");
+    assert!(ok(&["check", "r.rdb"], "").contains("rows:      1"));
+
+    std::fs::create_dir(dir.0.join("backups")).unwrap();
+    let options = [
+        "--backup-dir",
+        "backups",
+        "--backup-every",
+        "1h",
+        "--keep",
+        "3",
+    ];
+    let server = Serving::start_with(&dir.0, &options);
+    // The automatic one of the start comes first: there is only one at a time.
+    let finished = || {
+        let names = std::fs::read_dir(dir.0.join("backups")).unwrap();
+        let names = names.map(|e| e.unwrap().file_name().into_string().unwrap());
+        names.filter(|name| name.ends_with(".rdb")).count()
+    };
+    let start = std::time::Instant::now();
+    while finished() == 0 {
+        assert!(start.elapsed().as_secs() < 20);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    fails(&["backup", "t.rdb", "c.rdb"], "BACKUP, in `rustdb connect`");
+    fails(&["compact", "t.rdb"], "already open");
+    let out = ok(
+        &["connect", &server.address],
+        "BACKUP TO 'now'; SHOW STATUS;",
+    );
+    assert!(out.contains("last backup"), "{out}");
+    assert_eq!(finished(), 2);
+    drop(server);
+    ok(&["restore", "backups/now.rdb", "last.rdb"], "");
+}

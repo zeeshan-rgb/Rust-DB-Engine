@@ -24,7 +24,8 @@ mod crash_tests;
 pub(crate) mod testutil;
 
 pub use buffer::{
-    BufferPool, BufferStats, LogReport, CHECKPOINT_LOG_BYTES, DEFAULT_MAX_TRANSACTION_PAGES,
+    BufferPool, BufferStats, CopyInProgress, LogReport, CHECKPOINT_LOG_BYTES,
+    DEFAULT_MAX_TRANSACTION_PAGES,
 };
 pub use disk::{DiskManager, StorageReport};
 pub use fs::{Crash, FileIo, FileSystem, MemFs, OpenMode, OsFs};

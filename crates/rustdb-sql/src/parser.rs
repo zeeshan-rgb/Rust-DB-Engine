@@ -241,7 +241,7 @@ impl Parser {
         if let Some(statement) = self.transaction_control()? {
             return Ok(statement);
         }
-        if let Some(statement) = self.user_management()? {
+        if let Some(statement) = self.administration()? {
             return Ok(statement);
         }
         if self.eat_word("explain") {
@@ -304,8 +304,9 @@ impl Parser {
         Ok(Some(statement))
     }
 
-    /// `ALTER USER`, `GRANT`, `REVOKE` or `SHOW`, if one starts here.
-    fn user_management(&mut self) -> Result<Option<Statement>> {
+    /// `ALTER USER`, `GRANT`, `REVOKE`, `SHOW`, `BACKUP` or `STOP SESSION`, if one
+    /// starts here.
+    fn administration(&mut self) -> Result<Option<Statement>> {
         if self.eat_word("alter") {
             if !self.eat_word("user") {
                 return Err(self.unexpected("USER"));
@@ -321,7 +322,34 @@ impl Parser {
             if self.eat_word("grants") {
                 return Ok(Some(Statement::ShowGrants));
             }
-            return Err(self.unexpected("USERS or GRANTS"));
+            if self.eat_word("status") {
+                return Ok(Some(Statement::ShowStatus));
+            }
+            if self.eat_word("sessions") {
+                return Ok(Some(Statement::ShowSessions));
+            }
+            return Err(self.unexpected("USERS, GRANTS, STATUS or SESSIONS"));
+        }
+        if self.eat_word("backup") {
+            if !self.eat_word("to") {
+                return Ok(Some(Statement::Backup { name: None }));
+            }
+            let TokenKind::String(name) = &self.peek().kind else {
+                return Err(self.unexpected("a name in quotes"));
+            };
+            let name = Some(name.clone());
+            self.advance();
+            return Ok(Some(Statement::Backup { name }));
+        }
+        if self.eat_word("stop") {
+            if !self.eat_word("session") {
+                return Err(self.unexpected("SESSION"));
+            }
+            let TokenKind::Integer(id) = self.peek().kind else {
+                return Err(self.unexpected("the number of a session"));
+            };
+            self.advance();
+            return Ok(Some(Statement::StopSession { id }));
         }
         let grant = self.eat_word("grant");
         if !grant && !self.eat_word("revoke") {
@@ -1876,7 +1904,7 @@ mod tests {
         // The words are still free for names.
         for word in [
             "user", "users", "password", "admin", "grant", "revoke", "show", "grants", "alter",
-            "to", "all",
+            "to", "all", "backup", "status", "sessions", "stop", "session",
         ] {
             let sql = format!("SELECT {word} FROM {word}");
             assert_eq!(parse(&sql).unwrap()[0].to_string(), sql);
@@ -1889,9 +1917,26 @@ mod tests {
             ("GRANT ALL, SELECT ON t TO ann", "expected ON"),
             ("GRANT ALL ON t FROM ann", "expected TO"),
             ("REVOKE ALL ON t TO ann", "expected FROM"),
-            ("SHOW TABLES", "USERS or GRANTS"),
+            ("SHOW TABLES", "USERS, GRANTS, STATUS or SESSIONS"),
+            ("BACKUP TO shop", "a name in quotes"),
+            ("BACKUP 'shop'", "end of input"),
+            ("STOP 3", "expected SESSION"),
+            ("STOP SESSION -3", "the number of a session"),
         ] {
             assert!(error(sql).contains(why), "{sql}: {}", error(sql));
+        }
+    }
+
+    #[test]
+    fn administration_statements() {
+        for sql in [
+            "BACKUP",
+            "BACKUP TO 'it''s'",
+            "SHOW STATUS",
+            "SHOW SESSIONS",
+            "STOP SESSION 12",
+        ] {
+            assert_eq!(parse(sql).unwrap()[0].to_string(), sql);
         }
     }
 }

@@ -98,6 +98,18 @@ pub enum Statement {
     ShowUsers,
     /// `SHOW GRANTS`.
     ShowGrants,
+    /// `BACKUP [TO 'name']` (this and the following: Phase 11).
+    Backup {
+        name: Option<String>,
+    },
+    /// `SHOW STATUS`.
+    ShowStatus,
+    /// `SHOW SESSIONS`.
+    ShowSessions,
+    /// `STOP SESSION number`.
+    StopSession {
+        id: u64,
+    },
 }
 
 /// A password in a statement. It never prints itself, so that no message or log shows it.
@@ -768,6 +780,13 @@ impl fmt::Display for Statement {
             }
             Statement::ShowUsers => write!(f, "SHOW USERS"),
             Statement::ShowGrants => write!(f, "SHOW GRANTS"),
+            Statement::Backup { name: None } => write!(f, "BACKUP"),
+            Statement::Backup { name: Some(name) } => {
+                write!(f, "BACKUP TO '{}'", name.replace('\'', "''"))
+            }
+            Statement::ShowStatus => write!(f, "SHOW STATUS"),
+            Statement::ShowSessions => write!(f, "SHOW SESSIONS"),
+            Statement::StopSession { id } => write!(f, "STOP SESSION {id}"),
         }
     }
 }

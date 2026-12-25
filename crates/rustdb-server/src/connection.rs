@@ -3,7 +3,7 @@
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,7 @@ use rustdb_protocol::{
     MAX_REQUEST, PROTOCOL_VERSION,
 };
 
-use crate::{lock, Place, SessionHandle, Shared};
+use crate::{lock, Activity, HostFor, Place, SessionHandle, Shared};
 
 /// Rows are sent in messages of about this many bytes.
 const ROWS_MESSAGE: usize = 64 * 1024;
@@ -34,6 +34,8 @@ pub(crate) enum Event {
     /// The client sent something it must not.
     Misbehaved(String),
     ServerStops,
+    /// An administrator ended the session.
+    Ended,
 }
 
 pub(crate) enum Request {
@@ -57,7 +59,7 @@ pub(crate) fn refuse(mut transport: Transport, why: &str) {
 pub(crate) fn serve(place: &Place, transport: Transport) {
     let shared = &place.shared;
     let control = transport.control.clone();
-    let ending = match let_in(shared, transport) {
+    let ending = match let_in(place, transport) {
         Ok(client) => {
             shared.log(&format!("connection {}: connected", place.id));
             client.run(place)
@@ -74,7 +76,8 @@ struct Client {
 }
 
 /// Reads the first message and answers it. The error says why the client is not let in.
-fn let_in(shared: &Arc<Shared>, mut transport: Transport) -> std::result::Result<Client, String> {
+fn let_in(place: &Place, mut transport: Transport) -> std::result::Result<Client, String> {
+    let shared = &place.shared;
     let config = &shared.config;
     let broke = |e: io::Error| format!("before it was let in: {e}");
     let control = transport.control.clone();
@@ -113,6 +116,7 @@ fn let_in(shared: &Arc<Shared>, mut transport: Transport) -> std::result::Result
     let mut session = Session::connect(&engine);
     session.set_remote();
     session.set_audit(Arc::clone(&config.audit));
+    session.set_host(Arc::new(HostFor::new(place)));
     log_in(shared, &mut transport, &mut session, &user)?;
     session.set_busy_timeout(config.busy_timeout);
     session.set_time_limit(config.statement_timeout);
@@ -215,6 +219,13 @@ impl Client {
         let handle = SessionHandle {
             events: events.clone(),
             running: Arc::default(),
+            activity: Arc::new(Mutex::new(Activity {
+                user: session.user().map(String::from),
+                address: control.peer().map_or("?".into(), |peer| peer.to_string()),
+                since: Instant::now(),
+                in_transaction: false,
+                running: None,
+            })),
         };
         if !shared.let_in(place.id, handle.clone()) {
             let _ = events.send(Event::ServerStops);
@@ -222,7 +233,7 @@ impl Client {
         let answering = Arc::new(AtomicBool::new(false));
         let (reader_done, wait_for_reader) = mpsc::channel::<()>();
         let listening = {
-            let (handle, answering) = (handle, Arc::clone(&answering));
+            let (handle, answering) = (handle.clone(), Arc::clone(&answering));
             thread::Builder::new()
                 .name(format!("reader {}", place.id))
                 .spawn(move || {
@@ -240,6 +251,7 @@ impl Client {
             place.id,
             &inbox,
             &answering,
+            &handle.activity,
             &mut session,
             &mut writer,
         );
@@ -341,6 +353,7 @@ fn answer(
     id: u64,
     inbox: &Receiver<Event>,
     answering: &AtomicBool,
+    activity: &Mutex<Activity>,
     session: &mut Session,
     writer: &mut Box<dyn Write + Send>,
 ) -> Ending {
@@ -363,9 +376,11 @@ fn answer(
             Some(Event::Left(why)) => return Ending::untold(why),
             Some(Event::Misbehaved(what)) => return Ending::told(what),
             Some(Event::ServerStops) => return Ending::told("the server is shutting down"),
+            Some(Event::Ended) => return Ending::told("an administrator ended the session"),
             None => return Ending::untold("its reader ended"),
         };
         session.set_stop_signal(signal);
+        lock(activity).running = Some(Instant::now());
         let sent = match request {
             Request::Execute(sql) => execute(shared, id, session, &sql, writer),
             Request::Describe(what) => {
@@ -383,6 +398,11 @@ fn answer(
         if session.engine().is_some_and(|engine| engine.is_stopped()) {
             shared.broken();
             return Ending::told("the server stopped after an internal error");
+        }
+        {
+            let mut activity = lock(activity);
+            activity.running = None;
+            activity.in_transaction = session.in_transaction();
         }
         // Before Ready: the client may send its next request the moment it reads that.
         answering.store(false, Ordering::SeqCst);
@@ -406,6 +426,7 @@ fn execute(
 ) -> io::Result<()> {
     let mut sent = Ok(());
     session.execute_each(sql, |result| {
+        shared.statements.fetch_add(1, Ordering::Relaxed);
         if let Err(e @ (Error::Stopped(_) | Error::Io(_) | Error::Corrupt(_))) = &result {
             shared.log(&format!("connection {id}: a statement failed: {e}"));
         }

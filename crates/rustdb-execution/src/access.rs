@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use rustdb_catalog::{Database, IndexInfo, Rights, TableSchema, TableStatistics};
+use rustdb_catalog::{Database, IndexInfo, Rights, TableSchema, TableStatistics, Users};
 use rustdb_common::{Error, Result};
 use rustdb_sql::ast::{CallArgs, JoinKind};
 use rustdb_sql::{Expr, InSet, InsertSource, Select, SelectItem, Statement};
@@ -50,10 +50,14 @@ impl Identity {
     }
 
     pub(crate) fn power(&self, db: &Database) -> Result<Power> {
+        self.power_among(db.users_shared())
+    }
+
+    pub(crate) fn power_among(&self, users: &Users) -> Result<Power> {
         let denied = |why: String| Err(Error::Denied(why));
         match self {
             Identity::Owner => Ok(Power::Everything),
-            Identity::Guest if db.users().next().is_none() => Ok(Power::Everything),
+            Identity::Guest if users.is_empty() => Ok(Power::Everything),
             Identity::Guest => {
                 denied("this database has users now: connect again to log in".into())
             }
@@ -61,7 +65,7 @@ impl Identity {
                 id,
                 name,
                 password_hash,
-            } => match db.user(name) {
+            } => match users.get(name) {
                 Ok(user) if user.id != *id => denied(format!("user {name} was dropped")),
                 Ok(user) if user.password_hash != *password_hash => denied(format!(
                     "user {name} has a new password: connect again to log in"
@@ -206,6 +210,10 @@ fn needs(statement: &Statement) -> Needs {
         | Statement::Grant { .. }
         | Statement::Revoke { .. }
         | Statement::ShowUsers => return Needs::Admin("manage users"),
+        Statement::Backup { .. }
+        | Statement::ShowStatus
+        | Statement::ShowSessions
+        | Statement::StopSession { .. } => return Needs::Admin("manage the server"),
     }
     Needs::Tables(walk.0)
 }

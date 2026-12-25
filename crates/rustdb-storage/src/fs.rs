@@ -45,6 +45,12 @@ pub trait FileSystem: fmt::Debug + Send + Sync {
     /// this process or another, is refused with [`Error::Locked`].
     fn open(&self, path: &Path, mode: OpenMode) -> Result<Box<dyn FileIo>>;
     fn exists(&self, path: &Path) -> bool;
+    /// Gives a file a new name in one step, replacing a file of that name. After a crash
+    /// the names are the old ones or the new ones; once this returns, the new ones.
+    /// Neither file may be open.
+    fn rename(&self, from: &Path, to: &Path) -> Result<()>;
+    /// Deletes a file, which must not be open.
+    fn remove(&self, path: &Path) -> Result<()>;
 }
 
 /// The operating system's files.
@@ -113,6 +119,16 @@ impl FileSystem for OsFs {
 
     fn exists(&self, path: &Path) -> bool {
         path.exists()
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> Result<()> {
+        std::fs::rename(from, to)?;
+        sync_parent(to)
+    }
+
+    fn remove(&self, path: &Path) -> Result<()> {
+        std::fs::remove_file(path)?;
+        sync_parent(path)
     }
 }
 
@@ -264,8 +280,8 @@ impl MemFs {
         file.pending.clear();
     }
 
-    /// Deletes a file (it must not be open).
-    pub fn remove(&self, path: impl AsRef<Path>) {
+    /// Makes a file vanish, as if somebody deleted it (it must not be open).
+    pub fn lose(&self, path: impl AsRef<Path>) {
         self.state().files.remove(path.as_ref());
     }
 }
@@ -419,6 +435,33 @@ impl FileSystem for MemFs {
 
     fn exists(&self, path: &Path) -> bool {
         self.state().files.contains_key(path)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> Result<()> {
+        let mut state = self.state();
+        if let Some(open) = [from, to].iter().find(|p| state.open.contains(**p)) {
+            return Err(locked(open));
+        }
+        if !state.files.contains_key(from) {
+            return Err(Error::Io(io::Error::from(ErrorKind::NotFound)));
+        }
+        MemHandle::step(&mut state)?;
+        // The name is safe at once; bytes that were never synced are still at risk.
+        let file = state.files.remove(from).expect("checked");
+        state.files.insert(to.to_path_buf(), file);
+        Ok(())
+    }
+
+    fn remove(&self, path: &Path) -> Result<()> {
+        let mut state = self.state();
+        if state.open.contains(path) {
+            return Err(locked(path));
+        }
+        MemHandle::step(&mut state)?;
+        match state.files.remove(path) {
+            Some(_) => Ok(()),
+            None => Err(Error::Io(io::Error::from(ErrorKind::NotFound))),
+        }
     }
 }
 
