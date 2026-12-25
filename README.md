@@ -7,7 +7,8 @@ SQL engine, indexes and transactions.
 
 Status: **Phase 4 (SQL engine), Phase 4b (GROUP BY and aggregates, joins,
 subqueries), Phase 5 (indexes), Phase 6 (write-ahead log and crash recovery), Phase 7
-(transactions and concurrency) and Phase 8 (query optimization) complete**.
+(transactions and concurrency), Phase 8 (query optimization), Phase 9 (server) and
+Phase 10 (security) complete**.
 RustDB stores tables and rows in
 its own file format, keeps them across restarts and detects damage, and runs SQL
 (CREATE/DROP TABLE, INSERT ... VALUES and INSERT ... SELECT, SELECT with
@@ -28,11 +29,11 @@ never wait ([design](docs/phase7/TRANSACTIONS_DESIGN.md),
 query optimizer: `ANALYZE` counts what is in the tables, the planner then takes the
 cheapest plan (scan or index, join method, join order), and `EXPLAIN ANALYZE` shows what
 each step really did ([design](docs/phase8/OPTIMIZER_DESIGN.md),
-[benchmark](docs/phase8/BENCHMARKS.md)). Phase 9, built and waiting for approval, adds a
+[benchmark](docs/phase8/BENCHMARKS.md)). Phase 9 adds a
 server: `rustdb serve` lets many programs use one database at once through
 `rustdb connect` ([design](docs/phase9/SERVER_DESIGN.md),
-[protocol](docs/RUSTDB_PROTOCOL.md), [benchmark](docs/phase9/BENCHMARKS.md)). Phase 10, also
-waiting for approval, adds users, rights per table, encrypted connections and an audit log
+[protocol](docs/RUSTDB_PROTOCOL.md), [benchmark](docs/phase9/BENCHMARKS.md)). Phase 10
+adds users, rights per table, encrypted connections and an audit log
 ([design](docs/phase10/SECURITY_DESIGN.md), [guide](docs/phase10/SECURITY_GUIDE.md)). The SQL supported is in
 [docs/RUSTDB_SQL_SPECIFICATION.md](docs/RUSTDB_SQL_SPECIFICATION.md).
 

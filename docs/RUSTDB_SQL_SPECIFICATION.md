@@ -12,7 +12,7 @@ Phase 5 design ([phase5/INDEX_DESIGN.md](phase5/INDEX_DESIGN.md)), decisions app
 2026-12-06; Phase 5 was approved 2026-12-22. ANALYZE, EXPLAIN ANALYZE and the choice of
 plans follow the Phase 8 design ([phase8/OPTIMIZER_DESIGN.md](phase8/OPTIMIZER_DESIGN.md)),
 decisions approved 2026-12-23. Users and rights follow the Phase 10 design
-([phase10/SECURITY_DESIGN.md](phase10/SECURITY_DESIGN.md)), which waits for approval.
+([phase10/SECURITY_DESIGN.md](phase10/SECURITY_DESIGN.md)), approved 2026-12-26.
 
 ## Lexical rules
 

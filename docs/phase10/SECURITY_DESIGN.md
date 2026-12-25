@@ -1,8 +1,8 @@
 # Phase 10 — Security: Design Note
 
-Status: built together with Phase 9 at the owner's request of 2026-12-25 ("start and
+Status: **approved** by the owner on 2026-12-26, decisions included. Built together with Phase 9 at the owner's request of 2026-12-25 ("start and
 complete 2 phases at once"). The decisions in §2 were taken as recommended, without asking
-first; **the owner reviews them with the finished phase**.
+first, and reviewed by the owner with the finished phase.
 
 ## 1. Goal and promises
 
