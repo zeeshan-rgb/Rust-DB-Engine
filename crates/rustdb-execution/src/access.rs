@@ -345,4 +345,39 @@ mod tests {
             assert_eq!(needed(sql), expected, "{sql}");
         }
     }
+
+    /// The second layer: were the walk to forget a table, the binder would not find it.
+    #[test]
+    fn the_binder_sees_only_what_was_checked() {
+        let path = std::env::temp_dir().join(format!("rustdb-access-{}.rdb", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut db = Database::create(&path).unwrap();
+        for name in ["a", "b"] {
+            let n = rustdb_catalog::Column::new("n", rustdb_catalog::DataType::Integer);
+            db.create_table(name, vec![n.primary_key()]).unwrap();
+        }
+        db.analyze(None).unwrap();
+        let tables = BTreeMap::from([("a".to_string(), Rights::SELECT)]);
+        let some = Allowed {
+            db: &db,
+            tables: Some(tables),
+        };
+        let all = Allowed {
+            db: &db,
+            tables: None,
+        };
+        for (allowed, name, seen) in [
+            (&some, "a", true),
+            (&some, "b", false),
+            (&all, "b", true),
+            (&all, "c", false),
+        ] {
+            assert_eq!(allowed.table(name).is_some(), seen);
+            assert_eq!(!allowed.indexes(name).is_empty(), seen);
+            assert_eq!(allowed.statistics(name).is_some(), seen);
+        }
+        db.close().unwrap();
+        let _ = std::fs::remove_file(path.with_extension("rdb-wal"));
+        std::fs::remove_file(path).unwrap();
+    }
 }

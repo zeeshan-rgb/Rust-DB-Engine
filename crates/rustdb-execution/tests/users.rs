@@ -202,6 +202,13 @@ fn changes_hold_from_the_next_statement() {
     };
     assert_eq!(run(&mut ann, "SHOW GRANTS").unwrap(), grants);
     assert_eq!(run(&mut root, "SHOW GRANTS").unwrap(), grants);
+    run(&mut root, &format!("CREATE USER bob PASSWORD '{PASSWORD}'")).unwrap();
+    let nothing = StatementResult::Rows {
+        columns: vec!["user".into(), "table".into(), "rights".into()],
+        rows: vec![],
+    };
+    assert_eq!(run(&mut test.user("bob"), "SHOW GRANTS").unwrap(), nothing);
+    run(&mut root, "DROP USER bob").unwrap();
     run(&mut root, "REVOKE SELECT ON t FROM ann").unwrap();
     denied(&mut ann, count);
     run(&mut ann, "INSERT INTO t VALUES (50)").unwrap();

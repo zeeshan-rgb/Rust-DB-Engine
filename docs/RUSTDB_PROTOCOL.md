@@ -1,6 +1,8 @@
 # RustDB Network Protocol, Version 1
 
-What a client and `rustdb serve` send each other over TCP. The design and its reasons:
+What a client and `rustdb serve` send each other over TCP, or inside TLS 1.3 over TCP if
+the server has a certificate. Then the TLS handshake comes first, and a client that starts
+without it is told so in a Closing message, unencrypted. The design and its reasons:
 [phase9/SERVER_DESIGN.md](phase9/SERVER_DESIGN.md). The code: `crates/rustdb-protocol`.
 
 ## Bytes
@@ -50,7 +52,9 @@ Kinds of errors: 1 I/O, 2 corrupt, 3 invalid input, 4 locked, 5 not implemented,
 ## Conversation
 
 1. The client sends Hello. The server answers Welcome; or AskPassword, and after the
-   Password, Welcome or Failed; or Closing. Whoever sends anything else first is cut off
+   Password, Welcome or Failed; or Closing. It asks for a password if the database has
+   users, and answers Failed at once if a user is missing then, or given when there are
+   none. A client must not send a password unencrypted to another computer. Whoever sends anything else first is cut off
    without an answer.
 2. The client sends Execute. For each statement run, the server sends Columns, any number
    of Rows and EndOfRows; or Affected, Done or Plan; or Failed, after which the rest did

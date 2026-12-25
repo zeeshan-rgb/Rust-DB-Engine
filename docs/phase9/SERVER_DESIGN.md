@@ -251,5 +251,8 @@ As designed, with these additions and differences:
 only after tests were added. Two are accepted because another check covers them: the watch
 left behind after a call (each call sets its own) and the first of two loops in UPDATE.
 
+Since Phase 10 other computers can connect, under conditions:
+[../phase10/SECURITY_DESIGN.md](../phase10/SECURITY_DESIGN.md).
+
 Measurements: [BENCHMARKS.md](BENCHMARKS.md). The bytes:
 [RUSTDB_PROTOCOL.md](../RUSTDB_PROTOCOL.md).

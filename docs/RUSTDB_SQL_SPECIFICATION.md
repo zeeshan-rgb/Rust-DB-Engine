@@ -11,7 +11,8 @@ design ([phase4b/SUBQUERY_DESIGN.md](phase4b/SUBQUERY_DESIGN.md)), decisions app
 Phase 5 design ([phase5/INDEX_DESIGN.md](phase5/INDEX_DESIGN.md)), decisions approved
 2026-12-06; Phase 5 was approved 2026-12-22. ANALYZE, EXPLAIN ANALYZE and the choice of
 plans follow the Phase 8 design ([phase8/OPTIMIZER_DESIGN.md](phase8/OPTIMIZER_DESIGN.md)),
-decisions approved 2026-12-23.
+decisions approved 2026-12-23. Users and rights follow the Phase 10 design
+([phase10/SECURITY_DESIGN.md](phase10/SECURITY_DESIGN.md)), which waits for approval.
 
 ## Lexical rules
 
@@ -315,6 +316,7 @@ Types are checked before a statement runs:
 | Constraint | NOT NULL violated, duplicate PRIMARY KEY, duplicate key in a unique index |
 | InvalidInput | Unknown table or column, type error, overflow, division by zero, other misuse |
 | Corrupt | Damaged database file |
+| Denied | The user has no right to do this, or login failed (through a server only) |
 
 INSERT, UPDATE and DELETE compute and check every changed row before writing.
 
@@ -372,6 +374,32 @@ Design: [phase7/TRANSACTIONS_DESIGN.md](phase7/TRANSACTIONS_DESIGN.md).
 - A session that ends with a transaction open rolls it back; the shell does so at
   the end of its input and says `rolled back the open transaction` (D9).
 
+## Users and rights (Phase 10)
+
+```sql
+CREATE USER root PASSWORD 'at least 8 bytes' ADMIN;
+CREATE USER ann PASSWORD 'another one';
+GRANT SELECT, INSERT ON orders TO ann;   -- or ALL
+REVOKE INSERT ON orders FROM ann;
+ALTER USER ann PASSWORD 'a new one';
+DROP USER ann;
+SHOW USERS;
+SHOW GRANTS;
+```
+
+- They matter to clients of `rustdb serve`: once there is a user, everybody logs in, and
+  may do what was granted. `rustdb sql FILE` always may do everything.
+- The first user must be `ADMIN`. Administrators may do everything; nothing is granted to
+  them one by one. Only they change tables, indexes and users; anybody may change their own
+  password.
+- UPDATE and DELETE need SELECT on their table as well. Every table read in a subquery or
+  by `INSERT ... SELECT` needs SELECT.
+- Changes hold from the next statement of every session. A user dropped or given a new
+  password must log in again.
+- Dropping a table or a user drops the rights. The last administrator can only be dropped
+  as the last user, and not through a server.
+- These statements cannot run inside `BEGIN`. Their words are not reserved.
+
 ## CREATE DATABASE
 
 Each database is one file. `CREATE DATABASE company` creates `company.rdb` in the same
@@ -384,4 +412,4 @@ that file already exists. It does not switch to the new database; the shell comm
 Phase 4b, each designed and approved separately: GROUP BY and aggregates (above),
 joins (above), and subqueries (above). Phase 5: indexes and EXPLAIN (above). Phase 7:
 transactions (above). Phase 8: ANALYZE, EXPLAIN ANALYZE and choosing plans by cost
-(above).
+(above). Phase 10: users and rights (above).

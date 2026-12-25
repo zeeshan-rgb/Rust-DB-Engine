@@ -506,6 +506,8 @@ mod tests {
         // Ids are used again after a reopen, rights must not be.
         let ann = db.user("ann").unwrap().id;
         db.drop_table("u").unwrap();
+        db.close().unwrap();
+        let mut db = Database::open(&path).unwrap(); // Refuses rights on no table.
         db.drop_user("ann").unwrap();
         let err = db.drop_user("root").unwrap_err().to_string();
         assert!(err.contains("last administrator"), "{err}");

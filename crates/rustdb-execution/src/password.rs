@@ -58,6 +58,14 @@ mod tests {
         }
         assert!(!matches("correct horse", Some("not a hash")));
         assert!(!matches("the password of nobody", None));
+        // An unknown name takes as long as a wrong password.
+        let time = |hash| {
+            let start = std::time::Instant::now();
+            assert!(!matches("wrong password", hash));
+            start.elapsed()
+        };
+        let (known, unknown) = (time(Some(&a)), time(None));
+        assert!(unknown > known / 4, "{unknown:?}, {known:?}");
         for bad in ["", "seven77", &"x".repeat(1025)] {
             assert!(hash(bad).is_err());
         }

@@ -1,11 +1,11 @@
-# RustDB Storage Format, version 4
+# RustDB Storage Format, version 5
 
 Status: approved for Phase 2 (2026-12-04); completed by the Phase 2 audit (2026-12-04).
 Version 2 (Phase 5 step 2) adds index pages (§4, type 5) and index records in the
 catalog (§9.3). Version 3 (Phase 6) adds the write-ahead log (§10), the database id
 and checkpoint LSN in page 0 (§6), and replaces the Phase 2 write order (§8). Version 4
-(Phase 8 step 2) adds statistics records in the catalog (§9.3). Files of versions 1 to 3
-are converted by `rustdb upgrade` (§6). Design of version 3:
+(Phase 8 step 2) adds statistics records in the catalog (§9.3), version 5 (Phase 10) users
+and rights there. Files of versions 1 to 4 are converted by `rustdb upgrade` (§6). Design of version 3:
 [phase6/WAL_DESIGN.md](phase6/WAL_DESIGN.md).
 Implemented in `crates/rustdb-storage`; design notes in
 [phase2/STORAGE_ENGINE_DESIGN.md](phase2/STORAGE_ENGINE_DESIGN.md).
@@ -229,11 +229,12 @@ fewer stored columns than the schema reads the missing ones as NULL. Example:
 
 The catalog is a chain of Metadata pages with owner 0, starting at the header's
 `catalog root` (0 = no tables yet). Each record describes one table, from version 2
-also one index, and from version 4 also statistics (both below). A table record:
+also one index, from version 4 also statistics, and from version 5 also users and rights
+(all below). A table record:
 
 | field        | size                                              |
 |--------------|---------------------------------------------------|
-| table id     | u32, never 0, never reused                        |
+| table id     | u32, from 1 to FFFFFFFD                           |
 | first page   | u32                                               |
 | last page    | u32                                               |
 | reserved     | u32, zero                                         |
@@ -263,6 +264,16 @@ analyzed table has one table record, one record per column and one per index it 
 A record's size never changes, so `ANALYZE` replaces it in place. Loading rejects a record
 whose owner does not exist, that does not fit its table's columns, or that counts more
 than the table's rows. Dropping a table or index deletes its records.
+
+**Security records (version 5).** They start with `u32 FFFFFFFE`, then a kind:
+
+| kind u8 | then |
+|---|---|
+| 1, user | user id u32 (from the same counter as table ids), flags u8 (bit 0 administrator, others zero), name (u16 length + bytes), password hash (u16 length + bytes): Argon2id as text, `$argon2id$v=19$m=...,t=...,p=...$salt$hash` |
+| 2, right | user id u32, table id u32, rights u8 (bit 0 SELECT, 1 INSERT, 2 UPDATE, 3 DELETE, others zero; never 0) |
+
+There is at most one right record per user and table. Loading rejects one whose user or
+table does not exist, two users of one name, and users without any administrator.
 
 **Index records (version 2).** They start with `u32 0`, which no table id is:
 

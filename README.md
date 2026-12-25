@@ -31,7 +31,9 @@ each step really did ([design](docs/phase8/OPTIMIZER_DESIGN.md),
 [benchmark](docs/phase8/BENCHMARKS.md)). Phase 9, built and waiting for approval, adds a
 server: `rustdb serve` lets many programs use one database at once through
 `rustdb connect` ([design](docs/phase9/SERVER_DESIGN.md),
-[protocol](docs/RUSTDB_PROTOCOL.md), [benchmark](docs/phase9/BENCHMARKS.md)). The SQL supported is in
+[protocol](docs/RUSTDB_PROTOCOL.md), [benchmark](docs/phase9/BENCHMARKS.md)). Phase 10, also
+waiting for approval, adds users, rights per table, encrypted connections and an audit log
+([design](docs/phase10/SECURITY_DESIGN.md), [guide](docs/phase10/SECURITY_GUIDE.md)). The SQL supported is in
 [docs/RUSTDB_SQL_SPECIFICATION.md](docs/RUSTDB_SQL_SPECIFICATION.md).
 
 ## Build and test
@@ -42,7 +44,7 @@ server: `rustdb serve` lets many programs use one database at once through
     cargo run -p rustdb-cli -- create company.rdb
     cargo run -p rustdb-cli -- info company.rdb
     cargo run -p rustdb-cli -- check company.rdb
-    # files made before Phase 8 (format 1, 2 or 3): back up, then convert once
+    # files made before Phase 10 (format 1 to 4): back up, then convert once
     cargo run -p rustdb-cli -- upgrade old.rdb
 
     # a database with two tables, made through the Rust API
@@ -82,12 +84,13 @@ server: `rustdb serve` lets many programs use one database at once through
     crates/rustdb-index      B+Tree indexes
     crates/rustdb-sql        SQL lexer, syntax tree, parser
     crates/rustdb-transaction  Engine and connections: one writer, busy timeout, readers
-    crates/rustdb-execution  binder, expressions, planner, executor, Session
+    crates/rustdb-execution  binder, expressions, planner, executor, permissions, Session
+    crates/rustdb-protocol   network messages, encryption, the client
+    crates/rustdb-server     many clients on one database
     crates/rustdb-cli        the `rustdb` program and its SQL shell
     docs/                    architecture, requirements, file format, SQL, roadmap, test plan
 
-Other crates (protocol, server)
-are added in the phase that needs them; see docs/RUSTDB_DEVELOPMENT_ROADMAP.md.
+What comes next: docs/RUSTDB_DEVELOPMENT_ROADMAP.md.
 
 ## Conventions
 

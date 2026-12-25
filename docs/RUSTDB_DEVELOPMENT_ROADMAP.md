@@ -255,7 +255,7 @@ Design: [phase10/SECURITY_DESIGN.md](phase10/SECURITY_DESIGN.md).
 - [x] Step 1: users, rights and password hashes: records, file format 5, SQL
 - [x] Step 2: login over the network, rights checked for every statement
 - [x] Step 3: TLS, audit log, other computers
-- [ ] Step 4: attack tests, mutation check, docs
+- [x] Step 4: attack tests, mutation check, docs
 - [ ] Review of D1–D8 and phase approval (owner)
 
 ## First real milestone

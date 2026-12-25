@@ -133,3 +133,27 @@ RustDB does not make certificates; the guide shows the `openssl` command.
 2. Login over the network, rights checked for every statement
 3. TLS, audit log, other computers
 4. Attack tests, mutation check, docs
+
+## 10. As built
+
+As designed. Worth knowing:
+
+- **Logging in does not wait for a turn.** The first version did, so nobody could connect
+  while a long query ran; a test of Phase 9 found it. Logins now use a copy of the users as
+  of the last commit, and the first statement checks again.
+- **Tests:** 31 kinds of statements with 64 combinations of rights each; the same errors
+  for hidden and missing tables; every message but a password sent instead of one; a
+  listener between client and server, who finds neither password, SQL nor data, and who
+  flips a bit at 16 places without ever changing an answer; wrong certificates and names;
+  a password never sent unencrypted elsewhere.
+- **Not tested:** two real computers (all tests run on one), and the password question at
+  a real terminal.
+- **Mutation check:** 33 deliberate breaks of the security code. 32 make a test fail, five
+  of them only after tests were added. One is accepted: a file that says format 4 but holds
+  users is refused, and nothing tests that.
+- **Cost** (release build, i7-8565U, client and server on one computer, one run): logging in
+  takes about 90 ms, most of it the password hash, starting the program included. A lookup
+  took 0.36 to 0.39 ms and 50,000 rows 310 to 350 ms, with no visible difference between
+  plain and encrypted.
+- On Windows with the GNU toolchain, `.cargo/config.toml` selects the older of Windows' two
+  ways to get random numbers, because the newer one does not link there.

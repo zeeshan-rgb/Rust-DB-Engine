@@ -729,3 +729,30 @@ fn after_a_panic_every_session_is_refused_at_once() {
     let mut db = Database::open_in(&fs, Path::new("bank.rdb"), 64).unwrap();
     assert_eq!(total(&mut db).unwrap(), ACCOUNTS * START);
 }
+
+#[test]
+fn users_are_known_without_a_turn_as_of_the_last_commit() {
+    let engine = bank(&MemFs::new());
+    let mut a = engine.connect();
+    let names = || {
+        let users = engine.users();
+        ["root", "ann"].map(|name| users.get(name).is_ok())
+    };
+    a.write(|db| db.create_user("root", "hash", true)).unwrap();
+    assert_eq!(names(), [true, false]);
+    a.begin().unwrap();
+    a.write(|db| db.create_user("ann", "hash", false)).unwrap();
+    assert_eq!(names(), [true, false], "not committed yet");
+    a.rollback().unwrap();
+    assert_eq!(names(), [true, false]);
+    a.begin().unwrap();
+    a.write(|db| db.create_user("ann", "hash", false)).unwrap();
+    a.commit().unwrap();
+    assert_eq!(names(), [true, true]);
+    // While another session's statement runs.
+    a.read(|_| {
+        assert_eq!(names(), [true, true]);
+        Ok(())
+    })
+    .unwrap();
+}
