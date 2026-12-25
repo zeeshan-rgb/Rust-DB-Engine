@@ -223,3 +223,33 @@ Built in one go once the decisions are approved; each step tested, pushed and CI
 3. `rustdb-server` and `Client`: connections, sessions, timeouts, clean stop.
 4. `rustdb serve` and `rustdb connect`; all scripts through a server; Ctrl+C.
 5. Network model test, killed server, mutation check, benchmark, documentation.
+
+## 14. As built
+
+As designed, with these additions and differences:
+
+- **Turns** are handed from each statement to the one that has waited longest; nobody
+  races for a lock. A panic in a statement stops the engine: every session is refused at
+  once, and the server ends with an error. The next start recovers the last commit.
+- **Memory limit.** Not in the design, but needed for promise 5: `SELECT * FROM a CROSS
+  JOIN b` could fill the memory within the time limit. The rows a statement keeps (sorts,
+  the table a join holds, groups, the result) may take about 256 MB
+  (`--max-memory`). It is an estimate, per statement; answers waiting for slow clients
+  come on top.
+- **`Describe`** got two forms, for `.tables` and `.schema`, and the answer `Text`.
+- **Requests one at a time:** a client that sends a second request before the first is
+  answered is disconnected; otherwise requests could pile up without limit.
+- On Windows, closing a connection does not wake a thread that is reading from it, so
+  waiting reads look every 0.2 s whether they should end.
+- `ctrlc` stays at version 3.4: the Windows bindings of 3.5 cannot be built with the GNU
+  toolchain without extra tools.
+- A computer that vanishes from the network without closing its connections (only
+  possible once other computers may connect) keeps its places until something is sent to
+  it. Inside a transaction the idle limit ends it after 60 seconds.
+
+**Mutation check:** 28 deliberate breaks of the new code. 26 make a test fail, some
+only after tests were added. Two are accepted because another check covers them: the watch
+left behind after a call (each call sets its own) and the first of two loops in UPDATE.
+
+Measurements: [BENCHMARKS.md](BENCHMARKS.md). The bytes:
+[RUSTDB_PROTOCOL.md](../RUSTDB_PROTOCOL.md).

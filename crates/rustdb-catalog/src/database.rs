@@ -786,6 +786,41 @@ mod tests {
     }
 
     #[test]
+    fn every_call_that_goes_over_rows_can_be_stopped() {
+        let dir = TempDir::new();
+        let mut db = Database::create(dir.file("a.rdb")).unwrap();
+        // No index: nothing but the rows themselves to go over.
+        db.create_table("t", vec![Column::new("n", DataType::Integer)])
+            .unwrap();
+        let ids: Vec<RowId> = (0..100)
+            .map(|n| db.insert("t", vec![n.into()]).unwrap())
+            .collect();
+        let before = all_rows(&mut db, "t");
+        let mut stops = |what: &str, call: &mut dyn FnMut(&mut Database) -> Result<()>| {
+            db.set_watch(Watch::new(None, Some(std::time::Duration::ZERO)));
+            let result = call(&mut db);
+            assert!(
+                matches!(result, Err(Error::Stopped(_))),
+                "{what}: {result:?}"
+            );
+            db.set_watch(Watch::default());
+            assert_eq!(all_rows(&mut db, "t"), before, "{what}");
+        };
+        stops("insert", &mut |db| db.insert("t", vec![1.into()]).map(drop));
+        stops("update", &mut |db| {
+            db.update_rows("t", vec![(ids[0], vec![5.into()])])
+                .map(drop)
+        });
+        stops("delete", &mut |db| db.delete("t", ids[0]).map(drop));
+        stops("analyze", &mut |db| db.analyze(None).map(drop));
+        stops("create index", &mut |db| {
+            db.create_index("i", "t", &["n"], false)
+        });
+        stops("scan", &mut |db| db.scan("t")?.next(db).map(drop));
+        db.check_tables().unwrap();
+    }
+
+    #[test]
     fn invalid_rows_are_refused_and_change_nothing() {
         let dir = TempDir::new();
         let mut db = Database::create(dir.file("a.rdb")).unwrap();

@@ -184,9 +184,14 @@ fn a_statement_over_its_memory_limit_fails_and_others_do_not() {
         // A subquery run a thousand times, each keeping rows of its own.
         "SELECT COUNT(*) FROM t a WHERE a.id IN (SELECT MAX(b.id) FROM t b WHERE b.n = a.n GROUP BY b.id)",
         "UPDATE t SET n = n + 1",
+        // Every row is better than all before it.
+        "SELECT a.id * 1000 + b.id AS x FROM t a CROSS JOIN t b ORDER BY x DESC LIMIT 5",
     ] {
         run(&mut s, sql);
     }
+    // The table a join holds counts, though the result is one row.
+    s.set_max_memory(Some(20_000));
+    too_much(&mut s, "SELECT COUNT(*) FROM t a CROSS JOIN t b");
     s.check_tables().unwrap();
     s.close().unwrap();
 }

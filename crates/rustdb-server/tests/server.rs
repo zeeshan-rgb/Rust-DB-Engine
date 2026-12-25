@@ -392,10 +392,14 @@ fn a_client_that_does_not_read_is_cut_off() {
     let mut deaf = test.raw_let_in();
     // Far more than the network's buffers hold.
     let text = "x".repeat(1000);
-    let sql = format!("BEGIN; SELECT '{text}', a.id FROM big a CROSS JOIN big b WHERE b.id < 50");
+    let sql = format!(
+        "SELECT '{text}', a.id FROM big a CROSS JOIN big b WHERE b.id < 50; DELETE FROM big"
+    );
     write_message(&mut deaf, &Message::Execute(sql)).unwrap();
     test.until_logged("does not take its answers");
-    run(&mut other, "DELETE FROM big WHERE id = 1");
+    // The statement after the one it did not take did not run.
+    test.until("it is gone", || test.server().connections() == 1);
+    assert_eq!(number(&mut other, "SELECT COUNT(*) FROM big"), 1000);
 }
 
 #[test]

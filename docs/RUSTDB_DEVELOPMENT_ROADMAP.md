@@ -243,7 +243,7 @@ Design: [phase9/SERVER_DESIGN.md](phase9/SERVER_DESIGN.md).
 - [x] Step 2: protocol messages and limits
 - [x] Step 3: server and client
 - [x] Step 4: `rustdb serve`, `rustdb connect`, Ctrl+C
-- [ ] Step 5: network model test, killed server, mutation check, benchmark, docs
+- [x] Step 5: network model test, killed server, mutation check, benchmark, docs
 - [ ] Phase approval (owner)
 
 ## First real milestone

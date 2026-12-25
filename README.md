@@ -28,7 +28,10 @@ never wait ([design](docs/phase7/TRANSACTIONS_DESIGN.md),
 query optimizer: `ANALYZE` counts what is in the tables, the planner then takes the
 cheapest plan (scan or index, join method, join order), and `EXPLAIN ANALYZE` shows what
 each step really did ([design](docs/phase8/OPTIMIZER_DESIGN.md),
-[benchmark](docs/phase8/BENCHMARKS.md)). The SQL supported is in
+[benchmark](docs/phase8/BENCHMARKS.md)). Phase 9, built and waiting for approval, adds a
+server: `rustdb serve` lets many programs use one database at once through
+`rustdb connect` ([design](docs/phase9/SERVER_DESIGN.md),
+[protocol](docs/RUSTDB_PROTOCOL.md), [benchmark](docs/phase9/BENCHMARKS.md)). The SQL supported is in
 [docs/RUSTDB_SQL_SPECIFICATION.md](docs/RUSTDB_SQL_SPECIFICATION.md).
 
 ## Build and test
@@ -50,6 +53,10 @@ each step really did ([design](docs/phase8/OPTIMIZER_DESIGN.md),
     cargo run -p rustdb-cli -- sql shop.rdb
     # ... or a script piped in: stops at the first error, exit code 1 if one failed
     cargo run -p rustdb-cli -- sql shop.rdb < script.sql
+
+    # several programs at once: serve the file in one window, connect in others
+    cargo run -p rustdb-cli -- serve shop.rdb
+    cargo run -p rustdb-cli -- connect
 
     rustdb> CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER);
     created table people
