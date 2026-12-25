@@ -1,6 +1,7 @@
 # Phase 11 — Backup and Administration: Design Note
 
-Status: **proposed** 2026-12-26. Nothing is built. Decisions D1 to D9 (§2) wait for the owner.
+Status: decisions D1 to D9 (§2) **approved** by the owner on 2026-12-26, as recommended.
+Built; the phase waits for approval. What differs from the design: §9.
 
 ## 1. Goal and promises
 
@@ -134,3 +135,44 @@ so. `BACKUP`, `STOP SESSION` and their results go to the audit log.
 3. `dump` and `compact`
 4. `SHOW STATUS`, `SHOW SESSIONS`, `STOP SESSION`
 5. Crash tests, mutation check, benchmark, guide (backup plan, start with the computer), docs
+
+## 9. As built
+
+As designed, except:
+
+- **Dump** writes CREATE INDEX before the rows, not after: making the index of a big table
+  at once can change more pages than one transaction may. It can write the script to a file
+  itself, because PowerShell's `>` changes the encoding. It ends with ANALYZE for the tables
+  that had statistics.
+- **Compact** makes indexes after the rows, which is faster and packs them tighter. That
+  takes memory for the rows of the largest table.
+- `BACKUP TO` refuses names of the form that automatic backups have, since those may be
+  deleted.
+- Two backups at once: the second is refused ("another backup is running").
+- `restore` also takes files of formats 3 and 4, and says that they need `rustdb upgrade`.
+- `SHOW STATUS`, `SHOW SESSIONS` and `STOP SESSION` do not wait for a turn, so they work
+  behind a statement that takes hours. The figures are those after the last statement.
+- The help text of `rustdb upgrade` names the current format.
+
+**A backup writes pages without the buffer pool**, straight into the new file
+(`CopyFile` in rustdb-storage). They are unchanged pages of the last commit, with their
+checksums; the database itself is still changed through the buffer pool only.
+
+**Limits.** While `compact` swaps the files, for a moment nobody holds the lock: on Linux
+another program opening the database in exactly that moment would go on with the old file.
+That is why nobody may use it. `restore` cannot read a backup on write-protected storage.
+
+**Tests:** backups while four clients move money; copying with changes, new and freed pages
+between any two turns, and with a transaction open; a failure at every single write of
+backup and compact, on the simulated disk, with four kinds of crash for compact and three
+for backup; every SQL script of the test suite dumped, rebuilt, compacted and compared.
+
+**Not tested:** starting with the computer (systemd, Task Scheduler), a disk that is really
+full, and files larger than 109 MB.
+
+**Mutation check:** 37 deliberate breaks of the new code. 35 make a test fail, three of them
+only after tests were added. Two are accepted, because another check behind them does the
+same work: looking for an existing target at the start as well as at the end, and comparing
+all rows after `compact` as well as checking the file.
+
+Measurements: [BENCHMARKS.md](BENCHMARKS.md). For users: [ADMIN_GUIDE.md](ADMIN_GUIDE.md).

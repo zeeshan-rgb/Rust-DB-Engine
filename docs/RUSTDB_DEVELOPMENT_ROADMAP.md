@@ -272,7 +272,7 @@ Design: [phase11/BACKUP_DESIGN.md](phase11/BACKUP_DESIGN.md).
 - [x] Step 2: `BACKUP` on a server, automatic backups
 - [x] Step 3: `dump` and `compact`
 - [x] Step 4: `SHOW STATUS`, `SHOW SESSIONS`, `STOP SESSION`
-- [ ] Step 5: crash tests, mutation check, benchmark, guide, docs
+- [x] Step 5: crash tests, mutation check, benchmark, guide, docs
 - [ ] Phase approval (owner)
 
 ## First real milestone

@@ -182,7 +182,7 @@ impl Page {
     }
 
     /// Stores the checksum and returns the bytes to write to disk.
-    pub fn seal(&mut self) -> &[u8; PAGE_SIZE] {
+    pub(crate) fn seal(&mut self) -> &[u8; PAGE_SIZE] {
         let checksum = compute_checksum(&self.bytes);
         put_u32(&mut self.bytes[..], OFFSET_CHECKSUM, checksum);
         &self.bytes

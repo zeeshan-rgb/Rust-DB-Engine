@@ -400,6 +400,30 @@ SHOW GRANTS;
   as the last user, and not through a server.
 - These statements cannot run inside `BEGIN`. Their words are not reserved.
 
+## Administration (Phase 11)
+
+```sql
+BACKUP;
+BACKUP TO 'name';
+SHOW STATUS;
+SHOW SESSIONS;
+STOP SESSION 12;
+```
+
+- For administrators, or for everybody if the database has no users. All but `SHOW STATUS`
+  work on a server only. Their words are not reserved.
+- `BACKUP` copies the database, as one commit leaves it, to a new file in the server's
+  backup folder, and checks it. Without a name it is called
+  `<database>-<date>-<time>.rdb`, in UTC. Names have up to 100 letters, digits, `-`, `_`
+  and `.`. It is refused inside `BEGIN`, and while another backup runs. The statement time
+  limit does not hold for it.
+- `SHOW STATUS` gives names and values, `SHOW SESSIONS` a row for each session: its number,
+  user, address, seconds connected, whether a transaction is open, and how many seconds the
+  running request has taken (NULL: none runs). Never its SQL.
+- `STOP SESSION` stops the session's statement, rolls back its open transaction and ends
+  the connection. A COMMIT that is running is finished first.
+- See the [guide](phase11/ADMIN_GUIDE.md).
+
 ## CREATE DATABASE
 
 Each database is one file. `CREATE DATABASE company` creates `company.rdb` in the same
@@ -412,4 +436,5 @@ that file already exists. It does not switch to the new database; the shell comm
 Phase 4b, each designed and approved separately: GROUP BY and aggregates (above),
 joins (above), and subqueries (above). Phase 5: indexes and EXPLAIN (above). Phase 7:
 transactions (above). Phase 8: ANALYZE, EXPLAIN ANALYZE and choosing plans by cost
-(above). Phase 10: users and rights (above).
+(above). Phase 10: users and rights (above). Phase 11:
+administration (above).

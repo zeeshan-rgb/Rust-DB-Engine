@@ -319,6 +319,7 @@ dependencies = [
  "rustdb-common",
  "rustdb-execution",
  "rustdb-protocol",
+ "rustdb-storage",
 ]
 
 [[package]]

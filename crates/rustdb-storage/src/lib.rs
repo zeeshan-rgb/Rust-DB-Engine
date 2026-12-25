@@ -8,9 +8,11 @@
 //! - [`DiskManager`]: the database file and page I/O
 //! - [`wal`]: the write-ahead log (Phase 6)
 //! - [`BufferPool`]: page cache, transactions, recovery and checkpoints
+//! - [`CopyFile`]: the file of a backup (Phase 11)
 
 pub mod buffer;
 pub mod bytes;
+pub mod copy;
 pub mod crc32;
 pub mod disk;
 pub mod fs;
@@ -27,6 +29,7 @@ pub use buffer::{
     BufferPool, BufferStats, CopyInProgress, LogReport, CHECKPOINT_LOG_BYTES,
     DEFAULT_MAX_TRANSACTION_PAGES,
 };
+pub use copy::CopyFile;
 pub use disk::{DiskManager, StorageReport};
 pub use fs::{Crash, FileIo, FileSystem, MemFs, OpenMode, OsFs};
 pub use header::DatabaseHeader;

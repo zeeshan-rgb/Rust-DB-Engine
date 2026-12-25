@@ -36,7 +36,7 @@ reorder writes that were never forced to disk. §2 lists where that happens.
 
 **Not in Phase 6:** `BEGIN`, `COMMIT` and `ROLLBACK` across several statements, and
 more than one session at a time (Phase 7, D1). Fast recovery for huge logs, log
-archiving and point-in-time restore (Phase 11).
+archiving and point-in-time restore (Phase 14; Phase 11 decision D5).
 
 ## 2. What can go wrong today (verified in the code)
 

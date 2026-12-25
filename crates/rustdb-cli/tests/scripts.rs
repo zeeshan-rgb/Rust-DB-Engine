@@ -118,7 +118,11 @@ fn a_dump_keeps_odd_values() {
             .unwrap();
     }
     db.create_index("t_s", "t", &["b", "n"], false).unwrap();
+    db.analyze(None).unwrap();
     db.close().unwrap();
+    let text = dump(&file);
+    assert!(text.contains("\nCREATE INDEX t_s ON t (b, n);\n"), "{text}");
+    assert!(text.ends_with("\nANALYZE t;\n"), "{text}");
     same_after_dump_and_compact(&file, "odd");
     let mut db = Database::open(&file).unwrap();
     let mut scan = db.scan("t").unwrap();

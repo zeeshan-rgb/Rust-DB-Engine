@@ -10,9 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use rustdb_common::{Error, Result, StopSignal, Watch, PAGE_SIZE};
-use rustdb_storage::{
-    header::new_database_id, wal_path, FileIo, FileSystem, OpenMode, Page, PageId,
-};
+use rustdb_storage::{header::new_database_id, wal_path, CopyFile, FileSystem, PageId};
 
 use crate::database::{Database, TablesReport, DEFAULT_CACHE_PAGES};
 
@@ -79,7 +77,7 @@ pub fn copy_database(
     refuse_existing(fs, target)?;
     let partial = with_ending(target, "partial");
     // One left by a crash is written over.
-    let file = fs.open(&partial, OpenMode::CreateOrTruncate)?;
+    let file = CopyFile::create(fs, &partial)?;
     let result = write_copy(file, stop, turn).and_then(|copied_again| {
         let report = check_copy(fs, &partial, stop)?;
         // Somebody may have made one meanwhile.
@@ -114,7 +112,7 @@ pub fn copy_file(fs: &dyn FileSystem, from: &Path, to: &Path) -> Result<BackupRe
 
 /// Returns how many pages were read again.
 fn write_copy(
-    mut file: Box<dyn FileIo>,
+    mut file: CopyFile,
     stop: &StopSignal,
     mut turn: impl FnMut(&mut dyn FnMut(&mut Database) -> Result<()>) -> Result<()>,
 ) -> Result<u64> {
@@ -137,7 +135,7 @@ fn write_copy(
                 Ok(())
             })?;
             for mut page in pages.drain(..) {
-                write(file.as_mut(), &mut page)?;
+                file.write(&mut page)?;
             }
         }
         // With few pages left, the last turn is as short as any other.
@@ -153,18 +151,12 @@ fn write_copy(
         let left = copy.take_changed();
         again += left.len() as u64;
         for page in left {
-            write(file.as_mut(), &mut db.pool.copy_page(page)?)?;
+            file.write(&mut db.pool.copy_page(page)?)?;
         }
-        write(file.as_mut(), &mut db.pool.copy_header(id)?)
+        file.write(&mut db.pool.copy_header(id)?)
     })?;
-    file.sync()?;
+    file.finish()?;
     Ok(again)
-}
-
-fn write(file: &mut dyn FileIo, page: &mut Page) -> Result<()> {
-    let offset = u64::from(page.id().0) * PAGE_SIZE as u64;
-    file.write_all_at(offset, page.seal())?;
-    Ok(())
 }
 
 /// Reads all of a new copy, as `rustdb check` does.
@@ -320,6 +312,19 @@ mod tests {
         fs.write("d.rdb.partial", vec![7; 1_000_000]);
         make("d.rdb").unwrap();
         assert_eq!(fs.read("d.rdb").unwrap().len(), before.unwrap().len());
+
+        // Stopped in the middle, it does not copy the rest first.
+        let mut big = filled(&MemFs::new(), 8_000);
+        let (stop, mut turns) = (StopSignal::new(), 0);
+        let err = copy_database(&fs, Path::new("e.rdb"), &stop, |f| {
+            turns += 1;
+            if turns == 2 {
+                stop.stop();
+            }
+            f(&mut big)
+        });
+        assert!(matches!(err, Err(Error::Stopped(_))), "{err:?}");
+        assert_eq!(turns, 2);
 
         let stop = StopSignal::new();
         stop.stop();

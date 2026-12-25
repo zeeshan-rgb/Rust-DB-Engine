@@ -100,7 +100,7 @@ Offsets are file offsets (the content offset is the file offset minus 24).
 |--------|------|------|-------|------|
 | 0–23 | 24 | — | page header | Type 1 (Header), page number 0. |
 | 24 | 8 | bytes | magic | `52 55 53 54 44 42 00 00` (`"RUSTDB\0\0"`). |
-| 32 | 4 | u32 | format version | `4`. A version `1`, `2` or `3` file is refused by a normal open, with a hint to run `rustdb upgrade FILE`, and nothing is written to it. The upgrade builds the PRIMARY KEY indexes (from version 1), writes every page, creates the log with a new database id, and writes `4` here last. From version 3 it replays the log if needed and changes only this number, in a logged transaction, so that upgrade is crash safe. The read-only tools (`info`, `check`, `tables`) open older versions without changing them. Other versions are rejected as damage. |
+| 32 | 4 | u32 | format version | `5`. A version `1` to `4` file is refused by a normal open, with a hint to run `rustdb upgrade FILE`, and nothing is written to it. The upgrade builds the PRIMARY KEY indexes (from version 1), writes every page, creates the log with a new database id, and writes `5` here last. From versions 3 and 4 it replays the log if needed and changes only this number, in a logged transaction, so that upgrade is crash safe. The read-only tools (`info`, `check`, `tables`) open older versions without changing them. Other versions are rejected as damage. |
 | 36 | 4 | u32 | page size | Must be `4096`. |
 | 40 | 4 | u32 | page count | Pages in the file, including page 0. At least 1. |
 | 44 | 4 | u32 | first free page | Head of the free list; 0 = empty. Must be < page count. |
@@ -395,5 +395,10 @@ A copy of a cleanly closed database needs only the data file: a missing log is
 created empty on the next open. If the lost log held committed transactions, their
 changes that were only in the log are gone without a trace; pages that had already
 reached the data file are newer than the new log, and reading them is reported as
-damage (§5). Copy both files while the database is open.
+damage (§5). Copying the files of an open database by hand does not give a sound copy: use
+a backup.
+
+**Backups (Phase 11)** are ordinary files of this format, complete without a log: page 0 has
+a database id of its own and, as checkpoint LSN, the last LSN of the original when the copy
+was finished. The log of the original is refused next to a backup, by its id (§10).
 

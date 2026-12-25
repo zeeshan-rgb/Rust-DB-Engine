@@ -106,7 +106,7 @@ page writes fail after N writes, optionally leaving half a page (a torn write).
   others not. Phase 3 structures that span pages are exposed to this until Phase 6.
 - No power-loss safety: only `flush`, `close` and `create` call fsync.
 - Page 0 has a single copy; damage inside its first sector cannot be repaired.
-- Orphaned free pages are reported but not reclaimed (repair command planned for Phase 11).
+- Orphaned free pages are reported but not reclaimed (`rustdb compact` leaves them out since Phase 11).
 - Single-threaded: one `BufferPool` per file, used from one thread.
 
 See [PHASE6_RECOVERY_COMPATIBILITY.md](PHASE6_RECOVERY_COMPATIBILITY.md) for how Phase 6

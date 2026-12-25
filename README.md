@@ -34,7 +34,11 @@ server: `rustdb serve` lets many programs use one database at once through
 `rustdb connect` ([design](docs/phase9/SERVER_DESIGN.md),
 [protocol](docs/RUSTDB_PROTOCOL.md), [benchmark](docs/phase9/BENCHMARKS.md)). Phase 10
 adds users, rights per table, encrypted connections and an audit log
-([design](docs/phase10/SECURITY_DESIGN.md), [guide](docs/phase10/SECURITY_GUIDE.md)). The SQL supported is in
+([design](docs/phase10/SECURITY_DESIGN.md), [guide](docs/phase10/SECURITY_GUIDE.md)). Phase 11,
+built and waiting for approval, adds backups while clients work, restore, dump, compact and
+statements for administrators ([design](docs/phase11/BACKUP_DESIGN.md),
+[guide](docs/phase11/ADMIN_GUIDE.md), [benchmark](docs/phase11/BENCHMARKS.md)). The SQL
+supported is in
 [docs/RUSTDB_SQL_SPECIFICATION.md](docs/RUSTDB_SQL_SPECIFICATION.md).
 
 ## Build and test
@@ -56,6 +60,9 @@ adds users, rights per table, encrypted connections and an audit log
     cargo run -p rustdb-cli -- sql shop.rdb
     # ... or a script piped in: stops at the first error, exit code 1 if one failed
     cargo run -p rustdb-cli -- sql shop.rdb < script.sql
+
+    # a checked copy, also of a database that is served (see the guide)
+    cargo run -p rustdb-cli -- backup shop.rdb shop-backup.rdb
 
     # several programs at once: serve the file in one window, connect in others
     cargo run -p rustdb-cli -- serve shop.rdb
