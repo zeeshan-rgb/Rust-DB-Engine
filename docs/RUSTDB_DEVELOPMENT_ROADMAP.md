@@ -16,7 +16,7 @@ documentation, approval. A phase starts only after the previous one is approved.
 | 8     | Query optimization                   | 2 (v0.2)  | Done        |
 | 9     | Server and networking                | 3         | Done        |
 | 10    | Security                             | 3         | Done        |
-| 11    | Backup and administration            | 3         | Not started |
+| 11    | Backup and administration            | 3         | In progress |
 | 12    | CLI, Studio, SDKs                    | 3 (v1.0)  | Not started |
 | 13    | Advanced data and AI                 | 4         | Not started |
 | 14    | Production hardening, replication    | 4 (v2.0)  | Not started |
@@ -261,6 +261,19 @@ Design: [phase10/SECURITY_DESIGN.md](phase10/SECURITY_DESIGN.md).
 - [x] D1–D8 and phase approved (owner), 2026-12-26 (built in 2c95e98 and earlier steps)
 
 Phase 10 complete on 2026-12-26.
+
+## Phase 11 checklist
+
+Design: [phase11/BACKUP_DESIGN.md](phase11/BACKUP_DESIGN.md).
+
+- [x] Design note written
+- [ ] Decisions D1–D9 approved (owner)
+- [ ] Step 1: copying a running database, `rustdb backup` and `restore`
+- [ ] Step 2: `BACKUP` on a server, automatic backups
+- [ ] Step 3: `dump` and `compact`
+- [ ] Step 4: `SHOW STATUS`, `SHOW SESSIONS`, `STOP SESSION`
+- [ ] Step 5: crash tests, mutation check, benchmark, guide, docs
+- [ ] Phase approval (owner)
 
 ## First real milestone
 
