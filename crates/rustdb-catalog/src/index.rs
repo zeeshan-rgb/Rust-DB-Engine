@@ -374,6 +374,7 @@ impl Database {
         let rows = self.read_rows(info)?;
         let mut keyed = Vec::with_capacity(rows.len());
         for (rid, row) in &rows {
+            self.watch.check()?;
             let key = key_of(index, row);
             check_key_size(&key, &format!("index {} (row {rid})", index.name)).map_err(|e| {
                 Error::InvalidInput(format!("cannot {doing} index {}: {e}", index.name))
@@ -403,10 +404,12 @@ impl Database {
     fn read_rows(&mut self, info: &TableInfo) -> Result<Vec<(RowId, Row)>> {
         let types = info.schema.column_types();
         let mut rows = Vec::new();
+        let watch = &mut self.watch;
         Chain::table(info.schema.id).for_each_record(
             &mut self.pool,
             info.first_page,
             |rid, rec| {
+                watch.check()?;
                 rows.push((rid, decode_row(rec, &types)?));
                 Ok(true)
             },
@@ -667,6 +670,7 @@ impl IndexScan {
 
     /// The next row, or `None` when the scan is finished.
     pub fn next(&mut self, db: &mut Database) -> Result<Option<(RowId, Row)>> {
+        db.watch.check()?;
         let types = match (db.catalog.get(&self.table), db.catalog.index(&self.index)) {
             (Ok(t), Ok(i)) if t.schema.id == self.table_id && i.id == self.index_id => {
                 t.schema.column_types()

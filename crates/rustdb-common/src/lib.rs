@@ -2,8 +2,10 @@
 
 pub mod error;
 pub mod log;
+pub mod stop;
 
 pub use error::{Error, Result};
+pub use stop::{StopSignal, Watch};
 
 /// Size of every database page in bytes (see docs/RUSTDB_STORAGE_FORMAT.md).
 pub const PAGE_SIZE: usize = 4096;

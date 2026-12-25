@@ -1,6 +1,7 @@
 # Phase 9 — Server and Networking: Design Note
 
-Status: **draft**, waiting for the owner's decisions in §12.
+Status: **approved** by the owner on 2026-12-25: built as recommended in §12, together with
+Phase 10.
 
 Until now one program opens a database file and has it to itself: the operating-system
 lock keeps every other program out. Phase 9 adds a server. It opens the file, and any

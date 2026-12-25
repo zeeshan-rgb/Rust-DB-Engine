@@ -14,14 +14,19 @@
 //! a.commit()?;                              // B's next statement sees A's changes
 //! ```
 //!
-//! - **The engine lock**: one [`Connection::read`] or [`Connection::write`] call (one
-//!   statement) runs at a time (decision D3), so each sees one committed state from
-//!   start to end, and the storage code stays single-threaded.
+//! - **Turns**: one [`Connection::read`] or [`Connection::write`] call (one statement)
+//!   runs at a time (decision D3), so each sees one committed state from start to end,
+//!   and the storage code stays single-threaded. Turns are given in the order they were
+//!   asked for (Phase 9 design note §6), so no session is passed over, however busy the
+//!   others are.
 //! - **The writer token**: held by at most one connection, from [`Connection::begin`]
 //!   to [`Connection::commit`] or [`Connection::rollback`] (decision D2), or for one
 //!   `write` call outside a transaction. Others wait for it, first come first served,
-//!   up to their busy timeout (decision D5), then get [`Error::Busy`]. Waiting happens
-//!   outside the engine lock, so the writer keeps working.
+//!   up to their busy timeout (decision D5), then get [`Error::Busy`]. Waiting for
+//!   it takes no turn, so the writer keeps working.
+//! - **Stopping**: a connection's statements, running or waiting, end with
+//!   [`Error::Stopped`] when its [`StopSignal`] is set or its time limit is over. COMMIT
+//!   and ROLLBACK are never stopped.
 //! - **Reading** without the token uses the database's committed view: no staged page
 //!   and no uncommitted catalog change is ever seen (no dirty reads).
 //! - A connection dropped with its transaction open rolls it back.
@@ -30,14 +35,18 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
 use rustdb_catalog::Database;
-use rustdb_common::{Error, Result};
+use rustdb_common::{Error, Result, StopSignal, Watch};
 
 /// How long a connection waits for the writer token by default (decision D5).
 pub const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How often a waiting statement looks at its stop signal.
+const STOP_CHECK: Duration = Duration::from_millis(50);
 
 /// One open database, shared by every [`Connection`] made from it. Cloning gives
 /// another handle to the same database.
@@ -48,19 +57,51 @@ pub struct Engine {
 
 struct Shared {
     path: PathBuf,
-    state: Mutex<State>,
-    /// Signalled whenever the writer token is given back or a waiter leaves.
-    token_free: Condvar,
+    queues: Mutex<Queues>,
+    /// `None` after [`Engine::close`]. Only locked by the statement whose turn it is,
+    /// so locking it never waits.
+    db: Mutex<Option<Database>>,
 }
 
-struct State {
-    /// `None` after [`Engine::close`].
-    db: Option<Database>,
-    /// The connection holding the writer token.
-    writer: Option<u64>,
-    /// Connections waiting for the token, in the order they asked.
-    queue: VecDeque<u64>,
+/// Who may do what, and who waits for it.
+#[derive(Default)]
+struct Queues {
     next_id: u64,
+    /// The turn to run a statement.
+    turn: Queue,
+    /// The writer token, held by a connection.
+    writer: Queue,
+    /// A statement panicked, so the database may be half changed in memory.
+    stopped: bool,
+}
+
+/// Something one can have at a time, handed from each holder to the one who has waited
+/// longest. If it is free, nobody waits.
+#[derive(Default)]
+struct Queue {
+    holder: Option<u64>,
+    waiting: VecDeque<(u64, Thread)>,
+}
+
+impl Queue {
+    /// Gives it to `id` if it is free; otherwise puts `id` (this thread) in line.
+    fn ask(&mut self, id: u64) -> bool {
+        if self.holder.is_none() {
+            self.holder = Some(id);
+            return true;
+        }
+        self.waiting.push_back((id, thread::current()));
+        false
+    }
+
+    /// Hands it to the next in line.
+    fn release(&mut self) {
+        let next = self.waiting.pop_front();
+        self.holder = next.as_ref().map(|(id, _)| *id);
+        if let Some((_, thread)) = next {
+            thread.unpark();
+        }
+    }
 }
 
 impl Engine {
@@ -80,13 +121,8 @@ impl Engine {
         Engine {
             shared: Arc::new(Shared {
                 path: path.to_path_buf(),
-                state: Mutex::new(State {
-                    db: Some(db),
-                    writer: None,
-                    queue: VecDeque::new(),
-                    next_id: 1,
-                }),
-                token_free: Condvar::new(),
+                queues: Mutex::default(),
+                db: Mutex::new(Some(db)),
             }),
         }
     }
@@ -98,21 +134,20 @@ impl Engine {
 
     /// A new session on this database, with the default busy timeout.
     pub fn connect(&self) -> Connection {
-        let id = match self.shared.lock() {
-            Ok(mut state) => {
-                let id = state.next_id;
-                state.next_id += 1;
-                id
-            }
-            // A poisoned engine refuses every call of the connection anyway.
-            Err(_) => 0,
-        };
         Connection {
             shared: Arc::clone(&self.shared),
-            id,
+            id: self.shared.queues().new_id(),
             busy_timeout: DEFAULT_BUSY_TIMEOUT,
+            stop: None,
+            time_limit: None,
             in_transaction: false,
         }
+    }
+
+    /// Whether a statement panicked. Every call fails from then on; opening the file
+    /// again recovers the last commit.
+    pub fn is_stopped(&self) -> bool {
+        self.shared.queues().stopped
     }
 
     /// Closes the database, writing everything to its file, if this is the last
@@ -122,8 +157,7 @@ impl Engine {
         let Ok(shared) = Arc::try_unwrap(self.shared) else {
             return Ok(());
         };
-        let state = shared.state.into_inner().map_err(|_| stopped_error())?;
-        match state.db {
+        match shared.db.into_inner().map_err(|_| stopped_error())? {
             Some(db) => db.close(),
             None => Ok(()),
         }
@@ -136,6 +170,8 @@ pub struct Connection {
     shared: Arc<Shared>,
     id: u64,
     busy_timeout: Duration,
+    stop: Option<StopSignal>,
+    time_limit: Option<Duration>,
     /// A transaction opened with [`Connection::begin`] is open (this connection then
     /// holds the writer token).
     in_transaction: bool,
@@ -149,6 +185,16 @@ impl Connection {
 
     pub fn busy_timeout(&self) -> Duration {
         self.busy_timeout
+    }
+
+    /// The signal that stops this connection's calls from now on.
+    pub fn set_stop_signal(&mut self, signal: StopSignal) {
+        self.stop = Some(signal);
+    }
+
+    /// The longest one call may run, once it has its turn; `None` for no limit.
+    pub fn set_time_limit(&mut self, limit: Option<Duration>) {
+        self.time_limit = limit;
     }
 
     /// Whether this connection has a transaction open (`BEGIN` without `COMMIT`).
@@ -169,71 +215,63 @@ impl Connection {
                 "a transaction is already open: COMMIT or ROLLBACK it first".into(),
             ));
         }
-        let mut state = self.shared.acquire(self.id, self.busy_timeout)?;
-        match state.database().and_then(Database::begin) {
-            Ok(()) => {
-                self.in_transaction = true;
-                Ok(())
-            }
-            Err(e) => {
-                self.shared.release(&mut state);
-                Err(e)
-            }
-        }
+        let token = self.token()?;
+        self.shared.turn(self.stop.as_ref())?.database()?.begin()?;
+        // Kept until the transaction ends.
+        std::mem::forget(token);
+        self.in_transaction = true;
+        Ok(())
     }
 
     /// Commits the open transaction and gives the writer token back. If the commit
     /// fails, the transaction is gone (as in Phase 6) and the token is given back too.
     pub fn commit(&mut self) -> Result<()> {
-        if !self.in_transaction {
-            return Err(Error::InvalidInput("no transaction is open".into()));
-        }
-        let mut state = self.shared.lock()?;
-        self.in_transaction = false;
-        let result = state.database().and_then(Database::commit);
-        self.shared.release(&mut state);
-        result
+        self.end(Database::commit)
     }
 
     /// Drops the open transaction's changes and gives the writer token back.
     pub fn rollback(&mut self) -> Result<()> {
+        self.end(|db| {
+            db.rollback();
+            Ok(())
+        })
+    }
+
+    fn end(&mut self, f: impl FnOnce(&mut Database) -> Result<()>) -> Result<()> {
         if !self.in_transaction {
             return Err(Error::InvalidInput("no transaction is open".into()));
         }
-        let mut state = self.shared.lock()?;
         self.in_transaction = false;
-        if let Ok(db) = state.database() {
-            db.rollback();
-        }
-        self.shared.release(&mut state);
-        Ok(())
+        let _token = Token(&self.shared);
+        // Never stopped half way: no signal, no time limit.
+        let mut turn = self.shared.turn(None)?;
+        turn.database().and_then(f)
     }
 
     /// Runs `f`, which only reads. Inside this connection's transaction it sees that
     /// transaction's changes; otherwise it sees the last commit, without waiting for
     /// a writer, and any change it tries is refused.
     pub fn read<R>(&mut self, f: impl FnOnce(&mut Database) -> Result<R>) -> Result<R> {
-        let mut state = self.shared.lock()?;
-        let db = state.database()?;
-        if self.in_transaction {
-            f(db)
-        } else {
-            db.read_committed(f)
-        }
+        let in_transaction = self.in_transaction;
+        self.run(|db| {
+            if in_transaction {
+                f(db)
+            } else {
+                db.read_committed(f)
+            }
+        })
     }
 
     /// Runs `f`, which may change the database, as one statement: inside this
     /// connection's transaction (a failure undoes only `f`'s changes), or as a
     /// transaction of its own after waiting for the writer token.
     pub fn write<R>(&mut self, f: impl FnOnce(&mut Database) -> Result<R>) -> Result<R> {
-        if self.in_transaction {
-            let mut state = self.shared.lock()?;
-            return state.database()?.atomic(f);
-        }
-        let mut state = self.shared.acquire(self.id, self.busy_timeout)?;
-        let result = state.database().and_then(|db| db.atomic(f));
-        self.shared.release(&mut state);
-        result
+        let _token = if self.in_transaction {
+            None
+        } else {
+            Some(self.token()?)
+        };
+        self.run(|db| db.atomic(f))
     }
 
     /// Runs `f` with the whole database to itself: holds the writer token with no
@@ -245,10 +283,34 @@ impl Connection {
                 "not possible while a transaction is open: COMMIT or ROLLBACK first".into(),
             ));
         }
-        let mut state = self.shared.acquire(self.id, self.busy_timeout)?;
-        let result = state.database().and_then(f);
-        self.shared.release(&mut state);
+        let _token = self.token()?;
+        self.run(f)
+    }
+
+    /// Waits for this connection's turn, then runs `f`, which stops when the signal is
+    /// set or the time is up.
+    fn run<R>(&self, f: impl FnOnce(&mut Database) -> Result<R>) -> Result<R> {
+        let mut turn = self.shared.turn(self.stop.as_ref())?;
+        let db = turn.database()?;
+        db.set_watch(Watch::new(self.stop.clone(), self.time_limit));
+        let result = f(db);
+        db.set_watch(Watch::default());
         result
+    }
+
+    /// Waits for the writer token, up to the busy timeout.
+    fn token(&self) -> Result<Token<'_>> {
+        // A timeout too long to add to the clock means: wait as long as it takes.
+        let deadline = Instant::now().checked_add(self.busy_timeout);
+        let queue: Which = |queues| &mut queues.writer;
+        let stop = self.stop.as_ref();
+        if !self.shared.wait(queue, self.id, deadline, stop)? {
+            return Err(Error::Busy(format!(
+                "another session has an open transaction (waited {} ms)",
+                self.busy_timeout.as_millis()
+            )));
+        }
+        Ok(Token(&self.shared))
     }
 }
 
@@ -261,57 +323,125 @@ impl Drop for Connection {
     }
 }
 
-impl Shared {
-    /// Waits for the writer token, first come first served, up to the busy timeout.
-    /// Returns with the engine lock held.
-    fn acquire(&self, id: u64, timeout: Duration) -> Result<MutexGuard<'_, State>> {
-        // A timeout too long to add to the clock means: wait as long as it takes.
-        let deadline = Instant::now().checked_add(timeout);
-        let mut state = self.lock()?;
-        state.database()?;
-        state.queue.push_back(id);
-        loop {
-            if state.writer.is_none() && state.queue.front() == Some(&id) {
-                state.queue.pop_front();
-                state.writer = Some(id);
-                return Ok(state);
-            }
-            let now = Instant::now();
-            if deadline.is_some_and(|d| now >= d) {
-                state.queue.retain(|&waiting| waiting != id);
-                // The next waiter may now be first in line.
-                self.token_free.notify_all();
-                return Err(Error::Busy(format!(
-                    "another session has an open transaction (waited {} ms)",
-                    timeout.as_millis()
-                )));
-            }
-            state = match deadline {
-                Some(d) => {
-                    self.token_free
-                        .wait_timeout(state, d - now)
-                        .map_err(|_| stopped_error())?
-                        .0
-                }
-                None => self.token_free.wait(state).map_err(|_| stopped_error())?,
-            };
-        }
-    }
-    fn lock(&self) -> Result<MutexGuard<'_, State>> {
-        self.state.lock().map_err(|_| stopped_error())
-    }
+/// The writer token, given back when dropped.
+struct Token<'a>(&'a Shared);
 
-    fn release(&self, state: &mut State) {
-        state.writer = None;
-        self.token_free.notify_all();
+impl Drop for Token<'_> {
+    fn drop(&mut self) {
+        self.0.queues().writer.release();
     }
 }
 
-impl State {
+/// A turn to use the database, given to the next in line when dropped.
+struct Turn<'a> {
+    shared: &'a Shared,
+    /// Always there until the drop.
+    db: Option<MutexGuard<'a, Option<Database>>>,
+    /// The thread was panicking already when it got the turn (a connection dropped
+    /// while unwinding rolls back): not this turn's doing.
+    was_panicking: bool,
+}
+
+impl Turn<'_> {
     fn database(&mut self) -> Result<&mut Database> {
         self.db
             .as_mut()
+            .and_then(|db| db.as_mut())
             .ok_or_else(|| Error::InvalidInput("the database is closed".into()))
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.db = None; // Unlocked before the next one is woken.
+        let mut queues = self.shared.queues();
+        if thread::panicking() && !self.was_panicking {
+            queues.stopped = true;
+            let Queues { turn, writer, .. } = &*queues;
+            for (_, thread) in turn.waiting.iter().chain(&writer.waiting) {
+                thread.unpark();
+            }
+        }
+        queues.turn.release();
+    }
+}
+
+/// Picks one of the queues.
+type Which = fn(&mut Queues) -> &mut Queue;
+
+impl Queues {
+    fn new_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+}
+
+impl Shared {
+    fn queues(&self) -> MutexGuard<'_, Queues> {
+        // Nothing panics while it is locked.
+        self.queues.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Waits until it is this thread's turn to use the database.
+    fn turn(&self, stop: Option<&StopSignal>) -> Result<Turn<'_>> {
+        let id = self.queues().new_id();
+        self.wait(|queues| &mut queues.turn, id, None, stop)?;
+        let mut turn = Turn {
+            shared: self,
+            db: None,
+            was_panicking: thread::panicking(),
+        };
+        turn.db = Some(self.db.lock().map_err(|_| stopped_error())?);
+        Ok(turn)
+    }
+
+    /// Waits in line until `id` holds what `which` picks. Returns false if the deadline
+    /// passed first.
+    fn wait(
+        &self,
+        which: Which,
+        id: u64,
+        deadline: Option<Instant>,
+        stop: Option<&StopSignal>,
+    ) -> Result<bool> {
+        let mut queues = self.queues();
+        if queues.stopped {
+            return Err(stopped_error());
+        }
+        if let Some(stop) = stop {
+            stop.check()?;
+        }
+        if which(&mut queues).ask(id) {
+            return Ok(true);
+        }
+        loop {
+            let now = Instant::now();
+            let left = deadline.map(|d| d.saturating_duration_since(now));
+            let given_up = if queues.stopped {
+                Err(stopped_error())
+            } else if let Some(Err(e)) = stop.map(StopSignal::check) {
+                Err(e)
+            } else {
+                Ok(left.is_some_and(|l| l.is_zero()))
+            };
+            if !matches!(given_up, Ok(false)) {
+                let queue = which(&mut queues);
+                queue.waiting.retain(|(waiting, _)| *waiting != id);
+                return given_up.map(|_| false);
+            }
+            drop(queues);
+            match (left, stop) {
+                (None, None) => thread::park(),
+                (Some(left), None) => thread::park_timeout(left),
+                (left, Some(_)) => {
+                    thread::park_timeout(left.map_or(STOP_CHECK, |l| l.min(STOP_CHECK)))
+                }
+            }
+            queues = self.queues();
+            if which(&mut queues).holder == Some(id) {
+                return Ok(true);
+            }
+        }
     }
 }
 

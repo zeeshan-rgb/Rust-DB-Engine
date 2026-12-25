@@ -238,8 +238,8 @@ Phase 8 complete on 2026-12-24.
 Design: [phase9/SERVER_DESIGN.md](phase9/SERVER_DESIGN.md).
 
 - [x] Design note drafted
-- [ ] Decisions D1–D9 approved (owner)
-- [ ] Step 1: fair engine lock, statements that can be stopped
+- [x] Decisions D1–D9 approved (owner), 2026-12-25: all as recommended
+- [x] Step 1: fair engine lock, statements that can be stopped
 - [ ] Step 2: protocol messages and limits
 - [ ] Step 3: server and client
 - [ ] Step 4: `rustdb serve`, `rustdb connect`, Ctrl+C

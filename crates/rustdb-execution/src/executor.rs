@@ -605,6 +605,8 @@ impl Operator for Join {
                 };
                 let Some(i) = next else { break };
                 current.at += 1;
+                // The pairs of two tables in memory: no scan checks for these.
+                env.db()?.check_stop()?;
                 let joined = self.layout.joined(&current.row, &right[i]);
                 if is_true(self.on.as_ref(), &joined, env)? {
                     current.matched = true;

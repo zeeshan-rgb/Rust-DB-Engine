@@ -16,7 +16,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use rustdb_common::{Error, Result};
+use rustdb_common::{Error, Result, Watch};
 use rustdb_storage::{
     BufferPool, DatabaseHeader, FileSystem, LogReport, OsFs, PageType, StorageReport,
 };
@@ -38,6 +38,8 @@ pub struct Database {
     /// The catalog as it was when the running statement began, to restore if the
     /// statement fails inside a transaction.
     statement_catalog: Option<Catalog>,
+    /// Looked at by every scan and every change of a row (Phase 9).
+    pub(crate) watch: Watch,
 }
 
 fn committed_view_error() -> Error {
@@ -95,6 +97,7 @@ impl Database {
             catalog,
             saved_catalog: None,
             statement_catalog: None,
+            watch: Watch::default(),
         }
     }
 
@@ -250,6 +253,20 @@ impl Database {
         result
     }
 
+    /// What the calls from now on look at to know whether they must stop; the default
+    /// watch never stops them. A stopped call fails with [`Error::Stopped`] and is
+    /// undone like any failed one. COMMIT and ROLLBACK do not look at it.
+    pub fn set_watch(&mut self, watch: Watch) {
+        self.watch = watch;
+    }
+
+    /// Fails if the running statement must stop. For loops that do not read rows from
+    /// the database: scans and changes check by themselves.
+    #[inline]
+    pub fn check_stop(&mut self) -> Result<()> {
+        self.watch.check()
+    }
+
     /// Changes the most pages one transaction may change (default 16,384, 64 MiB).
     pub fn set_max_transaction_pages(&mut self, pages: usize) {
         self.pool.set_max_transaction_pages(pages);
@@ -339,6 +356,7 @@ impl Database {
     }
 
     fn insert_now(&mut self, table: &str, values: Vec<Value>) -> Result<RowId> {
+        self.watch.check()?;
         let info = self.catalog.get(table)?.clone();
         info.schema.check_row(&values)?;
         let rec = encode_row(&values)?;
@@ -441,6 +459,7 @@ impl Database {
         // 1. Read every old row; remove the entries whose key changes.
         let mut work = Vec::with_capacity(rows.len());
         for (rid, values) in rows {
+            self.watch.check()?;
             if !seen.insert(rid) {
                 return Err(Error::InvalidInput(format!("row {rid} is given twice")));
             }
@@ -467,6 +486,7 @@ impl Database {
         // 2. Write each row and add its entries.
         let mut results = Vec::with_capacity(work.len());
         for item in work {
+            self.watch.check()?;
             let Some((rid, values, old_keys, new_keys)) = item else {
                 results.push(None);
                 continue;
@@ -513,6 +533,7 @@ impl Database {
     }
 
     fn delete_now(&mut self, table: &str, rid: RowId) -> Result<bool> {
+        self.watch.check()?;
         let info = self.catalog.get(table)?.clone();
         let chain = Chain::table(info.schema.id);
         let Some(old) = chain.get(&mut self.pool, rid)? else {
@@ -697,6 +718,7 @@ pub struct TableScan {
 impl TableScan {
     /// The next row, or `None` when the scan is finished.
     pub fn next(&mut self, db: &mut Database) -> Result<Option<(RowId, Row)>> {
+        db.watch.check()?;
         // Types are read on every call, so a column added during the scan is included.
         let types: Vec<DataType> = match db.catalog.get(&self.table) {
             Ok(info) if info.schema.id == self.id => info.schema.column_types(),

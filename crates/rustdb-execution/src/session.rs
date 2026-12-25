@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rustdb_catalog::{Database, TablesReport};
-use rustdb_common::{Error, Result};
+use rustdb_common::{Error, Result, StopSignal};
 use rustdb_sql::Statement;
 use rustdb_transaction::{Connection, Engine};
 
@@ -122,6 +122,22 @@ impl Session {
         }
     }
 
+    /// The signal that stops this session's statements from now on. It stays set once
+    /// it was given, so each `execute` that can be stopped gets a new one.
+    pub fn set_stop_signal(&mut self, signal: StopSignal) {
+        if let Some(open) = self.open.as_mut() {
+            open.connection.set_stop_signal(signal);
+        }
+    }
+
+    /// The longest a statement may run (default: no limit), not counting the time it
+    /// waits for its turn. COMMIT is never stopped.
+    pub fn set_time_limit(&mut self, limit: Option<Duration>) {
+        if let Some(open) = self.open.as_mut() {
+            open.connection.set_time_limit(limit);
+        }
+    }
+
     /// How this session's statements are planned from now on. Only for tests and
     /// benchmarks: the default is the one to use.
     pub fn set_optimizer(&mut self, optimizer: Optimizer) {
@@ -144,20 +160,35 @@ impl Session {
     /// if one fails, its error is the last element and the statements after it did
     /// not run. A syntax error anywhere in `sql` runs nothing.
     pub fn execute(&mut self, sql: &str) -> Vec<Result<StatementResult>> {
+        let mut results = Vec::new();
+        self.execute_each(sql, |result| {
+            results.push(result);
+            true
+        });
+        results
+    }
+
+    /// [`Session::execute`], handing each result over as soon as its statement is done,
+    /// before the next one starts. `give` returns false to run no more statements.
+    pub fn execute_each(
+        &mut self,
+        sql: &str,
+        mut give: impl FnMut(Result<StatementResult>) -> bool,
+    ) {
         let statements = match rustdb_sql::parse(sql) {
             Ok(statements) => statements,
-            Err(e) => return vec![Err(e)],
+            Err(e) => {
+                give(Err(e));
+                return;
+            }
         };
-        let mut results = Vec::with_capacity(statements.len());
         for statement in &statements {
             let result = self.run(statement);
             let failed = result.is_err();
-            results.push(result);
-            if failed {
-                break;
+            if !give(result) || failed {
+                return;
             }
         }
-        results
     }
 
     fn connection(&mut self) -> Result<&mut Connection> {

@@ -28,6 +28,9 @@ pub enum Error {
     /// Another session holds the writer token for longer than this session's busy
     /// timeout (Phase 7). Nothing was changed; trying again later may work.
     Busy(String),
+    /// The statement was stopped before it finished: cancelled, or over its time limit
+    /// (Phase 9). Nothing was changed.
+    Stopped(String),
 }
 
 impl fmt::Display for Error {
@@ -41,6 +44,7 @@ impl fmt::Display for Error {
             Error::Syntax(msg) => write!(f, "syntax error at {msg}"),
             Error::Constraint(msg) => write!(f, "constraint violated: {msg}"),
             Error::Busy(msg) => write!(f, "database busy: {msg}"),
+            Error::Stopped(msg) => write!(f, "stopped: {msg}"),
         }
     }
 }

@@ -234,7 +234,7 @@ fn waiters_get_the_token_in_the_order_they_asked() {
         }));
         // Wait until this thread is queued before starting the next.
         assert_eq!(rx.recv().unwrap(), ("asked", n));
-        let queued = |e: &Engine| e.shared.lock().unwrap().queue.len();
+        let queued = |e: &Engine| e.shared.queues().writer.waiting.len();
         let start = Instant::now();
         while queued(&engine) < (n + 1) as usize {
             assert!(
@@ -272,7 +272,7 @@ fn a_waiter_gives_up_after_its_busy_timeout_and_leaves_the_queue() {
     assert!(err
         .to_string()
         .contains("another session has an open transaction"));
-    assert!(engine.shared.lock().unwrap().queue.is_empty());
+    assert!(engine.shared.queues().writer.waiting.is_empty());
     holder.commit().unwrap();
     // A waiter that asks while the token is free gets it at once, even with no wait.
     waiter.set_busy_timeout(Duration::ZERO);
@@ -296,7 +296,7 @@ fn a_waiter_timing_out_leaves_the_others_waiting_in_order() {
     let engine = bank(&fs);
     let mut holder = engine.connect();
     holder.begin().unwrap();
-    let queued = |e: &Engine| e.shared.lock().unwrap().queue.clone();
+    let queued = |e: &Engine| e.shared.queues().writer.waiting.len();
     let (tx, rx) = mpsc::channel();
     let mut threads = Vec::new();
     // Thread 0 waits 30 s, thread 1 only 100 ms, thread 2 waits 30 s.
@@ -310,7 +310,7 @@ fn a_waiter_timing_out_leaves_the_others_waiting_in_order() {
             tx.send((n, result.is_ok())).unwrap();
         }));
         let start = Instant::now();
-        while queued(&engine).len() < (n + 1) as usize {
+        while queued(&engine) < (n + 1) as usize {
             assert!(
                 start.elapsed() < Duration::from_secs(10),
                 "thread {n} never queued"
@@ -320,11 +320,7 @@ fn a_waiter_timing_out_leaves_the_others_waiting_in_order() {
     }
     // Thread 1 gives up; the other two stay queued.
     assert_eq!(rx.recv().unwrap(), (1, false));
-    assert_eq!(
-        queued(&engine).len(),
-        2,
-        "only the waiter that timed out left"
-    );
+    assert_eq!(queued(&engine), 2, "only the waiter that timed out left");
     holder.commit().unwrap();
     assert_eq!(rx.recv().unwrap(), (0, true));
     assert_eq!(rx.recv().unwrap(), (2, true));
@@ -354,9 +350,6 @@ fn money_moved_from_many_threads_is_never_lost_and_never_seen_half_moved() {
             while !stop.load(Ordering::Relaxed) {
                 assert_eq!(c.read(total).unwrap(), ACCOUNTS * START, "a half-moved sum");
                 sums += 1;
-                // The engine lock is not fair: readers that never pause can keep the
-                // writers from it until they give up as busy.
-                thread::sleep(Duration::from_millis(1));
             }
             sums
         }));
@@ -481,5 +474,258 @@ fn a_failed_commit_drops_the_transaction_and_frees_the_token() {
     drop((a, b, engine));
     let mut db = Database::open_in(&fs, Path::new("bank.rdb"), 64).unwrap();
     assert_eq!(balance(&mut db, 0).unwrap(), START);
+    assert_eq!(total(&mut db).unwrap(), ACCOUNTS * START);
+}
+
+fn until(what: &str, mut ready: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !ready() {
+        assert!(start.elapsed() < Duration::from_secs(20), "never: {what}");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn turns_are_given_in_the_order_they_were_asked_for() {
+    let fs = MemFs::new();
+    let engine = bank(&fs);
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let turns = |e: &Engine| e.shared.queues().turn.waiting.len();
+    let mut holder = engine.connect();
+    let threads: Vec<_> = holder
+        .read(|_| {
+            // Holding the turn: the others queue behind it, readers and writers alike.
+            let mut threads = Vec::new();
+            for n in 0..6usize {
+                let (shared, order) = (engine.clone(), Arc::clone(&order));
+                threads.push(thread::spawn(move || {
+                    let mut c = shared.connect();
+                    // Twice, the second time at once after the first.
+                    for _ in 0..2 {
+                        let done = |_: &mut Database| {
+                            order.lock().unwrap().push(n);
+                            Ok(())
+                        };
+                        if n == 3 {
+                            c.write(done).unwrap();
+                        } else {
+                            c.read(done).unwrap();
+                        }
+                    }
+                }));
+                until("in line", || turns(&engine) == n + 1);
+            }
+            Ok(threads)
+        })
+        .unwrap();
+    for t in threads {
+        t.join().unwrap();
+    }
+    let order = order.lock().unwrap();
+    assert_eq!(order[..6], [0, 1, 2, 3, 4, 5], "all of {order:?}");
+    assert_eq!(turns(&engine), 0);
+    assert_eq!(engine.shared.queues().turn.holder, None);
+}
+
+#[test]
+fn busy_readers_pass_nobody_over() {
+    // While one connection waits for one turn, no other can have more than the turn
+    // that was running and one asked for before it.
+    let fs = MemFs::new();
+    let engine = bank(&fs);
+    let stop = Arc::new(AtomicBool::new(false));
+    let turns = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    const READERS: u64 = 4;
+    let readers: Vec<_> = (0..READERS)
+        .map(|_| {
+            let (engine, stop, turns) = (engine.clone(), Arc::clone(&stop), Arc::clone(&turns));
+            thread::spawn(move || {
+                let mut c = engine.connect();
+                while !stop.load(Ordering::Relaxed) {
+                    c.read(|db| {
+                        turns.fetch_add(1, Ordering::SeqCst);
+                        total(db)
+                    })
+                    .unwrap();
+                }
+            })
+        })
+        .collect();
+    until("readers run", || turns.load(Ordering::SeqCst) > 100);
+    let mut c = engine.connect();
+    for _ in 0..200 {
+        // Ask from inside the queue lock's order: count from when it is in line.
+        let me = thread::current().id();
+        let watcher = {
+            let (engine, turns) = (engine.clone(), Arc::clone(&turns));
+            thread::spawn(move || {
+                let start = Instant::now();
+                loop {
+                    let queues = engine.shared.queues();
+                    if queues.turn.waiting.iter().any(|(_, t)| t.id() == me) {
+                        return Some(turns.load(Ordering::SeqCst));
+                    }
+                    drop(queues);
+                    if start.elapsed() > Duration::from_millis(5) {
+                        return None; // It got its turn before we looked.
+                    }
+                }
+            })
+        };
+        let at = c.read(|_| Ok(turns.load(Ordering::SeqCst))).unwrap();
+        if let Some(asked) = watcher.join().unwrap() {
+            assert!(at - asked <= READERS + 1, "{} went first", at - asked);
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    for r in readers {
+        r.join().unwrap();
+    }
+}
+
+#[test]
+fn a_waiting_call_can_be_stopped_and_leaves_the_line() {
+    let fs = MemFs::new();
+    let engine = bank(&fs);
+    let mut holder = engine.connect();
+    // For the writer token.
+    holder.begin().unwrap();
+    let signal = StopSignal::new();
+    let waiter = |signal: &StopSignal, write: bool| {
+        let (engine, signal) = (engine.clone(), signal.clone());
+        thread::spawn(move || {
+            let mut c = engine.connect();
+            c.set_busy_timeout(Duration::from_secs(60));
+            c.set_stop_signal(signal);
+            if write {
+                c.write(|db| set_balance(db, 0, 1))
+            } else {
+                c.read(|_| Ok(()))
+            }
+        })
+    };
+    let t = waiter(&signal, true);
+    until("in line", || {
+        engine.shared.queues().writer.waiting.len() == 1
+    });
+    signal.stop();
+    let err = t.join().unwrap().unwrap_err();
+    assert!(matches!(err, Error::Stopped(_)), "{err}");
+    assert!(engine.shared.queues().writer.waiting.is_empty());
+    // For a turn.
+    let signal = StopSignal::new();
+    holder
+        .read(|_| {
+            let t = waiter(&signal, false);
+            until("in line", || engine.shared.queues().turn.waiting.len() == 1);
+            signal.stop();
+            assert!(matches!(t.join().unwrap(), Err(Error::Stopped(_))));
+            assert!(engine.shared.queues().turn.waiting.is_empty());
+            Ok(())
+        })
+        .unwrap();
+    holder.commit().unwrap();
+}
+
+#[test]
+fn stopped_statements_are_undone_and_commit_is_never_stopped() {
+    let fs = MemFs::new();
+    let engine = bank(&fs);
+    let mut c = engine.connect();
+    c.begin().unwrap();
+    c.write(|db| set_balance(db, 0, 1)).unwrap();
+    // The limit runs from the turn, and covers one call.
+    c.set_time_limit(Some(Duration::from_millis(20)));
+    let err = c
+        .write(|db| {
+            set_balance(db, 1, 1)?;
+            loop {
+                total(db)?;
+            }
+            #[allow(unreachable_code)]
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(err.to_string().contains("time limit of 20 ms"), "{err}");
+    assert!(c.in_transaction());
+    c.set_time_limit(None);
+    assert_eq!(c.read(|db| balance(db, 0)).unwrap(), 1, "kept");
+    assert_eq!(c.read(|db| balance(db, 1)).unwrap(), START, "undone");
+    let signal = StopSignal::new();
+    c.set_stop_signal(signal.clone());
+    signal.stop();
+    assert!(matches!(c.read(total), Err(Error::Stopped(_))));
+    c.commit().unwrap();
+    let mut other = engine.connect();
+    assert_eq!(other.read(|db| balance(db, 0)).unwrap(), 1);
+    assert!(matches!(c.begin(), Err(Error::Stopped(_))));
+    assert!(!c.in_transaction());
+    // The token was given back.
+    other.set_busy_timeout(Duration::ZERO);
+    other.write(|db| set_balance(db, 0, 2)).unwrap();
+}
+
+#[test]
+fn waiting_does_not_count_towards_the_time_limit() {
+    let fs = MemFs::new();
+    let engine = bank(&fs);
+    let mut holder = engine.connect();
+    holder
+        .read(|_| {
+            let shared = engine.clone();
+            let t = thread::spawn(move || {
+                let mut c = shared.connect();
+                c.set_time_limit(Some(Duration::from_millis(500)));
+                c.read(total)
+            });
+            until("in line", || engine.shared.queues().turn.waiting.len() == 1);
+            thread::sleep(Duration::from_millis(700));
+            Ok(t)
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn after_a_panic_every_session_is_refused_at_once() {
+    let fs = MemFs::new();
+    let engine = bank(&fs);
+    let mut other = engine.connect();
+    assert!(!engine.is_stopped());
+    let shared = engine.clone();
+    let panicking = thread::spawn(move || {
+        let mut c = shared.connect();
+        c.begin().unwrap();
+        let _ = c.write(|db| -> Result<()> {
+            set_balance(db, 0, 0)?;
+            // Someone waits for the turn, and someone for the token.
+            until("both in line", || {
+                let queues = shared.shared.queues();
+                queues.turn.waiting.len() == 1 && queues.writer.waiting.len() == 1
+            });
+            panic!("deliberate, for the test");
+        });
+    });
+    until("the writer runs", || {
+        engine.shared.queues().writer.holder.is_some()
+    });
+    let writer = {
+        let engine = engine.clone();
+        thread::spawn(move || {
+            let mut c = engine.connect();
+            c.set_busy_timeout(Duration::from_secs(60));
+            c.write(|db| set_balance(db, 1, 1))
+        })
+    };
+    let err = other.read(total).unwrap_err();
+    assert!(err.to_string().contains("internal error"), "{err}");
+    let err = writer.join().unwrap().unwrap_err();
+    assert!(err.to_string().contains("internal error"), "{err}");
+    assert!(panicking.join().is_err());
+    assert!(engine.is_stopped());
+    drop((other, engine));
+    let mut db = Database::open_in(&fs, Path::new("bank.rdb"), 64).unwrap();
     assert_eq!(total(&mut db).unwrap(), ACCOUNTS * START);
 }

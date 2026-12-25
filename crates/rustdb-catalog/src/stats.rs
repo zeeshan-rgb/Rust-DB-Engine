@@ -117,7 +117,9 @@ impl Database {
         let chain = Chain::table(info.schema.id);
         let pages = chain.pages(&mut self.pool, info.first_page)?.len() as u32;
         let mut rows = Collector::new(types.len());
+        let watch = &mut self.watch;
         chain.for_each_record(&mut self.pool, info.first_page, |_, record| {
+            watch.check()?;
             rows.add(&decode_row(record, &types)?);
             Ok(true)
         })?;
@@ -127,6 +129,7 @@ impl Database {
                 IndexCollector::new(index.columns.iter().map(|&c| types[c]).collect());
             let mut cursor = tree(&index).range(KeyBound::Unbounded, KeyBound::Unbounded);
             while let Some(entry) = cursor.next(&mut self.pool)? {
+                self.watch.check()?;
                 entries.add(&entry, entry_row_id(&index.name, &entry)?.page.0)?;
             }
             statistics.indexes.insert(index.id, entries.finish());
