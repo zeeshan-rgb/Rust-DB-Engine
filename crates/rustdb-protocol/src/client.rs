@@ -1,0 +1,287 @@
+//! The client side: what `rustdb connect` uses.
+//!
+//! ```text
+//! let mut client = Client::connect("127.0.0.1:4747", &Login::default())?;
+//! for result in client.execute("SELECT name FROM people")? { ... }
+//! ```
+//!
+//! A [`Client`] is one session on the server, with its own transaction. Dropping it
+//! closes the connection, and the server rolls back a transaction left open.
+
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rustdb_catalog::Row;
+use rustdb_common::{Error, Result};
+use rustdb_execution::StatementResult;
+
+use crate::frame::{read_message, write_message, FrameError};
+use crate::message::{Describe, Message, PROTOCOL_VERSION};
+use crate::transport::{lock, timed_out, Control, Transport};
+use crate::MAX_REPLY;
+
+/// How long connecting may take, the answer to the first message included.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Who connects.
+#[derive(Clone, Default)]
+pub struct Login {
+    pub user: String,
+    pub password: Option<String>,
+}
+
+type Writer = Arc<Mutex<Box<dyn Write + Send>>>;
+
+/// A connection to a server.
+pub struct Client {
+    reader: Box<dyn Read + Send>,
+    writer: Writer,
+    control: Control,
+    in_transaction: bool,
+    /// Why the connection is of no use any more.
+    gone: Option<String>,
+    server_version: String,
+    database: String,
+}
+
+/// Stops the statement a [`Client`] is running, from another thread.
+#[derive(Clone)]
+pub struct Canceller(Writer);
+
+impl Canceller {
+    /// Asks the server to stop the running statement; `execute` then gets
+    /// [`Error::Stopped`]. Does nothing when none is running.
+    pub fn cancel(&self) {
+        // If the connection is gone, so is the statement.
+        let _ = write_message(&mut *lock(&self.0), &Message::Cancel);
+    }
+}
+
+impl Client {
+    /// Connects to `address` (`host:port`).
+    pub fn connect(address: &str, login: &Login) -> Result<Client> {
+        let stream = open(address)?;
+        Client::start(Transport::plain(stream)?, login)
+    }
+
+    /// Says hello on an open connection.
+    pub fn start(transport: Transport, login: &Login) -> Result<Client> {
+        let Transport {
+            reader,
+            writer,
+            control,
+        } = transport;
+        control.read_until(Instant::now().checked_add(CONNECT_TIMEOUT));
+        let mut client = Client {
+            reader,
+            writer: Arc::new(Mutex::new(writer)),
+            control,
+            in_transaction: false,
+            gone: None,
+            server_version: String::new(),
+            database: String::new(),
+        };
+        client.send(&Message::Hello {
+            version: PROTOCOL_VERSION,
+            user: login.user.clone(),
+        })?;
+        loop {
+            match client.receive()? {
+                Message::AskPassword => {
+                    let Some(password) = &login.password else {
+                        return Err(Error::Denied("the server asks for a password".into()));
+                    };
+                    client.send(&Message::Password(password.clone()))?;
+                }
+                Message::Welcome {
+                    server, database, ..
+                } => {
+                    client.server_version = server;
+                    client.database = database;
+                    client.control.read_until(None);
+                    return Ok(client);
+                }
+                Message::Failed(failure) => return Err(failure.into()),
+                other => return Err(client.unexpected(&other)),
+            }
+        }
+    }
+
+    /// The server's version.
+    pub fn server_version(&self) -> &str {
+        &self.server_version
+    }
+
+    /// The name of the database file the server serves.
+    pub fn database(&self) -> &str {
+        &self.database
+    }
+
+    /// Whether this connection has a transaction open.
+    pub fn in_transaction(&self) -> bool {
+        self.in_transaction
+    }
+
+    /// Whether the connection is lost. Every call fails then.
+    pub fn is_gone(&self) -> bool {
+        self.gone.is_some()
+    }
+
+    pub fn canceller(&self) -> Canceller {
+        Canceller(Arc::clone(&self.writer))
+    }
+
+    /// Runs the statements in `sql`, like `Session::execute`: one result per statement
+    /// run, the last one an error if it failed. The outer error is for the connection:
+    /// the statement not answered may or may not have been done.
+    pub fn execute(&mut self, sql: &str) -> Result<Vec<Result<StatementResult>>> {
+        let mut results = Vec::new();
+        self.execute_each(sql, |result| results.push(result))?;
+        Ok(results)
+    }
+
+    /// [`Client::execute`], handing over each result as soon as it is here.
+    pub fn execute_each(
+        &mut self,
+        sql: &str,
+        mut give: impl FnMut(Result<StatementResult>),
+    ) -> Result<()> {
+        if sql.len() > crate::MAX_REQUEST - 1024 {
+            give(Err(Error::InvalidInput(format!(
+                "SQL text of {} bytes is too long for a server: at most 16 MB",
+                sql.len()
+            ))));
+            return Ok(());
+        }
+        self.hear_goodbye()?;
+        self.send(&Message::Execute(sql.into()))?;
+        let mut open: Option<(Vec<String>, Vec<Row>)> = None;
+        loop {
+            match (self.receive()?, &mut open) {
+                (Message::Columns(columns), None) => open = Some((columns, Vec::new())),
+                (Message::Rows(more), Some((_, rows))) => rows.extend(more),
+                (Message::EndOfRows, Some(_)) => {
+                    if let Some((columns, rows)) = open.take() {
+                        give(Ok(StatementResult::Rows { columns, rows }));
+                    }
+                }
+                (Message::Affected(count), None) => give(Ok(StatementResult::Affected { count })),
+                (Message::Done(message), None) => give(Ok(StatementResult::Done { message })),
+                (Message::Plan(plan), None) => give(Ok(StatementResult::Explain { plan })),
+                (Message::Failed(failure), None) => give(Err(failure.into())),
+                (Message::Ready { in_transaction }, None) => {
+                    self.in_transaction = in_transaction;
+                    return Ok(());
+                }
+                (other, _) => return Err(self.unexpected(&other)),
+            }
+        }
+    }
+
+    /// The text of the shell's `.tables` or `.schema`.
+    pub fn describe(&mut self, what: Describe) -> Result<String> {
+        self.hear_goodbye()?;
+        self.send(&Message::Describe(what))?;
+        let answer = match self.receive()? {
+            Message::Text(text) => Ok(text),
+            Message::Failed(failure) => Err(failure.into()),
+            other => return Err(self.unexpected(&other)),
+        };
+        match self.receive()? {
+            Message::Ready { in_transaction } => self.in_transaction = in_transaction,
+            other => return Err(self.unexpected(&other)),
+        }
+        answer
+    }
+
+    fn send(&mut self, message: &Message) -> Result<()> {
+        if let Some(why) = &self.gone {
+            return Err(Error::Disconnected(why.clone()));
+        }
+        let sent = write_message(&mut *lock(&self.writer), message);
+        if let Err(e) = sent {
+            // The server may have said why before it closed.
+            self.receive()?;
+            return Err(self.lost(e.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Between requests a server only speaks to say goodbye. Sending on such a
+    /// connection would lose its reason.
+    fn hear_goodbye(&mut self) -> Result<()> {
+        if self.is_gone() || !self.control.has_news() {
+            return Ok(());
+        }
+        let soon = Instant::now() + Duration::from_millis(50);
+        self.control.read_until(Some(soon));
+        let news = read_message(&mut self.reader, MAX_REPLY);
+        self.control.read_until(None);
+        match news {
+            // Bytes that are no message: the encryption's own.
+            Err(FrameError::Io(e)) if timed_out(&e) => Ok(()),
+            Err(FrameError::Io(_) | FrameError::Closed) => {
+                Err(self.lost("the server closed the connection".into()))
+            }
+            Err(FrameError::Malformed(_)) => Err(self.lost("a malformed message".into())),
+            Ok(Message::Closing(why)) => Err(self.lost(why)),
+            Ok(other) => Err(self.unexpected(&other)),
+        }
+    }
+
+    fn receive(&mut self) -> Result<Message> {
+        match read_message(&mut self.reader, MAX_REPLY) {
+            Ok(Message::Closing(why)) => Err(self.lost(why)),
+            Ok(message) => Ok(message),
+            Err(FrameError::Closed) => Err(self.lost("the server closed the connection".into())),
+            Err(FrameError::Io(e)) if timed_out(&e) => {
+                Err(self.lost("the server does not answer".into()))
+            }
+            Err(FrameError::Io(e)) => Err(self.lost(format!("the connection broke: {e}"))),
+            Err(FrameError::Malformed(_)) => {
+                Err(self.lost("the other side does not speak RustDB's protocol".into()))
+            }
+        }
+    }
+
+    fn unexpected(&mut self, message: &Message) -> Error {
+        self.lost(format!(
+            "the server answered with {} where it makes no sense",
+            message.name()
+        ))
+    }
+
+    fn lost(&mut self, why: String) -> Error {
+        self.gone = Some(why.clone());
+        self.in_transaction = false;
+        self.control.close();
+        Error::Disconnected(why)
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        if self.gone.is_none() {
+            let _ = write_message(&mut *lock(&self.writer), &Message::Bye);
+        }
+        self.control.close();
+    }
+}
+
+/// Connects to the first address of `address` that answers.
+pub fn open(address: &str) -> Result<TcpStream> {
+    let cannot = |why: String| Error::Disconnected(format!("cannot connect to {address}: {why}"));
+    let mut last = "it has no address".to_string();
+    for a in address
+        .to_socket_addrs()
+        .map_err(|e| cannot(e.to_string()))?
+    {
+        match TcpStream::connect_timeout(&a, CONNECT_TIMEOUT) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(cannot(last))
+}

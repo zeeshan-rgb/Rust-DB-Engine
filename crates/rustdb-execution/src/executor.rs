@@ -564,6 +564,7 @@ impl Join {
                     keys.map.entry(key).or_default().push(rows.len());
                 }
             }
+            env.keep(&row)?;
             rows.push(row);
         }
         self.right = Some(rows);
@@ -664,7 +665,8 @@ impl Grouper {
             let g = match index.get(&key) {
                 Some(&g) => g,
                 None => {
-                    let values = self.keys.iter().map(|&k| row[k].clone()).collect();
+                    let values: Row = self.keys.iter().map(|&k| row[k].clone()).collect();
+                    env.keep(&values)?;
                     groups.push((values, fresh(&self.aggregates)));
                     index.insert(key, groups.len() - 1);
                     groups.len() - 1
@@ -804,7 +806,8 @@ impl Operator for Sort {
             let mut worst: Option<Vec<Value>> = None;
             // Each row's key values are computed once (a key can be an expression,
             // through an alias), then the rows are sorted on them.
-            let mut all = Vec::new();
+            let mut all: Vec<(Vec<Value>, Tuple)> = Vec::new();
+            let mut held = 0;
             while let Some(tuple) = self.input.next(env)? {
                 let key = self
                     .keys
@@ -817,11 +820,17 @@ impl Operator for Sort {
                         continue;
                     }
                 }
+                held += env.keep(&tuple.1)?;
                 all.push((key, tuple));
                 if all.len() >= most {
                     all.sort_by(|(a, _), (b, _)| sort_order(&self.keys, a, b));
                     all.truncate(limit);
                     worst = all.last().map(|(key, _)| key.clone());
+                    env.give_back(held);
+                    held = 0;
+                    for (_, (_, row)) in &all {
+                        held += env.keep(row)?;
+                    }
                 }
             }
             // `sort_by` is stable: rows with equal keys keep their scan order.
@@ -966,7 +975,10 @@ pub(crate) fn subquery(sub: &BoundSubquery, row: &[Value], env: &mut Env) -> Res
     let plan = Rc::clone(&state.plan);
     *env.runs.entry(sub.id).or_insert(0) += 1;
     env.outer.push(row.to_vec());
+    // What a run keeps in memory is dropped when it ends.
+    let memory = env.memory;
     let answer = run_subquery(sub, &plan, x.as_ref(), env);
+    env.memory = memory;
     env.outer.pop();
     let answer = answer?;
     let value = answer.value(&sub.kind, x.as_ref());
@@ -1008,7 +1020,9 @@ fn run_subquery(
                 match row.first() {
                     None | Some(Value::Null) => has_null = true,
                     Some(v) => {
-                        keys.insert(key_of(v));
+                        if keys.insert(key_of(v)) {
+                            env.keep(&row)?;
+                        }
                     }
                 }
             }
@@ -1051,6 +1065,7 @@ pub fn collect(plan: &Plan, env: &mut Env) -> Result<Vec<Tuple>> {
     let mut op = start_measured(plan, env, 0)?;
     let mut out = Vec::new();
     while let Some(tuple) = op.next(env)? {
+        env.keep(&tuple.1)?;
         out.push(tuple);
     }
     Ok(out)
@@ -1083,20 +1098,28 @@ fn collect_stored(plan: &Plan, env: &mut Env) -> Result<Vec<(RowId, Row)>> {
 /// `BEGIN`, `COMMIT` and `ROLLBACK` act on the database's one transaction. Sessions
 /// sharing a database (Phase 7 §3) handle them before they reach this function.
 pub fn execute(statement: &BoundStatement, db: &mut Database) -> Result<StatementResult> {
-    execute_with(statement, db, &Optimizer::Auto)
+    execute_with(statement, db, &Limits::default())
 }
 
-/// [`execute`], with plans chosen as `optimizer` says (EXPLAIN always shows and runs
-/// the plans of `Auto`).
+/// How a statement runs.
+#[derive(Clone, Default)]
+pub struct Limits {
+    /// How plans are chosen (EXPLAIN always shows and runs the plans of `Auto`).
+    pub optimizer: Optimizer,
+    /// The most memory, roughly, that its rows may take; `None` for no limit.
+    pub max_memory: Option<usize>,
+}
+
+/// [`execute`], as `limits` say.
 pub fn execute_with(
     statement: &BoundStatement,
     db: &mut Database,
-    optimizer: &Optimizer,
+    limits: &Limits,
 ) -> Result<StatementResult> {
     match statement {
         BoundStatement::Select(_)
         | BoundStatement::Explain(_)
-        | BoundStatement::ExplainAnalyze(_) => run_statement(statement, db, optimizer),
+        | BoundStatement::ExplainAnalyze(_) => run_statement(statement, db, limits),
         BoundStatement::Begin => {
             if db.in_transaction() {
                 return Err(Error::InvalidInput(
@@ -1116,7 +1139,7 @@ pub fn execute_with(
             db.rollback();
             done("rolled back")
         }
-        _ => db.atomic(|db| run_statement(statement, db, optimizer)),
+        _ => db.atomic(|db| run_statement(statement, db, limits)),
     }
 }
 
@@ -1137,10 +1160,11 @@ fn done(message: &str) -> Result<StatementResult> {
 fn run_statement(
     statement: &BoundStatement,
     db: &mut Database,
-    optimizer: &Optimizer,
+    limits: &Limits,
 ) -> Result<StatementResult> {
     let env = &mut Env::new(db);
-    env.optimizer = optimizer.clone();
+    env.optimizer = limits.optimizer.clone();
+    env.memory = limits.max_memory;
     match statement {
         BoundStatement::CreateDatabase { .. } => Err(Error::InvalidInput(
             "CREATE DATABASE is run by the session, not the executor".into(),

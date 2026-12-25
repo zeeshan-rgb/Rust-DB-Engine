@@ -1,3 +1,4 @@
-//! Library part of the `rustdb` program, so tests can drive the SQL shell.
+//! The parts of the `rustdb` program that tests use.
 
+pub mod serve;
 pub mod shell;

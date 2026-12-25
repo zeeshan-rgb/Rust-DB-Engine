@@ -152,3 +152,41 @@ fn results_are_handed_over_one_by_one() {
     assert_eq!(rows.len(), 2, "the third did not run");
     s.close().unwrap();
 }
+
+#[test]
+fn a_statement_over_its_memory_limit_fails_and_others_do_not() {
+    let dir = Dir::new("memory");
+    let mut s = session(&dir);
+    // Room for about 2,000 rows of two numbers.
+    s.set_max_memory(Some(150_000));
+    let too_much = |s: &mut Session, sql: &str| {
+        let err = s.execute(sql).pop().unwrap().unwrap_err().to_string();
+        assert!(err.contains("more memory than the server allows"), "{err}");
+    };
+    too_much(&mut s, "SELECT * FROM t a CROSS JOIN t b");
+    too_much(
+        &mut s,
+        "SELECT a.n + b.n AS x FROM t a CROSS JOIN t b ORDER BY x",
+    );
+    too_much(
+        &mut s,
+        "SELECT a.id, b.id, COUNT(*) FROM t a CROSS JOIN t b GROUP BY a.id, b.id LIMIT 1",
+    );
+    too_much(
+        &mut s,
+        "INSERT INTO t SELECT a.id * 1000 + b.id + 5000, 1 FROM t a CROSS JOIN t b",
+    );
+    // Many rows pass through, few are kept.
+    for sql in [
+        "SELECT * FROM t",
+        "SELECT COUNT(*) FROM t a CROSS JOIN t b",
+        "SELECT a.n + b.n AS x FROM t a CROSS JOIN t b ORDER BY x LIMIT 5",
+        // A subquery run a thousand times, each keeping rows of its own.
+        "SELECT COUNT(*) FROM t a WHERE a.id IN (SELECT MAX(b.id) FROM t b WHERE b.n = a.n GROUP BY b.id)",
+        "UPDATE t SET n = n + 1",
+    ] {
+        run(&mut s, sql);
+    }
+    s.check_tables().unwrap();
+    s.close().unwrap();
+}

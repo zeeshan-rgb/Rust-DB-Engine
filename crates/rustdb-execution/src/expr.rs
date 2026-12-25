@@ -149,6 +149,8 @@ pub struct Env<'a> {
     pub optimizer: Optimizer,
     /// For EXPLAIN ANALYZE: what each step did.
     pub(crate) meter: Option<Rc<RefCell<Actuals>>>,
+    /// How many bytes of rows the statement may still keep in memory.
+    pub memory: Option<usize>,
 }
 
 impl<'a> Env<'a> {
@@ -161,6 +163,7 @@ impl<'a> Env<'a> {
             runs: HashMap::new(),
             optimizer: Optimizer::Auto,
             meter: None,
+            memory: None,
         }
     }
 
@@ -173,6 +176,35 @@ impl<'a> Env<'a> {
             runs: HashMap::new(),
             optimizer: Optimizer::Auto,
             meter: None,
+            memory: None,
+        }
+    }
+
+    /// Counts a row that is kept in memory (a sort, a join's table, a result) towards the
+    /// statement's limit. Returns the bytes counted, for [`Env::give_back`].
+    pub(crate) fn keep(&mut self, row: &[Value]) -> Result<usize> {
+        let Some(left) = self.memory.as_mut() else {
+            return Ok(0);
+        };
+        let texts = row.iter().map(|v| match v {
+            Value::Text(t) => t.len(),
+            _ => 0,
+        });
+        let size = std::mem::size_of::<Row>() + std::mem::size_of_val(row) + texts.sum::<usize>();
+        *left = left.checked_sub(size).ok_or_else(|| {
+            Error::InvalidInput(
+                "the statement needs more memory than the server allows: \
+                 select fewer rows (WHERE, LIMIT)"
+                    .into(),
+            )
+        })?;
+        Ok(size)
+    }
+
+    /// Rows kept before were dropped again.
+    pub(crate) fn give_back(&mut self, bytes: usize) {
+        if let Some(left) = self.memory.as_mut() {
+            *left += bytes;
         }
     }
 

@@ -240,9 +240,9 @@ Design: [phase9/SERVER_DESIGN.md](phase9/SERVER_DESIGN.md).
 - [x] Design note drafted
 - [x] Decisions D1–D9 approved (owner), 2026-12-25: all as recommended
 - [x] Step 1: fair engine lock, statements that can be stopped
-- [ ] Step 2: protocol messages and limits
-- [ ] Step 3: server and client
-- [ ] Step 4: `rustdb serve`, `rustdb connect`, Ctrl+C
+- [x] Step 2: protocol messages and limits
+- [x] Step 3: server and client
+- [x] Step 4: `rustdb serve`, `rustdb connect`, Ctrl+C
 - [ ] Step 5: network model test, killed server, mutation check, benchmark, docs
 - [ ] Phase approval (owner)
 

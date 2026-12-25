@@ -25,7 +25,7 @@ pub use binder::{
     bind, bind_expression, Aggregate, AggregateFunction, BoundFrom, BoundJoin, BoundSelect,
     BoundStatement, Grouping, JoinKind, OutputColumn, Schemas, SortKey, TableFacts,
 };
-pub use executor::{execute, execute_with, Operator, StatementResult};
+pub use executor::{execute, execute_with, Limits, Operator, StatementResult};
 pub use expr::{compare, BoundExpr, BoundSubquery, Env, SubqueryKind};
 pub use planner::{plan_select, plan_select_with, IndexRange, JoinMethod, Optimizer, Plan};
 pub use rustdb_transaction::{Engine, DEFAULT_BUSY_TIMEOUT};

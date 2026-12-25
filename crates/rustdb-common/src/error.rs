@@ -19,7 +19,7 @@ pub enum Error {
     /// The database file is already open by another handle or process.
     Locked(String),
     /// The feature exists in the roadmap but is not built yet.
-    NotImplemented(&'static str),
+    NotImplemented(String),
     /// SQL text that is not valid SQL. The message starts with `line:column`.
     Syntax(String),
     /// A change would break a rule of the table: a NULL in a NOT NULL column, or a
@@ -31,6 +31,11 @@ pub enum Error {
     /// The statement was stopped before it finished: cancelled, or over its time limit
     /// (Phase 9). Nothing was changed.
     Stopped(String),
+    /// The user may not do this (Phase 10). Nothing was changed.
+    Denied(String),
+    /// The connection to the server is gone (Phase 9). What was not confirmed may or may
+    /// not have happened.
+    Disconnected(String),
 }
 
 impl fmt::Display for Error {
@@ -45,6 +50,8 @@ impl fmt::Display for Error {
             Error::Constraint(msg) => write!(f, "constraint violated: {msg}"),
             Error::Busy(msg) => write!(f, "database busy: {msg}"),
             Error::Stopped(msg) => write!(f, "stopped: {msg}"),
+            Error::Denied(msg) => write!(f, "permission denied: {msg}"),
+            Error::Disconnected(msg) => write!(f, "disconnected: {msg}"),
         }
     }
 }

@@ -11,7 +11,8 @@ use std::path::Path;
 use rustdb_catalog::{Database, Value};
 use rustdb_common::Error;
 use rustdb_execution::{
-    bind, execute, execute_with, plan_select_with, BoundStatement, Optimizer, StatementResult,
+    bind, execute, execute_with, plan_select_with, BoundStatement, Limits, Optimizer,
+    StatementResult,
 };
 
 struct Rng(u64);
@@ -224,7 +225,11 @@ fn sorted(rows: Rows) -> Vec<String> {
 fn rows_with(db: &mut Database, sql: &str, optimizer: &Optimizer) -> Option<Rows> {
     let statement = rustdb_sql::parse(sql).unwrap().pop().unwrap();
     let bound = bind(&statement, db).unwrap_or_else(|e| panic!("{sql}: {e}"));
-    match execute_with(&bound, db, optimizer) {
+    let limits = Limits {
+        optimizer: optimizer.clone(),
+        ..Limits::default()
+    };
+    match execute_with(&bound, db, &limits) {
         Ok(StatementResult::Rows { rows, .. }) => Some(rows),
         Err(Error::InvalidInput(_)) => None,
         other => panic!("{sql}: {other:?}"),

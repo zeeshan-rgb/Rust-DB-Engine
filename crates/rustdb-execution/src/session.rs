@@ -31,7 +31,7 @@ use rustdb_sql::Statement;
 use rustdb_transaction::{Connection, Engine};
 
 use crate::binder::bind;
-use crate::executor::{execute_with, StatementResult};
+use crate::executor::{execute_with, Limits, StatementResult};
 use crate::planner::Optimizer;
 
 /// The open database, and the place SQL statements run.
@@ -39,6 +39,9 @@ use crate::planner::Optimizer;
 pub struct Session {
     open: Option<Open>,
     optimizer: Optimizer,
+    max_memory: Option<usize>,
+    /// Used through a server: statements may not touch other files.
+    remote: bool,
 }
 
 struct Open {
@@ -63,7 +66,7 @@ impl Session {
                 connection: engine.connect(),
                 engine: engine.clone(),
             }),
-            optimizer: Optimizer::Auto,
+            ..Session::default()
         }
     }
 
@@ -138,6 +141,18 @@ impl Session {
         }
     }
 
+    /// The most memory, roughly, that one statement's rows may take while it runs, its
+    /// result among them (default: no limit).
+    pub fn set_max_memory(&mut self, bytes: Option<usize>) {
+        self.max_memory = bytes;
+    }
+
+    /// For a session used through a server: refuses CREATE DATABASE, which would make
+    /// files on the server's disk.
+    pub fn set_remote(&mut self) {
+        self.remote = true;
+    }
+
     /// How this session's statements are planned from now on. Only for tests and
     /// benchmarks: the default is the one to use.
     pub fn set_optimizer(&mut self, optimizer: Optimizer) {
@@ -148,6 +163,57 @@ impl Session {
     /// (the shell's `.tables`). `f` must only read.
     pub fn read_database<R>(&mut self, f: impl FnOnce(&mut Database) -> Result<R>) -> Result<R> {
         self.connection()?.read(f)
+    }
+
+    /// The names of the tables, one per line (the shell's `.tables`).
+    pub fn describe_tables(&mut self) -> Result<String> {
+        self.read_database(|db| {
+            let mut names: Vec<&str> = db.tables().iter().map(|t| t.name.as_str()).collect();
+            names.sort_unstable();
+            if names.is_empty() {
+                return Ok("no tables\n".into());
+            }
+            Ok(names.iter().map(|name| format!("{name}\n")).collect())
+        })
+    }
+
+    /// The CREATE statements of `table`, or of every table if it is empty (the shell's
+    /// `.schema`).
+    pub fn describe_schema(&mut self, table: &str) -> Result<String> {
+        self.read_database(|db| {
+            let mut schemas: Vec<_> = if table.is_empty() {
+                db.tables().into_iter().cloned().collect()
+            } else {
+                vec![db.table(table)?.clone()]
+            };
+            schemas.sort_by(|a, b| a.name.cmp(&b.name));
+            let mut text = String::new();
+            if schemas.is_empty() {
+                text.push_str("no tables\n");
+            }
+            for schema in schemas {
+                text.push_str(&format!("CREATE TABLE {schema};\n"));
+                // The PRIMARY KEY index is part of CREATE TABLE.
+                for index in db.table_indexes(&schema.name)? {
+                    if index.primary {
+                        continue;
+                    }
+                    let columns: Vec<&str> = index
+                        .columns
+                        .iter()
+                        .map(|&c| schema.columns[c].name.as_str())
+                        .collect();
+                    let unique = if index.unique { "UNIQUE " } else { "" };
+                    text.push_str(&format!(
+                        "CREATE {unique}INDEX {} ON {} ({});\n",
+                        index.name,
+                        schema.name,
+                        columns.join(", ")
+                    ));
+                }
+            }
+            Ok(text)
+        })
     }
 
     /// Checks every table and index (`Database::check_tables`). Waits to be the only
@@ -204,7 +270,10 @@ impl Session {
         if let Statement::CreateDatabase { name } = statement {
             return self.create_database(name);
         }
-        let optimizer = self.optimizer.clone();
+        let limits = Limits {
+            optimizer: self.optimizer.clone(),
+            max_memory: self.max_memory,
+        };
         let connection = self.connection()?;
         let done = |message: &str| {
             Ok(StatementResult::Done {
@@ -224,16 +293,19 @@ impl Session {
                 connection.rollback()?;
                 done("rolled back")
             }
-            s if s.is_read_only() => {
-                connection.read(|db| execute_with(&bind(s, db)?, db, &optimizer))
-            }
-            s => connection.write(|db| execute_with(&bind(s, db)?, db, &optimizer)),
+            s if s.is_read_only() => connection.read(|db| execute_with(&bind(s, db)?, db, &limits)),
+            s => connection.write(|db| execute_with(&bind(s, db)?, db, &limits)),
         }
     }
 
     /// Creates `name.rdb` next to the open database (or in the current folder), and
     /// stays on the open database.
     fn create_database(&mut self, name: &str) -> Result<StatementResult> {
+        if self.remote {
+            return Err(Error::InvalidInput(
+                "CREATE DATABASE is not possible through a server: it makes a file".into(),
+            ));
+        }
         if self.in_transaction() {
             return Err(Error::InvalidInput(
                 "CREATE DATABASE makes another file and cannot run inside a transaction".into(),

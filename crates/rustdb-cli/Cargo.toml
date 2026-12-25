@@ -15,6 +15,9 @@ name = "rustdb"
 path = "src/main.rs"
 
 [dependencies]
+rustdb-server.workspace = true
+rustdb-protocol.workspace = true
+ctrlc.workspace = true
 rustdb-common.workspace = true
 rustdb-storage.workspace = true
 rustdb-catalog.workspace = true

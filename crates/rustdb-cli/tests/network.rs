@@ -1,0 +1,282 @@
+//! `rustdb serve` and `rustdb connect` as programs (Phase 9): scripts through a
+//! connection, a file that is being served, a server killed while clients commit, and
+//! Ctrl+C.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+
+use rustdb_catalog::Value;
+use rustdb_execution::StatementResult;
+use rustdb_protocol::{Client, Login};
+
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(name: &str) -> Dir {
+        let dir = std::env::temp_dir().join(format!("rustdb-net-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Dir(dir)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn rustdb(dir: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rustdb"));
+    command
+        .args(args)
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+/// Runs the program to its end with `input`.
+fn run(dir: &Path, args: &[&str], input: &str) -> (Option<i32>, String, String) {
+    let mut child = rustdb(dir, args).spawn().unwrap();
+    // It may end without reading its input.
+    let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+    let Output {
+        status,
+        stdout,
+        stderr,
+    } = child.wait_with_output().unwrap();
+    let text = |bytes| String::from_utf8(bytes).unwrap().replace("\r\n", "\n");
+    (status.code(), text(stdout), text(stderr))
+}
+
+/// A server in a process of its own; killed when dropped.
+struct Serving {
+    child: Child,
+    address: String,
+}
+
+impl Serving {
+    fn start(dir: &Path) -> Serving {
+        let mut child = rustdb(dir, &["serve", "t.rdb", "--port", "0"])
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let address = line
+            .strip_prefix("serving t.rdb on ")
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap_or_else(|| panic!("{line:?}"))
+            .to_string();
+        Serving { child, address }
+    }
+
+    fn client(&self) -> Client {
+        Client::connect(&self.address, &Login::default()).unwrap()
+    }
+}
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn scripts_run_through_a_connection() {
+    let dir = Dir::new("scripts");
+    let (code, _, err) = run(&dir.0, &["serve", "t.rdb"], "");
+    assert_eq!(code, Some(1));
+    assert!(err.contains("t.rdb does not exist: create it"), "{err}");
+    assert_eq!(run(&dir.0, &["create", "t.rdb"], "").0, Some(0));
+    let server = Serving::start(&dir.0);
+
+    let address = server.address.clone();
+    let connect = ["connect", &address];
+    let script = "CREATE TABLE t (n INTEGER);\nINSERT INTO t VALUES (1), (2);\n.tables\n\
+                  SELECT SUM(n) AS total FROM t;\n";
+    let (code, out, err) = run(&dir.0, &connect, script);
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    assert_eq!(
+        out,
+        "created table t\n2 rows affected\nt\ntotal\n-----\n    3\n(1 row)\n"
+    );
+    let (code, out, err) = run(
+        &dir.0,
+        &connect,
+        "BEGIN;\nDELETE FROM t;\n.open x.rdb\n.quit\n",
+    );
+    assert_eq!(code, Some(1));
+    assert_eq!(out, "started a transaction\n2 rows affected\n");
+    assert!(err.contains(".open works on files"), "{err}");
+    assert!(err.ends_with("rolled back the open transaction\n"), "{err}");
+
+    // The file is the server's alone.
+    let (code, _, err) = run(&dir.0, &["sql", "t.rdb"], "SELECT * FROM t;\n");
+    assert_eq!(code, Some(1));
+    assert!(err.contains("rustdb connect"), "{err}");
+
+    // A client that loses its server says so and ends.
+    let mut lost = rustdb(&dir.0, &connect).spawn().unwrap();
+    let mut input = lost.stdin.take().unwrap();
+    let mut output = BufReader::new(lost.stdout.take().unwrap());
+    input.write_all(b"BEGIN;\n").unwrap();
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    assert!(line.starts_with("started a transaction"), "{line}");
+    drop(server);
+    input
+        .write_all(b"DELETE FROM t;\nSELECT * FROM t;\n")
+        .unwrap();
+    drop(input);
+    let mut err = String::new();
+    lost.stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
+    assert_eq!(lost.wait().unwrap().code(), Some(1));
+    assert_eq!(err.matches("error: disconnected").count(), 1, "{err}");
+    assert!(err.contains("open transaction is rolled back"), "{err}");
+    let (code, _, err) = run(&dir.0, &connect, "");
+    assert_eq!(code, Some(1));
+    assert!(err.contains("cannot connect to"), "{err}");
+}
+
+#[test]
+fn a_killed_server_loses_no_confirmed_commit_and_keeps_none_in_part() {
+    let dir = Dir::new("killed");
+    assert_eq!(run(&dir.0, &["create", "t.rdb"], "").0, Some(0));
+    let mut confirmed = [0i64; 3];
+    for round in 0..4 {
+        let mut server = Serving::start(&dir.0);
+        if round == 0 {
+            let sql = "CREATE TABLE t (client INTEGER, n INTEGER, part INTEGER)";
+            server
+                .client()
+                .execute(sql)
+                .unwrap()
+                .pop()
+                .unwrap()
+                .unwrap();
+        }
+        let threads: Vec<_> = (0..3)
+            .map(|c| {
+                let mut client = server.client();
+                let mut n = confirmed[c];
+                std::thread::spawn(move || loop {
+                    let sql = format!(
+                        "BEGIN; INSERT INTO t VALUES ({c}, {n}, 1); \
+                         INSERT INTO t VALUES ({c}, {n}, 2); COMMIT"
+                    );
+                    match client.execute(&sql) {
+                        Ok(results) => {
+                            // Busy is no commit; anything else must work.
+                            if results.into_iter().all(|r| r.is_ok()) {
+                                n += 1;
+                            }
+                        }
+                        Err(_) => return n, // The server is gone.
+                    }
+                })
+            })
+            .collect();
+        std::thread::sleep(std::time::Duration::from_millis(300 + 70 * round));
+        server.child.kill().unwrap();
+        for (c, t) in threads.into_iter().enumerate() {
+            confirmed[c] = t.join().unwrap();
+        }
+        drop(server);
+
+        let server = Serving::start(&dir.0);
+        let mut client = server.client();
+        for (c, confirmed) in confirmed.iter_mut().enumerate() {
+            let sql = format!("SELECT COUNT(*), MAX(n) FROM t WHERE client = {c}");
+            let result = client.execute(&sql).unwrap().pop().unwrap().unwrap();
+            let StatementResult::Rows { rows, .. } = result else {
+                panic!()
+            };
+            let Value::Integer(rows_found) = rows[0][0] else {
+                panic!()
+            };
+            // The last commit may have been done without its answer arriving.
+            assert!(
+                rows_found == *confirmed * 2 || rows_found == *confirmed * 2 + 2,
+                "client {c}: {confirmed} confirmed, {rows_found} rows"
+            );
+            *confirmed = rows_found / 2;
+            if *confirmed > 0 {
+                assert_eq!(rows[0][1], Value::Integer(*confirmed - 1));
+            }
+        }
+    }
+    assert!(confirmed.iter().sum::<i64>() > 20, "{confirmed:?}");
+    let (code, out, _) = run(&dir.0, &["check", "t.rdb"], "");
+    assert_eq!(code, Some(0), "{out}");
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_stops_the_server_cleanly_and_a_running_statement() {
+    let dir = Dir::new("ctrlc");
+    assert_eq!(run(&dir.0, &["create", "t.rdb"], "").0, Some(0));
+    let interrupt = |child: &Child| {
+        let id = child.id().to_string();
+        assert!(Command::new("kill")
+            .args(["-INT", &id])
+            .status()
+            .unwrap()
+            .success());
+    };
+    let mut server = Serving::start(&dir.0);
+    let rows: Vec<String> = (0..1000).map(|i| format!("({i})")).collect();
+    let insert = format!(
+        "CREATE TABLE t (n INTEGER); INSERT INTO t VALUES {}; BEGIN; DELETE FROM t",
+        rows.join(",")
+    );
+    let mut client = server.client();
+    for r in client.execute(&insert).unwrap() {
+        r.unwrap();
+    }
+
+    // The shell: its statement ends, it goes on.
+    let mut shell = rustdb(&dir.0, &["connect", &server.address])
+        .spawn()
+        .unwrap();
+    let mut input = shell.stdin.take().unwrap();
+    let mut output = BufReader::new(shell.stdout.take().unwrap());
+    input
+        .write_all(
+            b".tables\nSELECT COUNT(*) FROM t a JOIN t b ON a.n <= b.n + 999 \
+              JOIN t c ON b.n <= c.n + 999;\n",
+        )
+        .unwrap();
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    assert_eq!(line, "t\n");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    interrupt(&shell);
+    drop(input);
+    let mut err = String::new();
+    shell
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
+    assert!(err.contains("the statement was cancelled"), "{err}");
+    assert_eq!(shell.wait().unwrap().code(), Some(1));
+
+    interrupt(&server.child);
+    assert_eq!(server.child.wait().unwrap().code(), Some(0));
+    let gone = client.execute("COMMIT").unwrap_err().to_string();
+    assert!(gone.contains("shutting down"), "{gone}");
+    let (_, out, _) = run(&dir.0, &["sql", "t.rdb"], "SELECT COUNT(*) FROM t;\n");
+    assert!(out.contains("1000"), "{out}");
+}

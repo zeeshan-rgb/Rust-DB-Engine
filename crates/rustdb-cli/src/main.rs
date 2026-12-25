@@ -4,7 +4,8 @@ use std::io::IsTerminal;
 use std::process::ExitCode;
 
 use rustdb_catalog::Database;
-use rustdb_cli::shell::{Options, Output, Shell, StdOutput};
+use rustdb_cli::serve::{options, run_shell, Connect, Serve, CONNECT_HELP, SERVE_HELP};
+use rustdb_cli::shell::{Output, Shell, StdOutput};
 use rustdb_execution::Session;
 use rustdb_storage::{BufferPool, LogReport, PageType};
 
@@ -26,6 +27,9 @@ info, check and tables write nothing: changes still in the log (after a
 crash) are applied in memory only.
   sql [FILE]      Run SQL against FILE (created if missing): interactive at a
                   terminal, or a script piped in (rustdb sql db.rdb < script.sql)
+  serve <FILE>    Serve FILE to several programs at once (rustdb serve --help)
+  connect [ADDRESS]
+                  Run SQL on a server (rustdb connect --help)
 
 Options:
   -V, --version   Print version information
@@ -44,12 +48,19 @@ enum Action {
     Tables(String),
     Upgrade(String),
     Sql(Option<String>),
+    Serve(Vec<String>),
+    Connect(Vec<String>),
     Unknown(String),
 }
 
 fn parse_args(args: &[String]) -> Action {
     let first = args.first().map(String::as_str);
     let file = args.get(1).cloned();
+    match first {
+        Some("serve") => return Action::Serve(args[1..].to_vec()),
+        Some("connect") => return Action::Connect(args[1..].to_vec()),
+        _ => {}
+    }
     if args.len() > 2 {
         return Action::Unknown(args[2].clone());
     }
@@ -236,7 +247,9 @@ fn run(action: Action) -> rustdb_common::Result<()> {
                 );
             }
         }
-        Action::Sql(_) | Action::Unknown(_) => unreachable!("handled in main"),
+        Action::Sql(_) | Action::Serve(_) | Action::Connect(_) | Action::Unknown(_) => {
+            unreachable!("handled in main")
+        }
     }
     Ok(())
 }
@@ -258,15 +271,44 @@ fn sql(file: Option<String>) -> rustdb_common::Result<bool> {
             out.out("No database is open: use .open FILE\n");
         }
     }
-    let options = if interactive {
-        Options::INTERACTIVE
-    } else {
-        Options::SCRIPT
+    run_shell(Shell::new(session, options(interactive)), &mut out)
+}
+
+/// `rustdb serve ...` and `rustdb connect ...`: `parse` reads the options, `run` does it
+/// and returns whether every statement succeeded.
+fn network<T>(
+    args: &[String],
+    help: &str,
+    parse: fn(&[String]) -> rustdb_common::Result<T>,
+    run: fn(T) -> rustdb_common::Result<bool>,
+) -> ExitCode {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{help}");
+        return ExitCode::SUCCESS;
+    }
+    let command = match parse(args) {
+        Ok(command) => command,
+        Err(e) => {
+            eprintln!("rustdb: {e}\n\n{help}");
+            return ExitCode::from(2);
+        }
     };
-    let mut shell = Shell::new(session, options);
-    let ok = shell.run(std::io::stdin().lock(), &mut out);
-    shell.close()?;
-    Ok(ok)
+    finish(run(command))
+}
+
+/// The exit code, and the error on stderr.
+fn finish(result: rustdb_common::Result<bool>) -> ExitCode {
+    match result {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("rustdb: {e}");
+            if matches!(e, rustdb_common::Error::Locked(_)) {
+                eprintln!("If `rustdb serve` has it open, use `rustdb connect` instead.");
+            }
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -277,21 +319,12 @@ fn main() -> ExitCode {
             eprintln!("rustdb: unknown argument '{arg}'\n\n{HELP}");
             ExitCode::from(2)
         }
-        Action::Sql(file) => match sql(file) {
-            Ok(true) => ExitCode::SUCCESS,
-            Ok(false) => ExitCode::FAILURE,
-            Err(e) => {
-                eprintln!("rustdb: {e}");
-                ExitCode::FAILURE
-            }
-        },
-        action => match run(action) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("rustdb: {e}");
-                ExitCode::FAILURE
-            }
-        },
+        Action::Sql(file) => finish(sql(file)),
+        Action::Serve(args) => network(&args, SERVE_HELP, Serve::parse, |serve| {
+            serve.run().map(|()| true)
+        }),
+        Action::Connect(args) => network(&args, CONNECT_HELP, Connect::parse, Connect::run),
+        action => finish(run(action).map(|()| true)),
     }
 }
 

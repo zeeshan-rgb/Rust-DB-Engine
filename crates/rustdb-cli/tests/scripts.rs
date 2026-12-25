@@ -9,14 +9,33 @@
 
 use std::path::{Path, PathBuf};
 
-use rustdb_cli::shell::{Capture, Options, Shell};
-use rustdb_execution::Session;
+use rustdb_cli::shell::{Capture, Options, Shell, Target};
+use rustdb_execution::{Engine, Session};
+use rustdb_protocol::{Client, Login};
+use rustdb_server::{Config, Server};
 
 fn run_script(sql: &str, db: &Path) -> String {
     let mut session = Session::new();
     session.open(db).unwrap();
+    run_in(session, sql)
+}
+
+/// The same, with a server on the database and the shell connected to it.
+fn run_on_server(sql: &str, db: &Path) -> String {
+    let config = Config {
+        address: "127.0.0.1:0".parse().unwrap(),
+        ..Config::default()
+    };
+    let server = Server::start(Engine::create(db).unwrap(), config).unwrap();
+    let client = Client::connect(&server.address().to_string(), &Login::default()).unwrap();
+    let text = run_in(client, sql);
+    server.stop().unwrap();
+    text
+}
+
+fn run_in(target: impl Into<Target>, sql: &str) -> String {
     let mut shell = Shell::new(
-        session,
+        target,
         Options {
             prompt: false,
             stop_on_error: false,
@@ -67,6 +86,18 @@ fn scripts_give_their_expected_output() {
         if actual != expected {
             failures.push(format!(
                 "{name}: output differs\n--- expected\n{expected}--- actual\n{actual}"
+            ));
+        }
+        std::fs::remove_file(&db).unwrap();
+        let actual = run_on_server(&sql, &db);
+        // The one thing a server refuses for a reason of its own.
+        let expected = expected.replace(
+            "CREATE DATABASE makes another file and cannot run inside a transaction",
+            "CREATE DATABASE is not possible through a server: it makes a file",
+        );
+        if actual != expected {
+            failures.push(format!(
+                "{name}: output differs on a server\n--- expected\n{expected}--- actual\n{actual}"
             ));
         }
     }

@@ -1,0 +1,371 @@
+//! One connection, from the first message to the last.
+
+use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rustdb_catalog::{Row, Value};
+use rustdb_common::{Error, Result, StopSignal};
+use rustdb_execution::{Session, StatementResult};
+use rustdb_protocol::{
+    read_message, write_message, Describe, FrameError, Message, Transport, MAX_BEFORE_LOGIN,
+    MAX_REQUEST, PROTOCOL_VERSION,
+};
+
+use crate::{lock, Place, SessionHandle, Shared};
+
+/// Rows are sent in messages of about this many bytes.
+const ROWS_MESSAGE: usize = 64 * 1024;
+
+/// How long a client that is told goodbye may take to read it.
+const GOODBYE: Duration = Duration::from_millis(500);
+
+/// What the thread that runs statements hears from others.
+pub(crate) enum Event {
+    Request(Request, StopSignal),
+    /// The client said goodbye or is gone.
+    Left(&'static str),
+    /// The client sent something it must not.
+    Misbehaved(String),
+    ServerStops,
+}
+
+pub(crate) enum Request {
+    Execute(String),
+    Describe(Describe),
+}
+
+/// Tells a client why it is not served.
+pub(crate) fn refuse(mut transport: Transport, why: &str) {
+    let _ = transport.control.write_timeout(GOODBYE);
+    let _ = write_message(&mut transport.writer, &Message::Closing(why.into()));
+    transport.control.finish_writing();
+    // Closing with its Hello unread could destroy the message on its way.
+    let soon = Instant::now() + Duration::from_millis(50);
+    transport.control.read_until(Some(soon));
+    let _ = transport.reader.read(&mut [0; 1024]);
+    transport.control.close();
+}
+
+/// The connection's main thread.
+pub(crate) fn serve(place: &Place, transport: Transport) {
+    let shared = &place.shared;
+    let control = transport.control.clone();
+    let ending = match let_in(shared, transport) {
+        Ok(client) => {
+            shared.log(&format!("connection {}: connected", place.id));
+            client.run(place)
+        }
+        Err(why) => why,
+    };
+    control.close();
+    shared.log(&format!("connection {}: closed, {ending}", place.id));
+}
+
+struct Client {
+    transport: Transport,
+    session: Session,
+}
+
+/// Reads the first message and answers it. The error says why the client is not let in.
+fn let_in(shared: &Arc<Shared>, mut transport: Transport) -> std::result::Result<Client, String> {
+    let config = &shared.config;
+    let broke = |e: io::Error| format!("before it was let in: {e}");
+    let control = transport.control.clone();
+    control.read_until(Instant::now().checked_add(config.login_timeout));
+    control.write_timeout(config.write_timeout).map_err(broke)?;
+    match read_message(&mut transport.reader, MAX_BEFORE_LOGIN) {
+        Ok(Message::Hello { version, .. }) if version != PROTOCOL_VERSION => {
+            let why = format!(
+                "this server speaks version {PROTOCOL_VERSION} of the protocol, and the client \
+                 version {version}: use the same RustDB on both sides"
+            );
+            refuse(transport, &why);
+            return Err(why);
+        }
+        Ok(Message::Hello { .. }) => {}
+        // Not a word to whoever does not speak the protocol.
+        Ok(other) => return Err(format!("its first message was {}", other.name())),
+        Err(FrameError::Closed) => return Err("without a word".into()),
+        Err(FrameError::Io(e)) => return Err(broke(e)),
+        Err(FrameError::Malformed(e)) => return Err(e.to_string()),
+    }
+    let Some(engine) = shared.engine() else {
+        refuse(transport, "the server is shutting down");
+        return Err("the server is shutting down".into());
+    };
+    let mut session = Session::connect(&engine);
+    session.set_remote();
+    session.set_busy_timeout(config.busy_timeout);
+    session.set_time_limit(config.statement_timeout);
+    session.set_max_memory(config.max_memory);
+    let database = match engine.path().file_name() {
+        Some(name) => name.to_string_lossy().into_owned(),
+        None => String::new(),
+    };
+    let welcome = Message::Welcome {
+        version: PROTOCOL_VERSION,
+        server: rustdb_common::VERSION.into(),
+        database,
+    };
+    write_message(&mut transport.writer, &welcome).map_err(broke)?;
+    control.read_until(None);
+    Ok(Client { transport, session })
+}
+
+impl Client {
+    /// Answers requests until the connection ends. Returns why it did.
+    fn run(self, place: &Place) -> String {
+        let Client {
+            transport,
+            mut session,
+        } = self;
+        let Transport {
+            reader,
+            mut writer,
+            control,
+        } = transport;
+        let shared = &place.shared;
+        let (events, inbox) = mpsc::channel();
+        let handle = SessionHandle {
+            events: events.clone(),
+            running: Arc::default(),
+        };
+        if !shared.let_in(place.id, handle.clone()) {
+            let _ = events.send(Event::ServerStops);
+        }
+        let answering = Arc::new(AtomicBool::new(false));
+        let (reader_done, wait_for_reader) = mpsc::channel::<()>();
+        let listening = {
+            let (handle, answering) = (handle, Arc::clone(&answering));
+            thread::Builder::new()
+                .name(format!("reader {}", place.id))
+                .spawn(move || {
+                    let _done = reader_done; // Dropped when the thread ends.
+                    listen(reader, &handle, &answering);
+                })
+        };
+        let listening = match listening {
+            Ok(thread) => thread,
+            Err(e) => return format!("cannot start a thread: {e}"),
+        };
+
+        let ending = answer(
+            shared,
+            place.id,
+            &inbox,
+            &answering,
+            &mut session,
+            &mut writer,
+        );
+        // Gives up the transaction and the place in line before the goodbyes.
+        drop(session);
+        if let Some(goodbye) = ending.goodbye {
+            let _ = control.write_timeout(GOODBYE);
+            let _ = write_message(&mut writer, &Message::Closing(goodbye));
+            control.finish_writing();
+            // The client closes when it has read that.
+            let _ = wait_for_reader.recv_timeout(GOODBYE);
+        }
+        control.close();
+        let _ = listening.join();
+        ending.why
+    }
+}
+
+/// The reading thread: passes requests on, and notices cancels and lost clients while a
+/// request is being answered.
+fn listen(mut reader: Box<dyn Read + Send>, session: &SessionHandle, answering: &AtomicBool) {
+    let end = |event: Event| {
+        lock(&session.running).stop();
+        let _ = session.events.send(event);
+    };
+    loop {
+        let request = match read_message(&mut reader, MAX_REQUEST) {
+            Ok(Message::Execute(sql)) => Request::Execute(sql),
+            Ok(Message::Describe(what)) => Request::Describe(what),
+            Ok(Message::Cancel) => {
+                lock(&session.running).stop();
+                continue;
+            }
+            Ok(Message::Bye) => return end(Event::Left("the client left")),
+            Err(FrameError::Closed | FrameError::Io(_)) => {
+                return end(Event::Left("the client is gone"))
+            }
+            Ok(other) => {
+                end(Event::Misbehaved(format!(
+                    "{} makes no sense here",
+                    other.name()
+                )));
+                break;
+            }
+            Err(FrameError::Malformed(e)) => {
+                end(Event::Misbehaved(e.to_string()));
+                break;
+            }
+        };
+        // One at a time: requests piling up here would have no limit.
+        if answering.swap(true, Ordering::SeqCst) {
+            end(Event::Misbehaved(
+                "a request before the last one was answered".into(),
+            ));
+            break;
+        }
+        // A new signal for each request, so that a late cancel cannot stop the next one.
+        let signal = StopSignal::new();
+        *lock(&session.running) = signal.clone();
+        if session
+            .events
+            .send(Event::Request(request, signal))
+            .is_err()
+        {
+            return;
+        }
+    }
+    // Closing with bytes unread could destroy the goodbye on its way: read them.
+    let _ = io::copy(&mut reader, &mut io::sink());
+}
+
+struct Ending {
+    /// For the log.
+    why: String,
+    /// For the client, if it can still hear it.
+    goodbye: Option<String>,
+}
+
+impl Ending {
+    fn told(why: impl Into<String>) -> Ending {
+        let why = why.into();
+        Ending {
+            goodbye: Some(why.clone()),
+            why,
+        }
+    }
+
+    fn untold(why: impl Into<String>) -> Ending {
+        Ending {
+            why: why.into(),
+            goodbye: None,
+        }
+    }
+}
+
+/// Runs requests as they come, until something ends the connection.
+fn answer(
+    shared: &Shared,
+    id: u64,
+    inbox: &Receiver<Event>,
+    answering: &AtomicBool,
+    session: &mut Session,
+    writer: &mut Box<dyn Write + Send>,
+) -> Ending {
+    loop {
+        let event = match shared.config.idle_transaction_timeout {
+            Some(limit) if session.in_transaction() => match inbox.recv_timeout(limit) {
+                Err(RecvTimeoutError::Timeout) => {
+                    return Ending::told(format!(
+                        "the transaction was idle for {} seconds and is rolled back: it kept \
+                         others from writing",
+                        limit.as_secs_f32()
+                    ))
+                }
+                other => other.ok(),
+            },
+            _ => inbox.recv().ok(),
+        };
+        let (request, signal) = match event {
+            Some(Event::Request(request, signal)) => (request, signal),
+            Some(Event::Left(why)) => return Ending::untold(why),
+            Some(Event::Misbehaved(what)) => return Ending::told(what),
+            Some(Event::ServerStops) => return Ending::told("the server is shutting down"),
+            None => return Ending::untold("its reader ended"),
+        };
+        session.set_stop_signal(signal);
+        let sent = match request {
+            Request::Execute(sql) => execute(shared, id, session, &sql, writer),
+            Request::Describe(what) => {
+                let text = match what {
+                    Describe::Tables => session.describe_tables(),
+                    Describe::Schema(table) => session.describe_schema(&table),
+                };
+                let message = match text {
+                    Ok(text) => Message::Text(text),
+                    Err(e) => Message::Failed((&e).into()),
+                };
+                write_message(writer, &message)
+            }
+        };
+        if session.engine().is_some_and(|engine| engine.is_stopped()) {
+            shared.broken();
+            return Ending::told("the server stopped after an internal error");
+        }
+        // Before Ready: the client may send its next request the moment it reads that.
+        answering.store(false, Ordering::SeqCst);
+        let ready = Message::Ready {
+            in_transaction: session.in_transaction(),
+        };
+        if let Err(e) = sent.and_then(|()| write_message(writer, &ready)) {
+            return Ending::untold(format!("it does not take its answers: {e}"));
+        }
+    }
+}
+
+/// Runs `sql`, sending each statement's result before the next one starts. An error
+/// means the client cannot be reached; the statements left do not run then.
+fn execute(
+    shared: &Shared,
+    id: u64,
+    session: &mut Session,
+    sql: &str,
+    writer: &mut Box<dyn Write + Send>,
+) -> io::Result<()> {
+    let mut sent = Ok(());
+    session.execute_each(sql, |result| {
+        if let Err(e @ (Error::Stopped(_) | Error::Io(_) | Error::Corrupt(_))) = &result {
+            shared.log(&format!("connection {id}: a statement failed: {e}"));
+        }
+        sent = send_result(result, writer);
+        sent.is_ok()
+    });
+    sent
+}
+
+fn send_result(
+    result: Result<StatementResult>,
+    writer: &mut Box<dyn Write + Send>,
+) -> io::Result<()> {
+    let message = match result {
+        Ok(StatementResult::Rows { columns, rows }) => {
+            write_message(writer, &Message::Columns(columns))?;
+            let mut part: Vec<Row> = Vec::new();
+            let mut size = 0;
+            for row in rows {
+                size += row.iter().map(size_of_value).sum::<usize>();
+                part.push(row);
+                if size >= ROWS_MESSAGE {
+                    write_message(writer, &Message::Rows(std::mem::take(&mut part)))?;
+                    size = 0;
+                }
+            }
+            if !part.is_empty() {
+                write_message(writer, &Message::Rows(part))?;
+            }
+            Message::EndOfRows
+        }
+        Ok(StatementResult::Affected { count }) => Message::Affected(count),
+        Ok(StatementResult::Done { message }) => Message::Done(message),
+        Ok(StatementResult::Explain { plan }) => Message::Plan(plan),
+        Err(e) => Message::Failed((&e).into()),
+    };
+    write_message(writer, &message)
+}
+
+fn size_of_value(value: &Value) -> usize {
+    match value {
+        Value::Text(text) => 5 + text.len(),
+        _ => 9,
+    }
+}

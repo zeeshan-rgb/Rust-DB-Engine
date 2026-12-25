@@ -1,4 +1,5 @@
-//! The SQL shell behind `rustdb sql [FILE]` (design note §12).
+//! The SQL shell behind `rustdb sql [FILE]` (design note §12), and behind `rustdb connect`
+//! (Phase 9), where a server runs the statements.
 //!
 //! It reads lines and collects them until a statement ends with `;` (outside a string
 //! or comment), then runs the collected text through a [`Session`]. A line starting
@@ -18,13 +19,17 @@
 //! Transactions (Phase 7 D9): the prompt shows an open one (`rustdb (transaction)> `).
 //! A transaction still open when the input ends (or at `.quit`, or when a script
 //! stops at an error) is rolled back, with a message on stderr.
+//!
+//! [`Interrupt`] stops the running statement from another thread (Ctrl+C).
 
 use std::io::{BufRead, Write};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use rustdb_catalog::Value;
-use rustdb_common::Error;
+use rustdb_common::{Error, StopSignal};
 use rustdb_execution::{Session, StatementResult};
+use rustdb_protocol::{Canceller, Client, Describe};
 
 /// Where the shell writes: results and prompts to `out`, errors to `err`.
 pub trait Output {
@@ -89,7 +94,7 @@ impl Options {
 }
 
 pub const HELP: &str = "\
-.open FILE        Open FILE, creating it if it does not exist
+.open FILE        Open FILE, creating it if it does not exist (not on a server)
 .tables           List the tables
 .schema [TABLE]   Show the CREATE TABLE and CREATE INDEX statements of every
                   table, or of one
@@ -101,11 +106,71 @@ BEGIN; ... COMMIT; keeps several statements together (ROLLBACK drops them). A
 transaction still open when the shell ends is rolled back.
 ";
 
-/// The shell: a session plus the reading loop.
+/// What runs the statements.
+pub enum Target {
+    /// This program, on a database file.
+    File(Session),
+    Server(Client),
+}
+
+impl From<Session> for Target {
+    fn from(session: Session) -> Target {
+        Target::File(session)
+    }
+}
+
+impl From<Client> for Target {
+    fn from(client: Client) -> Target {
+        Target::Server(client)
+    }
+}
+
+impl Target {
+    fn in_transaction(&self) -> bool {
+        match self {
+            Target::File(session) => session.in_transaction(),
+            Target::Server(client) => client.in_transaction(),
+        }
+    }
+}
+
+/// Stops the shell's running statement, from another thread.
+#[derive(Clone, Default)]
+pub struct Interrupt(Arc<Mutex<Running>>);
+
+#[derive(Default)]
+enum Running {
+    #[default]
+    Nothing,
+    Here(StopSignal),
+    There(Canceller),
+}
+
+impl Interrupt {
+    /// Asks the running statement to stop. Returns false if there is none, or if it was
+    /// asked before.
+    pub fn interrupt(&self) -> bool {
+        match std::mem::take(&mut *self.lock()) {
+            Running::Nothing => return false,
+            Running::Here(signal) => signal.stop(),
+            Running::There(canceller) => canceller.cancel(),
+        }
+        true
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Running> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The shell: what runs the statements, plus the reading loop.
 pub struct Shell {
-    session: Session,
+    target: Target,
     options: Options,
+    interrupt: Interrupt,
     failed: bool,
+    /// The server is gone: nothing more can run.
+    lost: bool,
 }
 
 /// What a dot command asks the loop to do next.
@@ -115,12 +180,19 @@ enum Next {
 }
 
 impl Shell {
-    pub fn new(session: Session, options: Options) -> Shell {
+    pub fn new(target: impl Into<Target>, options: Options) -> Shell {
         Shell {
-            session,
+            target: target.into(),
             options,
+            interrupt: Interrupt::default(),
             failed: false,
+            lost: false,
         }
+    }
+
+    /// Lets `interrupt` stop this shell's statements.
+    pub fn set_interrupt(&mut self, interrupt: Interrupt) {
+        self.interrupt = interrupt;
     }
 
     /// Reads and runs `input` to its end (or `.quit`, or the first error in script
@@ -133,7 +205,7 @@ impl Shell {
             if self.options.prompt {
                 out.out(if has_text(&buffer) {
                     "   ...> "
-                } else if self.session.in_transaction() {
+                } else if self.target.in_transaction() {
                     "rustdb (transaction)> "
                 } else {
                     "rustdb> "
@@ -162,7 +234,7 @@ impl Shell {
                     if let Next::Quit = self.dot_command(line.trim(), line_no, out) {
                         break;
                     }
-                    if self.failed && self.options.stop_on_error {
+                    if self.must_end() {
                         break;
                     }
                     continue;
@@ -172,13 +244,13 @@ impl Shell {
             if ends_statement(&buffer) {
                 self.statements(&buffer, start, out);
                 buffer.clear();
-                if self.failed && self.options.stop_on_error {
+                if self.must_end() {
                     break;
                 }
             }
         }
         // The last statement may lack its `;`.
-        if has_text(&buffer) && !(self.failed && self.options.stop_on_error) {
+        if has_text(&buffer) && !self.must_end() {
             self.statements(&buffer, start, out);
         }
         if self.options.prompt {
@@ -188,36 +260,84 @@ impl Shell {
         !self.failed
     }
 
+    /// Whether nothing more is to be read.
+    fn must_end(&self) -> bool {
+        self.lost || (self.failed && self.options.stop_on_error)
+    }
+
+    /// Runs statements on the target. The outer error means that the server is lost.
+    fn execute(
+        &mut self,
+        sql: &str,
+    ) -> (
+        Vec<rustdb_common::Result<StatementResult>>,
+        rustdb_common::Result<()>,
+    ) {
+        let mut results = Vec::new();
+        let ended = match &mut self.target {
+            Target::File(session) => {
+                let signal = StopSignal::new();
+                session.set_stop_signal(signal.clone());
+                *self.interrupt.lock() = Running::Here(signal);
+                results = session.execute(sql);
+                Ok(())
+            }
+            Target::Server(client) => {
+                *self.interrupt.lock() = Running::There(client.canceller());
+                client.execute_each(sql, |result| results.push(result))
+            }
+        };
+        *self.interrupt.lock() = Running::Nothing;
+        (results, ended)
+    }
+
     /// Rolls back a transaction left open at the end of the input (decision D9).
     fn roll_back_open_transaction(&mut self, out: &mut dyn Output) {
-        if !self.session.in_transaction() {
+        if !self.target.in_transaction() {
             return;
         }
-        match self.session.execute("ROLLBACK").pop() {
+        match self.execute("ROLLBACK").0.pop() {
             Some(Ok(_)) => out.err("rolled back the open transaction\n"),
             Some(Err(e)) => self.fail(out, &format!("could not roll back: {e}"), None),
             None => {}
         }
     }
 
-    /// Closes the open database, writing everything to its file.
-    pub fn close(mut self) -> rustdb_common::Result<()> {
-        self.session.close()
+    /// Closes the open database, writing everything to its file, or the connection.
+    pub fn close(self) -> rustdb_common::Result<()> {
+        match self.target {
+            Target::File(mut session) => session.close(),
+            Target::Server(_) => Ok(()),
+        }
     }
 
     fn statements(&mut self, sql: &str, start: usize, out: &mut dyn Output) {
-        for result in self.session.execute(sql) {
+        let (results, ended) = self.execute(sql);
+        for result in results {
             match result {
                 Ok(result) => out.out(&render(&result)),
                 Err(e) => {
                     self.error(out, e, start);
                     // A failed statement is undone on its own (Phase 7 §6).
-                    if !self.options.stop_on_error && self.session.in_transaction() {
+                    if !self.options.stop_on_error && self.target.in_transaction() {
                         out.err("the transaction is still open: COMMIT or ROLLBACK\n");
                     }
                 }
             }
         }
+        if let Err(e) = ended {
+            self.lose(out, &e, start);
+        }
+    }
+
+    /// The connection is gone, and with it the session on the server.
+    fn lose(&mut self, out: &mut dyn Output, e: &Error, line: usize) {
+        self.lost = true;
+        self.fail(out, &e.to_string(), Some(line));
+        out.err(
+            "an open transaction is rolled back; a statement that was not answered may or \
+             may not have been done\n",
+        );
     }
 
     fn error(&mut self, out: &mut dyn Output, e: Error, start: usize) {
@@ -254,8 +374,8 @@ impl Shell {
             }
             (".open", "") => Err(Error::InvalidInput(".open needs a FILE".into())),
             (".open", file) => self.open(unquote(file), out),
-            (".tables", "") => self.tables(out),
-            (".schema", table) => self.schema(table, out),
+            (".tables", "") => self.describe(Describe::Tables, out),
+            (".schema", table) => self.describe(Describe::Schema(table.into()), out),
             (".quit" | ".exit" | ".help" | ".tables", _) => {
                 Err(Error::InvalidInput(format!("{command} takes no arguments")))
             }
@@ -263,87 +383,44 @@ impl Shell {
                 "unknown command {command} (.help lists the commands)"
             ))),
         };
-        if let Err(e) = result {
-            self.fail(out, &e.to_string(), Some(line_no));
+        match result {
+            Err(e @ Error::Disconnected(_)) => self.lose(out, &e, line_no),
+            Err(e) => self.fail(out, &e.to_string(), Some(line_no)),
+            Ok(()) => {}
         }
         Next::Read
     }
 
     fn open(&mut self, file: &str, out: &mut dyn Output) -> rustdb_common::Result<()> {
-        if self.session.in_transaction() {
+        let Target::File(session) = &mut self.target else {
+            return Err(Error::InvalidInput(
+                ".open works on files: this shell is connected to a server".into(),
+            ));
+        };
+        if session.in_transaction() {
             return Err(Error::InvalidInput(
                 "a transaction is open: COMMIT or ROLLBACK it before .open".into(),
             ));
         }
         let existed = Path::new(file).exists();
-        self.session.open(file)?;
+        session.open(file)?;
         let verb = if existed { "opened" } else { "created" };
         out.out(&format!("{verb} {file}\n"));
         Ok(())
     }
 
-    /// Runs `f` on the open database as the session sees it (Phase 7: a reader sees
-    /// the last commit, the session's own transaction included).
-    fn read<R>(
-        &mut self,
-        f: impl FnOnce(&mut rustdb_catalog::Database) -> rustdb_common::Result<R>,
-    ) -> rustdb_common::Result<R> {
-        if self.session.path().is_none() {
-            return Err(Error::InvalidInput(
+    /// Prints a text about the open database.
+    fn describe(&mut self, what: Describe, out: &mut dyn Output) -> rustdb_common::Result<()> {
+        let text = match &mut self.target {
+            Target::Server(client) => client.describe(what),
+            Target::File(session) if session.path().is_none() => Err(Error::InvalidInput(
                 "no database is open: open one first (.open FILE)".into(),
-            ));
-        }
-        self.session.read_database(f)
-    }
-
-    fn tables(&mut self, out: &mut dyn Output) -> rustdb_common::Result<()> {
-        let mut names: Vec<String> =
-            self.read(|db| Ok(db.tables().iter().map(|t| t.name.clone()).collect()))?;
-        names.sort();
-        if names.is_empty() {
-            out.out("no tables\n");
-        }
-        for name in names {
-            out.out(&format!("{name}\n"));
-        }
-        Ok(())
-    }
-
-    fn schema(&mut self, table: &str, out: &mut dyn Output) -> rustdb_common::Result<()> {
-        let text = self.read(|db| {
-            let mut schemas = if table.is_empty() {
-                db.tables().into_iter().cloned().collect()
-            } else {
-                vec![db.table(table)?.clone()]
-            };
-            schemas.sort_by(|a, b| a.name.cmp(&b.name));
-            let mut text = String::new();
-            if schemas.is_empty() {
-                text.push_str("no tables\n");
-            }
-            for schema in schemas {
-                text.push_str(&format!("CREATE TABLE {schema};\n"));
-                // The PRIMARY KEY index is part of CREATE TABLE.
-                for index in db.table_indexes(&schema.name)? {
-                    if index.primary {
-                        continue;
-                    }
-                    let columns: Vec<&str> = index
-                        .columns
-                        .iter()
-                        .map(|&c| schema.columns[c].name.as_str())
-                        .collect();
-                    let unique = if index.unique { "UNIQUE " } else { "" };
-                    text.push_str(&format!(
-                        "CREATE {unique}INDEX {} ON {} ({});\n",
-                        index.name,
-                        schema.name,
-                        columns.join(", ")
-                    ));
-                }
-            }
-            Ok(text)
-        })?;
+            )),
+            Target::File(session) => match what {
+                Describe::Tables => session.describe_tables(),
+                Describe::Schema(table) => session.describe_schema(&table),
+            },
+        }?;
         out.out(&text);
         Ok(())
     }

@@ -1,0 +1,14 @@
+[package]
+name = "rustdb-server"
+description = "RustDB server: many clients on one open database"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rustdb-common.workspace = true
+rustdb-catalog.workspace = true
+rustdb-execution.workspace = true
+rustdb-protocol.workspace = true
