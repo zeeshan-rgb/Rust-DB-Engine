@@ -18,6 +18,7 @@ path = "src/main.rs"
 rustdb-server.workspace = true
 rustdb-protocol.workspace = true
 ctrlc.workspace = true
+rpassword.workspace = true
 rustdb-common.workspace = true
 rustdb-storage.workspace = true
 rustdb-catalog.workspace = true

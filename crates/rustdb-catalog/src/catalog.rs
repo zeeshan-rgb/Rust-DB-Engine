@@ -34,7 +34,8 @@
 //! The fixed fields come first, so changing the root (REINDEX) never changes the size.
 //!
 //! **Statistics records** (format version 4, Phase 8) start with the marker
-//! `u32::MAX`, which is never a table id; see [`crate::stats`].
+//! `u32::MAX`, which is never a table id; see [`crate::stats`]. **Security records**
+//! (format version 5, Phase 10) start with `u32::MAX - 1`; see [`crate::users`].
 //!
 //! **Size limit.** A catalog record is one slotted-page record, so it can be at most
 //! [`MAX_CATALOG_RECORD_SIZE`] (4048) bytes. Its exact size is
@@ -56,11 +57,16 @@ use crate::stats::{self, TableStatistics, STATISTICS_MARKER};
 use crate::types::{
     check_new_column, check_new_table, normalize_name, Column, DataType, TableId, TableSchema,
 };
+use crate::users::{Users, SECURITY_MARKER};
 
 /// Indexes, and their catalog records, exist from file format 2 on.
 pub(crate) const FIRST_FORMAT_WITH_INDEXES: u32 = 2;
 /// Statistics records exist from file format 4 on.
 const FIRST_FORMAT_WITH_STATISTICS: u32 = 4;
+/// Users and rights exist from file format 5 on.
+const FIRST_FORMAT_WITH_USERS: u32 = 5;
+/// Ids above this are markers of other records.
+const MAX_ID: u32 = SECURITY_MARKER - 1;
 
 const FLAG_NOT_NULL: u8 = 1;
 const FLAG_PRIMARY_KEY: u8 = 2;
@@ -136,8 +142,9 @@ pub struct Catalog {
     statistics: BTreeMap<TableId, Arc<TableStatistics>>,
     /// Where each statistics record is stored.
     statistics_records: BTreeMap<stats::RecordKey, RowId>,
-    /// Last page of the catalog chain (`None` until the first table is created).
-    last_page: Option<PageId>,
+    pub(crate) users: Arc<Users>,
+    /// Last page of the catalog chain (`None` until the first record is written).
+    pub(crate) last_page: Option<PageId>,
     next_id: TableId,
 }
 
@@ -149,6 +156,7 @@ impl Catalog {
             indexes: BTreeMap::new(),
             statistics: BTreeMap::new(),
             statistics_records: BTreeMap::new(),
+            users: Arc::default(),
             last_page: None,
             next_id: 1,
         };
@@ -198,6 +206,22 @@ impl Catalog {
                 found_statistics.push((key, record));
                 continue;
             }
+            if bytes.len() >= 4 && bytes[..4] == SECURITY_MARKER.to_le_bytes() {
+                if pool.header().format_version < FIRST_FORMAT_WITH_USERS {
+                    return Err(Error::Corrupt(format!(
+                        "catalog record {rid} is a security record, but the file uses \
+                         format {}, which has none",
+                        pool.header().format_version
+                    )));
+                }
+                if let Some(id) = catalog.users_mut().load(&bytes, rid)? {
+                    if !ids.insert(id) {
+                        return Err(Error::Corrupt(format!("two things have the id {id}")));
+                    }
+                    catalog.next_id = catalog.next_id.max(id.saturating_add(1));
+                }
+                continue;
+            }
             let info = decode_table(&bytes, rid)?;
             let id = info.schema.id;
             if !ids.insert(id) || catalog.tables.contains_key(&info.schema.name) {
@@ -227,6 +251,9 @@ impl Catalog {
         catalog.last_page = Chain::CATALOG.pages(pool, root)?.last().copied();
         catalog.check_indexes(pool.page_count())?;
         catalog.load_statistics(found_statistics)?;
+        catalog
+            .users
+            .check(|id| catalog.tables.values().any(|t| t.schema.id == id))?;
         Ok(catalog)
     }
 
@@ -419,10 +446,22 @@ impl Catalog {
     /// are written with it before the index record exists.
     pub(crate) fn take_id(&mut self) -> Result<u32> {
         let id = self.next_id;
-        self.next_id = id
-            .checked_add(1)
-            .ok_or_else(|| Error::InvalidInput("no ids left".into()))?;
+        if id > MAX_ID {
+            return Err(Error::InvalidInput("no ids left".into()));
+        }
+        self.next_id = id + 1;
         Ok(id)
+    }
+
+    /// The last page of the catalog, which is made now if there is none yet.
+    pub(crate) fn last_page_or_new(&mut self, pool: &mut BufferPool) -> Result<PageId> {
+        if let Some(page) = self.last_page {
+            return Ok(page);
+        }
+        let root = Chain::CATALOG.create_page(pool)?;
+        pool.set_catalog_root(Some(root))?;
+        self.last_page = Some(root);
+        Ok(root)
     }
 
     /// Writes the record of a new index whose tree already exists. The caller has
@@ -519,7 +558,7 @@ impl Catalog {
         if self.tables.contains_key(&name) {
             return Err(Error::InvalidInput(format!("table {name} already exists")));
         }
-        let id = self.next_id;
+        let id = self.take_id()?;
         let mut info = TableInfo {
             schema: TableSchema { id, name, columns },
             first_page: PageId(1),
@@ -540,23 +579,12 @@ impl Catalog {
         // Order: catalog page if needed, the table's first page, then the catalog
         // record. Since Phase 6 the order does not matter for crashes: all of it is
         // one transaction, committed or lost together.
-        let catalog_last = match self.last_page {
-            Some(page) => page,
-            None => {
-                let root = Chain::CATALOG.create_page(pool)?;
-                pool.set_catalog_root(Some(root))?;
-                self.last_page = Some(root);
-                root
-            }
-        };
+        let catalog_last = self.last_page_or_new(pool)?;
         info.first_page = Chain::table(id).create_page(pool)?;
         info.last_page = info.first_page;
         let (rid, last) = Chain::CATALOG.insert(pool, catalog_last, &encode_table(&info))?;
         self.last_page = Some(last);
         info.catalog_rid = rid;
-        self.next_id = id
-            .checked_add(1)
-            .ok_or_else(|| Error::InvalidInput("no table ids left".into()))?;
         self.tables.insert(info.schema.name.clone(), info);
         Ok(id)
     }
@@ -575,6 +603,8 @@ impl Catalog {
         self.tables.remove(&info.schema.name);
         self.remove_statistics(pool, |k| stats::is_of_table(k, info.schema.id))?;
         self.statistics.remove(&info.schema.id);
+        self.users_mut()
+            .remove_rights(pool, |_, table| table == info.schema.id)?;
         Chain::table(info.schema.id).free_all(pool, info.first_page)
     }
 
@@ -723,7 +753,7 @@ fn decode_index(bytes: &[u8], rid: RowId) -> Result<IndexInfo> {
     })
 }
 
-fn put_name(out: &mut Vec<u8>, name: &str) {
+pub(crate) fn put_name(out: &mut Vec<u8>, name: &str) {
     out.extend_from_slice(&(name.len() as u16).to_le_bytes());
     out.extend_from_slice(name.as_bytes());
 }
@@ -780,12 +810,20 @@ fn decode_table(bytes: &[u8], rid: RowId) -> Result<TableInfo> {
     })
 }
 
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
 }
 
 impl Reader<'_> {
+    pub(crate) fn new(buf: &[u8]) -> Reader<'_> {
+        Reader { buf, pos: 0 }
+    }
+
+    pub(crate) fn at_end(&self) -> bool {
+        self.pos == self.buf.len()
+    }
+
     fn take(&mut self, n: usize) -> Option<&[u8]> {
         let end = self.pos.checked_add(n).filter(|&e| e <= self.buf.len())?;
         let out = &self.buf[self.pos..end];
@@ -793,7 +831,7 @@ impl Reader<'_> {
         Some(out)
     }
 
-    fn u8(&mut self) -> Option<u8> {
+    pub(crate) fn u8(&mut self) -> Option<u8> {
         self.take(1).map(|b| b[0])
     }
 
@@ -801,12 +839,12 @@ impl Reader<'_> {
         self.take(2).map(|b| u16::from_le_bytes([b[0], b[1]]))
     }
 
-    fn u32(&mut self) -> Option<u32> {
+    pub(crate) fn u32(&mut self) -> Option<u32> {
         self.take(4)
             .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    fn name(&mut self) -> Option<String> {
+    pub(crate) fn name(&mut self) -> Option<String> {
         let len = self.u16()? as usize;
         // Returned as stored; `decode_table` checks it is already normalized.
         let text = std::str::from_utf8(self.take(len)?).ok()?;

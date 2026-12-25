@@ -1,0 +1,5 @@
+# Random numbers on Windows from ProcessPrng's older sibling: the newer way needs a tool
+# (dlltool with an assembler) that the GNU toolchain of Rust does not bring along. The
+# numbers are the same.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["--cfg", "getrandom_backend=\"windows_legacy\""]

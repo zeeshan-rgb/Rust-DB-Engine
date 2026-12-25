@@ -32,6 +32,7 @@ fn rustdb(dir: &Path, args: &[&str]) -> Command {
     command
         .args(args)
         .current_dir(dir)
+        .env_remove("RUSTDB_PASSWORD")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -60,7 +61,11 @@ struct Serving {
 
 impl Serving {
     fn start(dir: &Path) -> Serving {
-        let mut child = rustdb(dir, &["serve", "t.rdb", "--port", "0"])
+        Serving::start_with(dir, &[])
+    }
+
+    fn start_with(dir: &Path, options: &[&str]) -> Serving {
+        let mut child = rustdb(dir, &[&["serve", "t.rdb", "--port", "0"], options].concat())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
@@ -279,4 +284,76 @@ fn ctrl_c_stops_the_server_cleanly_and_a_running_statement() {
     assert!(gone.contains("shutting down"), "{gone}");
     let (_, out, _) = run(&dir.0, &["sql", "t.rdb"], "SELECT COUNT(*) FROM t;\n");
     assert!(out.contains("1000"), "{out}");
+}
+
+#[test]
+fn users_log_in_through_the_program() {
+    let dir = Dir::new("users");
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rustdb-server/tests/data");
+    for name in ["localhost.cert.pem", "localhost.key.pem"] {
+        std::fs::copy(data.join(name), dir.0.join(name)).unwrap();
+    }
+    std::fs::write(dir.0.join("password"), "ann's password\r\nsecond line").unwrap();
+    assert_eq!(run(&dir.0, &["create", "t.rdb"], "").0, Some(0));
+    let script = "CREATE TABLE t (n INTEGER);\nCREATE TABLE u (n INTEGER);\n\
+                  CREATE USER root PASSWORD 'root''s password' ADMIN;\n\
+                  CREATE USER ann PASSWORD 'ann''s password';\nGRANT SELECT ON t TO ann;\n";
+    assert_eq!(run(&dir.0, &["sql", "t.rdb"], script).0, Some(0));
+    let options = [
+        "--tls-cert",
+        "localhost.cert.pem",
+        "--tls-key",
+        "localhost.key.pem",
+        "--audit-log",
+        "audit.txt",
+    ];
+    let server = Serving::start_with(&dir.0, &options);
+    let ca = ["--ca", "localhost.cert.pem", "--user", "ann"];
+    let connect = |more: &[&str], input| {
+        let args = [&["connect", &server.address][..], more].concat();
+        run(&dir.0, &args, input)
+    };
+    let file = [&ca[..], &["--password-file", "password"]].concat();
+    let (code, out, err) = connect(&file, ".tables\nSHOW GRANTS;\nSELECT * FROM u;\n");
+    assert_eq!(code, Some(1));
+    assert_eq!(
+        out,
+        "t\nuser | table | rights\n-----+-------+-------\nann  | t     | SELECT\n(1 row)\n"
+    );
+    assert!(
+        err.contains("permission denied: SELECT on table u"),
+        "{err}"
+    );
+    // Nobody to ask for the password.
+    let (code, _, err) = connect(&ca, "");
+    assert_eq!(code, Some(1));
+    assert!(err.contains("--password-file or RUSTDB_PASSWORD"), "{err}");
+    let (code, _, err) = connect(&["--user", "ann", "--password-file", "password"], "");
+    assert_eq!(code, Some(1));
+    assert!(err.contains("use --ca FILE"), "{err}");
+    std::fs::write(dir.0.join("wrong"), "ann's passwort").unwrap();
+    let wrong = [&ca[..], &["--password-file", "wrong"]].concat();
+    let (code, _, err) = connect(&wrong, "");
+    assert_eq!(code, Some(1));
+    assert!(err.contains("wrong user name or password"), "{err}");
+    drop(server);
+
+    let audit = std::fs::read_to_string(dir.0.join("audit.txt")).unwrap();
+    let lines: Vec<&str> = audit
+        .lines()
+        .map(|l| l.split_once(" audit: ").unwrap().1)
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "ann: logged in from 127.0.0.1",
+            "ann: denied: SELECT on table u (or there is no such table)",
+            "ann: login from 127.0.0.1 failed: permission denied: wrong user name or password",
+        ]
+    );
+    // Not without users and a certificate.
+    let args = ["serve", "t.rdb", "--port", "0", "--listen", "0.0.0.0"];
+    let (code, _, err) = run(&dir.0, &args, "");
+    assert_eq!(code, Some(1));
+    assert!(err.contains("there is no certificate"), "{err}");
 }

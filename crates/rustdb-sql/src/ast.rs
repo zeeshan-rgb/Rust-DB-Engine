@@ -67,6 +67,75 @@ pub enum Statement {
     Commit,
     /// `ROLLBACK [TRANSACTION]` (Phase 7, D1).
     Rollback,
+    /// `CREATE USER name PASSWORD 'text' [ADMIN]` (this and the following: Phase 10).
+    CreateUser {
+        name: String,
+        password: Password,
+        admin: bool,
+    },
+    /// `ALTER USER name PASSWORD 'text'`.
+    SetPassword {
+        name: String,
+        password: Password,
+    },
+    /// `DROP USER name`.
+    DropUser {
+        name: String,
+    },
+    /// `GRANT right, ... ON table TO user`.
+    Grant {
+        rights: Vec<Right>,
+        table: String,
+        user: String,
+    },
+    /// `REVOKE right, ... ON table FROM user`.
+    Revoke {
+        rights: Vec<Right>,
+        table: String,
+        user: String,
+    },
+    /// `SHOW USERS`.
+    ShowUsers,
+    /// `SHOW GRANTS`.
+    ShowGrants,
+}
+
+/// A password in a statement. It never prints itself, so that no message or log shows it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Password(pub String);
+
+impl fmt::Debug for Password {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("'********'")
+    }
+}
+
+/// What `GRANT` gives and `REVOKE` takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Right {
+    Select,
+    Insert,
+    Update,
+    Delete,
+    All,
+}
+
+impl Right {
+    fn as_str(self) -> &'static str {
+        match self {
+            Right::Select => "SELECT",
+            Right::Insert => "INSERT",
+            Right::Update => "UPDATE",
+            Right::Delete => "DELETE",
+            Right::All => "ALL",
+        }
+    }
+}
+
+impl fmt::Display for Right {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 impl Statement {
@@ -667,6 +736,38 @@ impl fmt::Display for Statement {
             Statement::Begin => write!(f, "BEGIN"),
             Statement::Commit => write!(f, "COMMIT"),
             Statement::Rollback => write!(f, "ROLLBACK"),
+            Statement::CreateUser {
+                name,
+                password,
+                admin,
+            } => {
+                let admin = if *admin { " ADMIN" } else { "" };
+                write!(f, "CREATE USER {name} PASSWORD {password:?}{admin}")
+            }
+            Statement::SetPassword { name, password } => {
+                write!(f, "ALTER USER {name} PASSWORD {password:?}")
+            }
+            Statement::DropUser { name } => write!(f, "DROP USER {name}"),
+            Statement::Grant {
+                rights,
+                table,
+                user,
+            } => {
+                f.write_str("GRANT ")?;
+                list(f, rights)?;
+                write!(f, " ON {table} TO {user}")
+            }
+            Statement::Revoke {
+                rights,
+                table,
+                user,
+            } => {
+                f.write_str("REVOKE ")?;
+                list(f, rights)?;
+                write!(f, " ON {table} FROM {user}")
+            }
+            Statement::ShowUsers => write!(f, "SHOW USERS"),
+            Statement::ShowGrants => write!(f, "SHOW GRANTS"),
         }
     }
 }

@@ -589,7 +589,7 @@ impl Database {
     /// Phase 6 decision D9). It checks the whole file first and writes the new version
     /// number last.
     ///
-    /// From format 3 (Phase 8 decision D3) nothing else changes: the log is replayed if
+    /// From formats 3 and 4 (Phase 8 decision D3) nothing else changes: the log is replayed if
     /// needed, and the new version number is one logged transaction, so a crash leaves
     /// the old file or the upgraded one.
     ///

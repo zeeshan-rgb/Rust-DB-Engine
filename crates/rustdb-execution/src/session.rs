@@ -21,18 +21,30 @@
 //! SELECTs see the last commit, and their changes wait (up to the busy timeout, then
 //! fail as busy). A changing statement outside `BEGIN` is a writer for its own length.
 //! See docs/phase7/TRANSACTIONS_DESIGN.md.
+//!
+//! **Users** (Phase 10): a session may do everything, unless [`Session::set_remote`] was
+//! called. Then, once the database has users, [`Session::log_in`] comes first, and every
+//! statement is checked against the user's rights, in the same state of the database it
+//! runs in. See docs/phase10/SECURITY_DESIGN.md.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
-use rustdb_catalog::{Database, TablesReport};
+use rustdb_catalog::{Database, Rights, TablesReport, Value};
 use rustdb_common::{Error, Result, StopSignal};
+use rustdb_sql::ast::Right;
 use rustdb_sql::Statement;
 use rustdb_transaction::{Connection, Engine};
 
+use crate::access::{Identity, Power};
 use crate::binder::bind;
 use crate::executor::{execute_with, Limits, StatementResult};
+use crate::password;
 use crate::planner::Optimizer;
+
+/// Gets a line for each change of users and rights, and each refused statement.
+pub type Audit = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// The open database, and the place SQL statements run.
 #[derive(Default)]
@@ -42,6 +54,8 @@ pub struct Session {
     max_memory: Option<usize>,
     /// Used through a server: statements may not touch other files.
     remote: bool,
+    identity: Identity,
+    audit: Option<Audit>,
 }
 
 struct Open {
@@ -148,9 +162,44 @@ impl Session {
     }
 
     /// For a session used through a server: refuses CREATE DATABASE, which would make
-    /// files on the server's disk.
+    /// files on the server's disk, and everything until [`Session::log_in`] if the
+    /// database has users.
     pub fn set_remote(&mut self) {
         self.remote = true;
+        self.identity = Identity::Guest;
+    }
+
+    /// Where to report security events.
+    pub fn set_audit(&mut self, audit: Audit) {
+        self.audit = Some(audit);
+    }
+
+    /// Whether the database has users, so that a remote session must log in.
+    /// Does not wait for other sessions.
+    pub fn has_users(&self) -> bool {
+        self.engine()
+            .is_some_and(|engine| !engine.users().is_empty())
+    }
+
+    /// Makes this session work for a user. A wrong name and a wrong password give the
+    /// same error after the same work.
+    pub fn log_in(&mut self, user: &str, password: &str) -> Result<()> {
+        // As of the last commit, without waiting behind a long statement. Should it be out
+        // of date a moment later, the first statement notices.
+        let users = self.engine().map(Engine::users).unwrap_or_default();
+        let found = users.get(user).ok().cloned();
+        let hash = found.as_ref().map(|user| user.password_hash.as_str());
+        match (password::matches(password, hash), found) {
+            (true, Some(user)) => {
+                self.identity = Identity::User {
+                    id: user.id,
+                    name: user.name,
+                    password_hash: user.password_hash,
+                };
+                Ok(())
+            }
+            _ => Err(Error::Denied("wrong user name or password".into())),
+        }
     }
 
     /// How this session's statements are planned from now on. Only for tests and
@@ -160,15 +209,34 @@ impl Session {
     }
 
     /// Runs `f` on the database as this session sees it, for things that are not SQL
-    /// (the shell's `.tables`). `f` must only read.
+    /// (benchmarks). `f` must only read. For administrators.
     pub fn read_database<R>(&mut self, f: impl FnOnce(&mut Database) -> Result<R>) -> Result<R> {
-        self.connection()?.read(f)
+        self.read_with_power(|db, power| {
+            power.need_admin("read everything")?;
+            f(db)
+        })
+    }
+
+    fn read_with_power<R>(
+        &mut self,
+        f: impl FnOnce(&mut Database, Power) -> Result<R>,
+    ) -> Result<R> {
+        let identity = self.identity.clone();
+        self.connection()?.read(|db| {
+            let power = identity.power(db)?;
+            f(db, power)
+        })
     }
 
     /// The names of the tables, one per line (the shell's `.tables`).
     pub fn describe_tables(&mut self) -> Result<String> {
-        self.read_database(|db| {
-            let mut names: Vec<&str> = db.tables().iter().map(|t| t.name.as_str()).collect();
+        self.read_with_power(|db, power| {
+            let mut names: Vec<&str> = db
+                .tables()
+                .into_iter()
+                .filter(|t| power.sees(db, t))
+                .map(|t| t.name.as_str())
+                .collect();
             names.sort_unstable();
             if names.is_empty() {
                 return Ok("no tables\n".into());
@@ -180,11 +248,18 @@ impl Session {
     /// The CREATE statements of `table`, or of every table if it is empty (the shell's
     /// `.schema`).
     pub fn describe_schema(&mut self, table: &str) -> Result<String> {
-        self.read_database(|db| {
+        let no_table = || Error::InvalidInput(format!("no table named {table}"));
+        self.read_with_power(|db, power| {
             let mut schemas: Vec<_> = if table.is_empty() {
-                db.tables().into_iter().cloned().collect()
+                db.tables()
+                    .into_iter()
+                    .filter(|t| power.sees(db, t))
+                    .cloned()
+                    .collect()
             } else {
-                vec![db.table(table)?.clone()]
+                // The same error for a hidden table and for none.
+                let table = db.table(table).ok().filter(|t| power.sees(db, t));
+                vec![table.cloned().ok_or_else(no_table)?]
             };
             schemas.sort_by(|a, b| a.name.cmp(&b.name));
             let mut text = String::new();
@@ -219,7 +294,11 @@ impl Session {
     /// Checks every table and index (`Database::check_tables`). Waits to be the only
     /// user of the database; refused inside a transaction.
     pub fn check_tables(&mut self) -> Result<TablesReport> {
-        self.connection()?.exclusive(|db| db.check_tables())
+        let identity = self.identity.clone();
+        self.connection()?.exclusive(|db| {
+            identity.power(db)?.need_admin("check the database")?;
+            db.check_tables()
+        })
     }
 
     /// Runs every statement in `sql`, in order. Returns one result per statement run;
@@ -250,6 +329,9 @@ impl Session {
         };
         for statement in &statements {
             let result = self.run(statement);
+            if let Err(Error::Denied(why)) = &result {
+                self.report(&format!("denied: {why}"));
+            }
             let failed = result.is_err();
             if !give(result) || failed {
                 return;
@@ -266,6 +348,12 @@ impl Session {
         }
     }
 
+    fn report(&self, what: &str) {
+        if let Some(audit) = &self.audit {
+            audit(&format!("{}: {what}", self.identity.name()));
+        }
+    }
+
     fn run(&mut self, statement: &Statement) -> Result<StatementResult> {
         if let Statement::CreateDatabase { name } = statement {
             return self.create_database(name);
@@ -274,6 +362,7 @@ impl Session {
             optimizer: self.optimizer.clone(),
             max_memory: self.max_memory,
         };
+        let identity = self.identity.clone();
         let connection = self.connection()?;
         let done = |message: &str| {
             Ok(StatementResult::Done {
@@ -282,6 +371,8 @@ impl Session {
         };
         match statement {
             Statement::Begin => {
+                // It keeps others from writing.
+                connection.read(|db| identity.power(db))?;
                 connection.begin()?;
                 done("started a transaction")
             }
@@ -293,9 +384,136 @@ impl Session {
                 connection.rollback()?;
                 done("rolled back")
             }
-            s if s.is_read_only() => connection.read(|db| execute_with(&bind(s, db)?, db, &limits)),
-            s => connection.write(|db| execute_with(&bind(s, db)?, db, &limits)),
+            Statement::CreateUser { .. }
+            | Statement::SetPassword { .. }
+            | Statement::DropUser { .. }
+            | Statement::Grant { .. }
+            | Statement::Revoke { .. } => self.manage_users(statement),
+            Statement::ShowUsers => self.read_with_power(|db, power| {
+                power.need_admin("list the users")?;
+                Ok(StatementResult::Rows {
+                    columns: vec!["user".into(), "admin".into()],
+                    rows: db
+                        .users()
+                        .map(|u| vec![Value::from(u.name.as_str()), Value::Boolean(u.admin)])
+                        .collect(),
+                })
+            }),
+            Statement::ShowGrants => self.read_with_power(|db, power| {
+                let mut tables = db.tables();
+                tables.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+                let mut rows = Vec::new();
+                for user in db.users() {
+                    if power != Power::Everything && power != Power::Granted(user.id) {
+                        continue;
+                    }
+                    for table in &tables {
+                        let rights = db.rights(user.id, table.id);
+                        if !rights.is_none() {
+                            rows.push(vec![
+                                Value::from(user.name.as_str()),
+                                Value::from(table.name.as_str()),
+                                Value::from(rights.to_string().as_str()),
+                            ]);
+                        }
+                    }
+                }
+                Ok(StatementResult::Rows {
+                    columns: vec!["user".into(), "table".into(), "rights".into()],
+                    rows,
+                })
+            }),
+            s => {
+                let run = |db: &mut Database| {
+                    let bound = bind(s, &identity.power(db)?.check(s, db)?)?;
+                    execute_with(&bound, db, &limits)
+                };
+                if s.is_read_only() {
+                    connection.read(run)
+                } else {
+                    connection.write(run)
+                }
+            }
         }
+    }
+
+    /// CREATE, ALTER and DROP USER, GRANT and REVOKE.
+    fn manage_users(&mut self, statement: &Statement) -> Result<StatementResult> {
+        if self.in_transaction() {
+            return Err(Error::InvalidInput(
+                "users and rights cannot be changed inside a transaction".into(),
+            ));
+        }
+        let own = matches!(
+            (&self.identity, statement),
+            (Identity::User { name: me, .. }, Statement::SetPassword { name, .. }) if me == name
+        );
+        let identity = self.identity.clone();
+        let allowed = |db: &Database| {
+            let power = identity.power(db)?;
+            if own {
+                return Ok(());
+            }
+            power.need_admin("manage users")
+        };
+        // Hashing takes a while: before it is this session's turn, and only for those
+        // who may.
+        let hash = match statement {
+            Statement::CreateUser { password, .. } | Statement::SetPassword { password, .. } => {
+                self.connection()?.read(|db| allowed(db))?;
+                password::hash(&password.0)?
+            }
+            _ => String::new(),
+        };
+        let remote = self.remote;
+        let message = self.connection()?.write(|db| {
+            allowed(db)?;
+            Ok(match statement {
+                Statement::CreateUser { name, admin, .. } => {
+                    db.create_user(name, &hash, *admin)?;
+                    let admin = if *admin { " (administrator)" } else { "" };
+                    format!("created user {name}{admin}")
+                }
+                Statement::SetPassword { name, .. } => {
+                    db.set_password(name, &hash)?;
+                    format!("changed the password of {name}")
+                }
+                Statement::DropUser { name } => {
+                    if remote && db.user(name).is_ok() && db.users().count() == 1 {
+                        return Err(Error::InvalidInput(format!(
+                            "{name} is the last user: without users nobody needs a password. \
+                             Use `rustdb sql` on the file itself"
+                        )));
+                    }
+                    db.drop_user(name)?;
+                    format!("dropped user {name}")
+                }
+                Statement::Grant {
+                    rights,
+                    table,
+                    user,
+                } => {
+                    let rights = rights_of(rights);
+                    db.grant(rights, table, user)?;
+                    format!("granted {rights} on {table} to {user}")
+                }
+                Statement::Revoke {
+                    rights,
+                    table,
+                    user,
+                } => {
+                    let rights = rights_of(rights);
+                    db.revoke(rights, table, user)?;
+                    format!("revoked {rights} on {table} from {user}")
+                }
+                _ => return Err(Error::InvalidInput("not about users".into())),
+            })
+        })?;
+        self.report(&message);
+        if let (true, Identity::User { password_hash, .. }) = (own, &mut self.identity) {
+            *password_hash = hash; // This session goes on.
+        }
+        Ok(StatementResult::Done { message })
     }
 
     /// Creates `name.rdb` next to the open database (or in the current folder), and
@@ -322,4 +540,16 @@ impl Session {
             message: format!("created database {name} ({})", file.display()),
         })
     }
+}
+
+fn rights_of(rights: &[Right]) -> Rights {
+    rights.iter().fold(Rights::NONE, |all, right| {
+        all.and(match right {
+            Right::Select => Rights::SELECT,
+            Right::Insert => Rights::INSERT,
+            Right::Update => Rights::UPDATE,
+            Right::Delete => Rights::DELETE,
+            Right::All => Rights::ALL,
+        })
+    })
 }

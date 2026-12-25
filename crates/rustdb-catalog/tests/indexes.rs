@@ -785,3 +785,41 @@ fn reindex_rebuilds_every_index_and_keeps_the_pages_balanced() {
     assert_eq!(set.len(), 2_000 - 667);
     assert!(db.reindex("nope").is_err());
 }
+
+/// The fixture has statistics, and its last change only in its log.
+#[test]
+fn a_format_4_file_is_refused_then_upgraded_with_its_log() {
+    let dir = TempDir::new();
+    let path = dir.file("old4.rdb");
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    std::fs::copy(data.join("format4.rdb"), &path).unwrap();
+    std::fs::copy(
+        data.join("format4.rdb-wal"),
+        rustdb_storage::wal_path(&path),
+    )
+    .unwrap();
+    let err = Database::open(&path)
+        .err()
+        .expect("a format 4 file was opened");
+    assert!(err.to_string().contains("uses file format 4"), "{err}");
+    let mut db = Database::open_read_only(&path).unwrap();
+    assert_eq!(db.check_tables().unwrap().rows, 161);
+    drop(db);
+
+    let report = Database::upgrade(&path).unwrap();
+    assert_eq!(
+        (report.from_version, report.to_version),
+        (4, FORMAT_VERSION)
+    );
+    let mut db = Database::open(&path).unwrap();
+    let check = db.check_tables().unwrap();
+    assert_eq!((check.tables, check.rows), (2, 161));
+    let rid = db.find_by_primary_key("customers", &41.into()).unwrap();
+    let row = db.get("customers", rid.unwrap()).unwrap().unwrap();
+    assert_eq!(row[1], Value::from("only in the log"));
+    assert_eq!(db.statistics("orders").unwrap().unwrap().rows, 120);
+    assert_eq!(db.users().count(), 0);
+    db.create_user("root", "a hash", true).unwrap();
+    db.close().unwrap();
+    assert_eq!(Database::open(&path).unwrap().users().count(), 1);
+}

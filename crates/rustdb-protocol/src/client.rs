@@ -19,6 +19,7 @@ use rustdb_execution::StatementResult;
 
 use crate::frame::{read_message, write_message, FrameError};
 use crate::message::{Describe, Message, PROTOCOL_VERSION};
+use crate::tls::TlsClient;
 use crate::transport::{lock, timed_out, Control, Transport};
 use crate::MAX_REPLY;
 
@@ -30,6 +31,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub struct Login {
     pub user: String,
     pub password: Option<String>,
+    /// Encrypts the connection, if the server proves with one of these certificates that
+    /// it is the right one.
+    pub trust: Option<TlsClient>,
 }
 
 type Writer = Arc<Mutex<Box<dyn Write + Send>>>;
@@ -62,8 +66,20 @@ impl Canceller {
 impl Client {
     /// Connects to `address` (`host:port`).
     pub fn connect(address: &str, login: &Login) -> Result<Client> {
-        let stream = open(address)?;
-        Client::start(Transport::plain(stream)?, login)
+        let mut transport = Transport::plain(open(address)?)?;
+        if let Some(trust) = &login.trust {
+            let deadline = Instant::now().checked_add(CONNECT_TIMEOUT);
+            transport.control.read_until(deadline);
+            transport = transport
+                .encrypted_client(trust, host(address))
+                .map_err(|e| {
+                    Error::Disconnected(format!(
+                        "no encrypted connection to {address}: {e} (does the server have \
+                         --tls-cert, and is it that certificate?)"
+                    ))
+                })?;
+        }
+        Client::start(transport, login)
     }
 
     /// Says hello on an open connection.
@@ -72,6 +88,7 @@ impl Client {
             reader,
             writer,
             control,
+            private,
         } = transport;
         control.read_until(Instant::now().checked_add(CONNECT_TIMEOUT));
         let mut client = Client {
@@ -93,6 +110,12 @@ impl Client {
                     let Some(password) = &login.password else {
                         return Err(Error::Denied("the server asks for a password".into()));
                     };
+                    if !private {
+                        return Err(Error::Denied(
+                            "a password is not sent to another computer unencrypted: use --ca"
+                                .into(),
+                        ));
+                    }
                     client.send(&Message::Password(password.clone()))?;
                 }
                 Message::Welcome {
@@ -268,6 +291,14 @@ impl Drop for Client {
         }
         self.control.close();
     }
+}
+
+/// `host:port` without the port, and an IPv6 address without its brackets.
+fn host(address: &str) -> &str {
+    let host = address.rsplit_once(':').map_or(address, |(host, _)| host);
+    host.strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host)
 }
 
 /// Connects to the first address of `address` that answers.

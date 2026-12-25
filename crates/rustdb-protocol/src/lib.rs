@@ -9,11 +9,13 @@
 pub mod client;
 pub mod frame;
 pub mod message;
-pub mod transport;
+pub mod tls;
+mod transport;
 
 pub use client::{Canceller, Client, Login};
 pub use frame::{read_message, write_message, FrameError};
 pub use message::{Describe, Failure, Message, MAGIC, PROTOCOL_VERSION};
+pub use tls::{TlsClient, TlsServer};
 pub use transport::{Control, Transport};
 
 /// The longest message a client may send: SQL text of up to 16 MB.

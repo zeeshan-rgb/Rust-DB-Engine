@@ -9,6 +9,7 @@
 //! - [`catalog`]: table and index definitions, stored on Metadata pages
 //! - [`index`]: index upkeep, index scans and the format upgrade (Phase 5)
 //! - [`stats`]: what `ANALYZE` counts, and its catalog records (Phase 8)
+//! - [`users`]: users and what they may do (Phase 10)
 //! - [`Database`]: one handle that ties it together (used by Phase 4)
 //!
 //! All page changes go through the `BufferPool`, inside its transactions: every
@@ -25,6 +26,7 @@ pub mod row;
 pub mod slotted;
 pub mod stats;
 pub mod types;
+pub mod users;
 
 #[cfg(test)]
 pub(crate) mod testutil;
@@ -43,3 +45,4 @@ pub use stats::{
     HISTOGRAM_RANGES, MAX_BOUND_SIZE,
 };
 pub use types::{Column, DataType, Row, TableId, TableSchema, Value};
+pub use users::{Rights, User, Users};

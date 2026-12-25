@@ -2,7 +2,7 @@
 //! two threads can use it at the same time.
 
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -16,6 +16,8 @@ pub struct Transport {
     pub reader: Box<dyn Read + Send>,
     pub writer: Box<dyn Write + Send>,
     pub control: Control,
+    /// Nobody on the way can read it: encrypted, or it stays on this computer.
+    pub private: bool,
 }
 
 /// Time limits and closing, from any thread.
@@ -25,11 +27,13 @@ pub struct Control(Tcp);
 impl Transport {
     /// The bytes as they are, not encrypted.
     pub fn plain(stream: TcpStream) -> io::Result<Transport> {
+        let private = stream.peer_addr()?.ip().is_loopback();
         let (tcp, control) = Tcp::new(stream)?;
         Ok(Transport {
             reader: Box::new(tcp.clone()),
             writer: Box::new(tcp),
             control,
+            private,
         })
     }
 }
@@ -50,6 +54,24 @@ impl Control {
         }
         let nothing = matches!(stream.peek(&mut [0]), Err(e) if timed_out(&e));
         stream.set_nonblocking(false).is_err() || !nothing
+    }
+
+    /// Who is on the other side.
+    pub fn peer(&self) -> io::Result<SocketAddr> {
+        self.0.stream.peer_addr()
+    }
+
+    /// Whether the other side starts an encrypted connection. Waits for its first byte,
+    /// and does not take it.
+    pub fn wants_encryption(&self) -> io::Result<bool> {
+        let mut first = [0];
+        let count = self.0.wait(|stream| stream.peek(&mut first))?;
+        const TLS_HANDSHAKE: u8 = 22;
+        Ok(count == 1 && first[0] == TLS_HANDSHAKE)
+    }
+
+    pub(crate) fn tcp(&self) -> Tcp {
+        self.0.clone()
     }
 
     /// A write fails when the other side takes no byte for this long.
@@ -98,10 +120,10 @@ impl Tcp {
         };
         Ok((tcp.clone(), Control(tcp)))
     }
-}
 
-impl Read for Tcp {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    /// Calls `f`, which reads, until it has something, the deadline passes, or the
+    /// connection is closed.
+    fn wait(&self, mut f: impl FnMut(&mut &TcpStream) -> io::Result<usize>) -> io::Result<usize> {
         loop {
             if self.closed.load(Ordering::SeqCst) {
                 return Err(io::ErrorKind::ConnectionAborted.into());
@@ -114,11 +136,17 @@ impl Read for Tcp {
                 return Err(io::ErrorKind::TimedOut.into());
             }
             self.stream.set_read_timeout(Some(left.min(CLOSED_CHECK)))?;
-            match (&*self.stream).read(buf) {
+            match f(&mut &*self.stream) {
                 Err(e) if timed_out(&e) => {}
                 other => return other,
             }
         }
+    }
+}
+
+impl Read for Tcp {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.wait(|stream| stream.read(buf))
     }
 }
 

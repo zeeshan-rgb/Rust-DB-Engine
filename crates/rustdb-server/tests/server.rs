@@ -586,7 +586,7 @@ fn only_this_computer_may_connect() {
         };
         let engine = Engine::create(dir.join("a.rdb")).unwrap();
         let err = Server::start(engine, config).err().unwrap().to_string();
-        assert!(err.contains("only this computer"), "{err}");
+        assert!(err.contains("has no users"), "{err}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

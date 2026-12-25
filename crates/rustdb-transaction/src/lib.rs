@@ -39,7 +39,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
-use rustdb_catalog::Database;
+use rustdb_catalog::{Database, Users};
 use rustdb_common::{Error, Result, StopSignal, Watch};
 
 /// How long a connection waits for the writer token by default (decision D5).
@@ -61,6 +61,8 @@ struct Shared {
     /// `None` after [`Engine::close`]. Only locked by the statement whose turn it is,
     /// so locking it never waits.
     db: Mutex<Option<Database>>,
+    /// The users as of the last commit, for those who must not wait for a turn.
+    users: Mutex<Arc<Users>>,
 }
 
 /// Who may do what, and who waits for it.
@@ -122,6 +124,7 @@ impl Engine {
             shared: Arc::new(Shared {
                 path: path.to_path_buf(),
                 queues: Mutex::default(),
+                users: Mutex::new(Arc::clone(db.users_shared())),
                 db: Mutex::new(Some(db)),
             }),
         }
@@ -142,6 +145,12 @@ impl Engine {
             time_limit: None,
             in_transaction: false,
         }
+    }
+
+    /// The users and rights as of the last commit. Does not wait, however long another
+    /// session's statement runs.
+    pub fn users(&self) -> Arc<Users> {
+        Arc::clone(&self.shared.users())
     }
 
     /// Whether a statement panicked. Every call fails from then on; opening the file
@@ -353,6 +362,15 @@ impl Turn<'_> {
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
+        if let Some(db) = self.db.as_ref().and_then(|db| db.as_ref()) {
+            // Everything that is changed is changed in a turn.
+            if !thread::panicking() && !db.in_transaction() {
+                let mut users = self.shared.users();
+                if !Arc::ptr_eq(&users, db.users_shared()) {
+                    *users = Arc::clone(db.users_shared());
+                }
+            }
+        }
         self.db = None; // Unlocked before the next one is woken.
         let mut queues = self.shared.queues();
         if thread::panicking() && !self.was_panicking {
@@ -377,6 +395,10 @@ impl Queues {
 }
 
 impl Shared {
+    fn users(&self) -> MutexGuard<'_, Arc<Users>> {
+        self.users.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn queues(&self) -> MutexGuard<'_, Queues> {
         // Nothing panics while it is locked.
         self.queues.lock().unwrap_or_else(|e| e.into_inner())

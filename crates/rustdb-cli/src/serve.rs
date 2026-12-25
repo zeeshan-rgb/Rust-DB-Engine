@@ -2,14 +2,14 @@
 
 use std::io::{IsTerminal, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustdb_common::{Error, Result};
-use rustdb_execution::Engine;
-use rustdb_protocol::{Client, Login, DEFAULT_PORT};
+use rustdb_execution::{Audit, Engine};
+use rustdb_protocol::{Client, Login, TlsClient, TlsServer, DEFAULT_PORT};
 use rustdb_server::{Config, Server};
 
 use crate::shell::{Interrupt, Options, Output, Shell, StdOutput};
@@ -18,8 +18,9 @@ pub const SERVE_HELP: &str = "\
 Usage: rustdb serve <FILE> [OPTIONS]
 
 Opens FILE and serves it to programs on this computer, until Ctrl+C. Connect with
-`rustdb connect`. There are no passwords yet: every user of this computer can read
-and change the database while it is served.
+`rustdb connect`. If the database has no users, every user of this computer can read and
+change it while it is served. Make the first one with `rustdb sql <FILE>`:
+CREATE USER name PASSWORD 'text' ADMIN;
 
 Options:
   --port <N>                    Port to listen on (default 4747; 0: any free one)
@@ -27,19 +28,35 @@ Options:
   --statement-timeout <SECONDS> Stop a statement that runs longer (default 30; 0: never)
   --idle-transaction <SECONDS>  Roll back and disconnect a client that is silent this
                                 long inside a transaction (default 60; 0: never)
-  --max-memory <MB>             Memory for the rows of one statement (default 256)";
+  --max-memory <MB>             Memory for the rows of one statement (default 256)
+  --audit-log <FILE>            Also append logins, refused statements and changes of
+                                users to FILE (they are always shown here)
+
+Other computers can connect if the database has users and there is a certificate:
+  --listen <IP>                 Address to listen on (0.0.0.0: all of this computer's)
+  --tls-cert <FILE>             Certificate (PEM). Then every connection is encrypted
+  --tls-key <FILE>              Its private key (PEM)";
 
 pub const CONNECT_HELP: &str = "\
-Usage: rustdb connect [ADDRESS]
+Usage: rustdb connect [ADDRESS] [OPTIONS]
 
 Opens the SQL shell on a server started with `rustdb serve`. ADDRESS is HOST:PORT, HOST
 or :PORT (default 127.0.0.1:4747). Works like `rustdb sql`, piped scripts included.
-Ctrl+C stops the running statement.";
+Ctrl+C stops the running statement.
+
+Options:
+  --user <NAME>           Log in as this user. The password is asked for, unless it is in
+                          the environment variable RUSTDB_PASSWORD
+  --password-file <FILE>  Read the password from the first line of FILE
+  --ca <FILE>             Encrypt, and trust the certificates in FILE (PEM) only";
 
 /// `rustdb serve FILE ...`.
 pub struct Serve {
     pub file: String,
     pub config: Config,
+    pub certificate: Option<PathBuf>,
+    pub key: Option<PathBuf>,
+    pub audit_log: Option<PathBuf>,
 }
 
 fn wrong(what: impl std::fmt::Display) -> Error {
@@ -51,6 +68,7 @@ impl Serve {
     pub fn parse(args: &[String]) -> Result<Serve> {
         let mut config = Config::default();
         let mut file = None;
+        let (mut certificate, mut key, mut audit_log) = (None, None, None);
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             if !arg.starts_with("--") {
@@ -59,10 +77,35 @@ impl Serve {
                 }
                 continue;
             }
+            let mut value = |what: &str| {
+                let value = args.next();
+                value.ok_or_else(|| wrong(format!("{arg} needs {what}")))
+            };
+            match arg.as_str() {
+                "--listen" => {
+                    let ip = value("an IP address")?;
+                    let ip = ip
+                        .parse()
+                        .map_err(|_| wrong(format!("{ip} is not an IP address")))?;
+                    config.address.set_ip(ip);
+                    continue;
+                }
+                "--tls-cert" => {
+                    certificate = Some(value("a file")?.into());
+                    continue;
+                }
+                "--tls-key" => {
+                    key = Some(value("a file")?.into());
+                    continue;
+                }
+                "--audit-log" => {
+                    audit_log = Some(value("a file")?.into());
+                    continue;
+                }
+                _ => {}
+            }
             let mut number = |most: u64| -> Result<u64> {
-                let value = args
-                    .next()
-                    .ok_or_else(|| wrong(format!("{arg} needs a number")))?;
+                let value = value("a number")?;
                 match value.parse() {
                     Ok(n) if n <= most => Ok(n),
                     _ => Err(wrong(format!(
@@ -84,9 +127,15 @@ impl Serve {
                 _ => return Err(wrong(format!("unknown option {arg}"))),
             }
         }
+        if certificate.is_some() != key.is_some() {
+            return Err(wrong("--tls-cert and --tls-key go together"));
+        }
         Ok(Serve {
             file: file.ok_or_else(|| wrong("serve needs a FILE"))?,
             config,
+            certificate,
+            key,
+            audit_log,
         })
     }
 
@@ -109,17 +158,28 @@ impl Serve {
         }
         let engine = Engine::open(&self.file)?;
         let mut config = self.config;
+        if let (Some(certificate), Some(key)) = (&self.certificate, &self.key) {
+            config.tls = Some(TlsServer::from_files(certificate, key)?);
+        }
+        let encrypted = config.tls.is_some();
         config.log = Arc::new(|line| {
             let _ = writeln!(std::io::stderr().lock(), "{} {line}", utc_now());
         });
+        config.audit = audit(self.audit_log.as_deref())?;
         let grace = config.stop_grace;
         let server = Server::start(engine, config)?;
         let mut stdout = std::io::stdout();
         let _ = writeln!(
             stdout,
-            "serving {} on {} (this computer only); Ctrl+C stops it",
+            "serving {} on {} ({}{}); Ctrl+C stops it",
             self.file,
-            server.address()
+            server.address(),
+            if server.address().ip().is_loopback() {
+                "this computer only"
+            } else {
+                "other computers too"
+            },
+            if encrypted { ", encrypted" } else { "" },
         );
         let _ = stdout.flush();
         let failed = loop {
@@ -147,32 +207,98 @@ impl Serve {
     }
 }
 
-/// `rustdb connect [ADDRESS]`.
-#[derive(Debug)]
+/// Shows security events on stderr, and appends them to a file.
+fn audit(file: Option<&Path>) -> Result<Audit> {
+    let file = match file {
+        Some(path) => {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .map_err(|e| wrong(format!("cannot write to {}: {e}", path.display())))?;
+            Some(Mutex::new(file))
+        }
+        None => None,
+    };
+    Ok(Arc::new(move |line| {
+        let line = format!("{} audit: {line}\n", utc_now());
+        let mut stderr = std::io::stderr().lock();
+        let _ = stderr.write_all(line.as_bytes());
+        if let Some(file) = &file {
+            let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(e) = file.write_all(line.as_bytes()) {
+                let _ = writeln!(stderr, "the audit log cannot be written: {e}");
+            }
+        }
+    }))
+}
+
+/// `rustdb connect [ADDRESS] ...`.
+#[derive(Debug, Default, PartialEq)]
 pub struct Connect {
     pub address: String,
+    pub user: String,
+    pub password_file: Option<PathBuf>,
+    pub ca: Option<PathBuf>,
 }
 
 impl Connect {
     /// Reads the arguments after `connect`.
     pub fn parse(args: &[String]) -> Result<Connect> {
         let mut address = None;
-        for arg in args {
-            if arg.starts_with("--") {
-                return Err(wrong(format!("unknown option {arg}")));
-            }
-            if address.replace(arg.as_str()).is_some() {
-                return Err(wrong(format!("one ADDRESS only, not also {arg}")));
+        let mut connect = Connect::default();
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            let mut value = |what: &str| {
+                let value = args.next();
+                value.ok_or_else(|| wrong(format!("{arg} needs {what}")))
+            };
+            match arg.as_str() {
+                "--user" => connect.user = value("a name")?.clone(),
+                "--password-file" => connect.password_file = Some(value("a file")?.into()),
+                "--ca" => connect.ca = Some(value("a file")?.into()),
+                _ if arg.starts_with("--") => {
+                    return Err(wrong(format!("unknown option {arg}")));
+                }
+                _ if address.replace(arg.as_str()).is_some() => {
+                    return Err(wrong(format!("one ADDRESS only, not also {arg}")));
+                }
+                _ => {}
             }
         }
-        Ok(Connect {
-            address: full_address(address.unwrap_or("")),
-        })
+        connect.address = full_address(address.unwrap_or(""));
+        Ok(connect)
+    }
+
+    fn password(&self) -> Result<Option<String>> {
+        if let Some(file) = &self.password_file {
+            let text = std::fs::read_to_string(file)
+                .map_err(|e| wrong(format!("cannot read {}: {e}", file.display())))?;
+            return Ok(Some(text.lines().next().unwrap_or("").to_string()));
+        }
+        if let Ok(password) = std::env::var("RUSTDB_PASSWORD") {
+            return Ok(Some(password));
+        }
+        if self.user.is_empty() {
+            return Ok(None);
+        }
+        if !std::io::stdin().is_terminal() {
+            return Err(wrong(
+                "no terminal to ask for the password: use --password-file or RUSTDB_PASSWORD",
+            ));
+        }
+        let password = rpassword::prompt_password(format!("password of {}: ", self.user))?;
+        Ok(Some(password))
     }
 
     /// Runs the shell. Returns whether every statement succeeded.
     pub fn run(self) -> Result<bool> {
-        let client = Client::connect(&self.address, &Login::default())?;
+        let login = Login {
+            user: self.user.clone(),
+            password: self.password()?,
+            trust: self.ca.as_deref().map(TlsClient::trusting).transpose()?,
+        };
+        let client = Client::connect(&self.address, &login)?;
         let mut out = StdOutput;
         let interactive = std::io::stdin().is_terminal();
         if interactive {
@@ -323,8 +449,26 @@ mod tests {
         );
         assert_eq!(s.config.max_connections, 3);
         assert_eq!(s.config.max_memory, Some(2 * 1024 * 1024));
+        let s = Serve::parse(&args(&[
+            "a.rdb",
+            "--listen",
+            "::",
+            "--tls-cert",
+            "c",
+            "--tls-key",
+            "k",
+            "--audit-log",
+            "l",
+        ]))
+        .unwrap();
+        assert_eq!(s.config.address.to_string(), "[::]:4747");
+        let files = [s.certificate, s.key, s.audit_log].map(|f| f.unwrap());
+        assert_eq!(files, ["c", "k", "l"].map(PathBuf::from));
         for (bad, why) in [
-            (&["a.rdb", "b.rdb"][..], "one FILE only"),
+            (&["a.rdb", "--listen", "here"][..], "here is not an IP"),
+            (&["a.rdb", "--tls-cert", "c"], "go together"),
+            (&["a.rdb", "--audit-log"], "needs a file"),
+            (&["a.rdb", "b.rdb"], "one FILE only"),
             (&[], "needs a FILE"),
             (&["a.rdb", "--port"], "--port needs a number"),
             (&["a.rdb", "--port", "70000"], "0 to 65535, not 70000"),
@@ -351,6 +495,17 @@ mod tests {
         }
         assert!(Connect::parse(&args(&["a", "b"])).is_err());
         assert!(Connect::parse(&args(&["--x"])).is_err());
+        assert!(Connect::parse(&args(&["--user"])).is_err());
+        let all = ["--ca", "c", "db", "--user", "ann", "--password-file", "p"];
+        assert_eq!(
+            Connect::parse(&args(&all)).unwrap(),
+            Connect {
+                address: "db:4747".into(),
+                user: "ann".into(),
+                password_file: Some("p".into()),
+                ca: Some("c".into()),
+            }
+        );
     }
 
     #[test]

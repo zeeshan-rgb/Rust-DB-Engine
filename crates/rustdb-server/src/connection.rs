@@ -23,6 +23,9 @@ const ROWS_MESSAGE: usize = 64 * 1024;
 /// How long a client that is told goodbye may take to read it.
 const GOODBYE: Duration = Duration::from_millis(500);
 
+/// How long a wrong password waits for its answer, so that guessing is slow.
+const WRONG_PASSWORD: Duration = Duration::from_millis(500);
+
 /// What the thread that runs statements hears from others.
 pub(crate) enum Event {
     Request(Request, StopSignal),
@@ -77,7 +80,17 @@ fn let_in(shared: &Arc<Shared>, mut transport: Transport) -> std::result::Result
     let control = transport.control.clone();
     control.read_until(Instant::now().checked_add(config.login_timeout));
     control.write_timeout(config.write_timeout).map_err(broke)?;
-    match read_message(&mut transport.reader, MAX_BEFORE_LOGIN) {
+    if let Some(tls) = &config.tls {
+        if !control.wants_encryption().map_err(broke)? {
+            let why = "this server takes only encrypted connections: use --ca FILE";
+            refuse(transport, why);
+            return Err("not encrypted".into());
+        }
+        transport = transport
+            .encrypted_server(tls)
+            .map_err(|e| format!("no encryption: {e}"))?;
+    }
+    let user = match read_message(&mut transport.reader, MAX_BEFORE_LOGIN) {
         Ok(Message::Hello { version, .. }) if version != PROTOCOL_VERSION => {
             let why = format!(
                 "this server speaks version {PROTOCOL_VERSION} of the protocol, and the client \
@@ -86,19 +99,21 @@ fn let_in(shared: &Arc<Shared>, mut transport: Transport) -> std::result::Result
             refuse(transport, &why);
             return Err(why);
         }
-        Ok(Message::Hello { .. }) => {}
+        Ok(Message::Hello { user, .. }) => user,
         // Not a word to whoever does not speak the protocol.
         Ok(other) => return Err(format!("its first message was {}", other.name())),
         Err(FrameError::Closed) => return Err("without a word".into()),
         Err(FrameError::Io(e)) => return Err(broke(e)),
         Err(FrameError::Malformed(e)) => return Err(e.to_string()),
-    }
+    };
     let Some(engine) = shared.engine() else {
         refuse(transport, "the server is shutting down");
         return Err("the server is shutting down".into());
     };
     let mut session = Session::connect(&engine);
     session.set_remote();
+    session.set_audit(Arc::clone(&config.audit));
+    log_in(shared, &mut transport, &mut session, &user)?;
     session.set_busy_timeout(config.busy_timeout);
     session.set_time_limit(config.statement_timeout);
     session.set_max_memory(config.max_memory);
@@ -116,6 +131,72 @@ fn let_in(shared: &Arc<Shared>, mut transport: Transport) -> std::result::Result
     Ok(Client { transport, session })
 }
 
+/// Asks for the password, if the database has users. The error says why the client is not
+/// let in; it has been told.
+fn log_in(
+    shared: &Shared,
+    transport: &mut Transport,
+    session: &mut Session,
+    user: &str,
+) -> std::result::Result<(), String> {
+    let peer = match transport.control.peer() {
+        Ok(peer) => peer.ip().to_string(),
+        Err(e) => return Err(e.to_string()),
+    };
+    // What the client sent, shortened and with control characters made visible.
+    let shown: String = user
+        .chars()
+        .take(64)
+        .collect::<String>()
+        .escape_debug()
+        .collect();
+    let fail = |transport: &mut Transport, error: Error| {
+        let _ = write_message(&mut transport.writer, &Message::Failed((&error).into()));
+        transport.control.finish_writing();
+        error.to_string()
+    };
+    match session.has_users() {
+        false if !transport.private => {
+            let error = Error::Denied("without users, only this computer may connect".into());
+            return Err(fail(transport, error));
+        }
+        false if user.is_empty() => return Ok(()),
+        false => {
+            let error = Error::Denied("this database has no users: connect without a name".into());
+            return Err(fail(transport, error));
+        }
+        true if user.is_empty() => {
+            let error = Error::Denied("this database has users: give a name with --user".into());
+            return Err(fail(transport, error));
+        }
+        true => {}
+    }
+    let broke = |e: io::Error| format!("while logging in: {e}");
+    write_message(&mut transport.writer, &Message::AskPassword).map_err(broke)?;
+    let password = match read_message(&mut transport.reader, MAX_BEFORE_LOGIN) {
+        Ok(Message::Password(password)) => password,
+        Ok(other) => return Err(format!("{} instead of a password", other.name())),
+        Err(FrameError::Closed) => return Err("left when asked for a password".into()),
+        Err(FrameError::Io(e)) => return Err(broke(e)),
+        Err(FrameError::Malformed(e)) => return Err(e.to_string()),
+    };
+    let result = {
+        let _one_at_a_time = lock(&shared.login);
+        session.log_in(user, &password)
+    };
+    match result {
+        Ok(()) => {
+            (shared.config.audit)(&format!("{shown}: logged in from {peer}"));
+            Ok(())
+        }
+        Err(e) => {
+            (shared.config.audit)(&format!("{shown}: login from {peer} failed: {e}"));
+            thread::sleep(WRONG_PASSWORD);
+            Err(fail(transport, e))
+        }
+    }
+}
+
 impl Client {
     /// Answers requests until the connection ends. Returns why it did.
     fn run(self, place: &Place) -> String {
@@ -127,6 +208,7 @@ impl Client {
             reader,
             mut writer,
             control,
+            private: _,
         } = transport;
         let shared = &place.shared;
         let (events, inbox) = mpsc::channel();

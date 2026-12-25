@@ -16,7 +16,7 @@
 mod connection;
 
 use std::collections::HashMap;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -24,8 +24,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rustdb_common::{Error, Result, StopSignal};
-use rustdb_execution::Engine;
-use rustdb_protocol::{Control, Transport, DEFAULT_PORT};
+use rustdb_execution::{Audit, Engine};
+use rustdb_protocol::{Control, TlsServer, Transport, DEFAULT_PORT};
 
 use connection::Event;
 
@@ -53,6 +53,11 @@ pub struct Config {
     /// Gets a line for each connection, disconnection and stopped statement. Never SQL
     /// text, which may hold private data.
     pub log: Arc<dyn Fn(&str) + Send + Sync>,
+    /// Gets a line for each login, failed login, refused statement, and change of users
+    /// and rights. Never a password.
+    pub audit: Audit,
+    /// Encrypts every connection.
+    pub tls: Option<TlsServer>,
 }
 
 impl Default for Config {
@@ -68,6 +73,8 @@ impl Default for Config {
             max_memory: Some(256 * 1024 * 1024),
             stop_grace: Duration::from_secs(5),
             log: Arc::new(|_| {}),
+            audit: Arc::new(|_| {}),
+            tls: None,
         }
     }
 }
@@ -87,6 +94,8 @@ pub(crate) struct Shared {
     connections: Mutex<Connections>,
     /// Signalled when a connection ends, and when a statement broke the engine.
     changed: Condvar,
+    /// Held while a password is checked: that takes 19 MB each time.
+    pub(crate) login: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -120,11 +129,19 @@ impl Server {
     /// Starts listening, and serves clients in threads of its own.
     pub fn start(engine: Engine, config: Config) -> Result<Server> {
         if !config.address.ip().is_loopback() {
-            return Err(Error::InvalidInput(format!(
-                "cannot listen on {}: only this computer may connect (127.0.0.1) until \
-                 users and passwords exist",
-                config.address.ip()
-            )));
+            let missing = if engine.users().is_empty() {
+                "the database has no users (CREATE USER name PASSWORD 'text' ADMIN)"
+            } else if config.tls.is_none() {
+                "there is no certificate to encrypt with (--tls-cert and --tls-key)"
+            } else {
+                ""
+            };
+            if !missing.is_empty() {
+                return Err(Error::InvalidInput(format!(
+                    "cannot let other computers connect to {}: {missing}",
+                    config.address.ip()
+                )));
+            }
         }
         let listener = TcpListener::bind(config.address).map_err(|e| {
             Error::Io(std::io::Error::new(
@@ -139,6 +156,7 @@ impl Server {
             stopping: AtomicBool::new(false),
             connections: Mutex::default(),
             changed: Condvar::new(),
+            login: Mutex::default(),
         });
         let accepting = Arc::clone(&shared);
         let listener = thread::Builder::new()
@@ -187,7 +205,15 @@ impl Server {
         let shared = &self.shared;
         shared.stopping.store(true, Ordering::SeqCst);
         // Wakes the listener, which then sees that it must stop.
-        let _ = TcpStream::connect_timeout(&self.address, Duration::from_secs(1));
+        let mut address = self.address;
+        if address.ip().is_unspecified() {
+            // Listening everywhere; this computer is reached under its own name.
+            address.set_ip(match address {
+                SocketAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
+                SocketAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
+            });
+        }
+        let _ = TcpStream::connect_timeout(&address, Duration::from_secs(1));
         let _ = listener.join();
 
         let mut connections = lock(&shared.connections);

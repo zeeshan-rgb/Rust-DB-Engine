@@ -51,7 +51,20 @@
 //! rollback := ROLLBACK [TRANSACTION]
 //! ```
 //!
-//! `UNIQUE`, `INDEX`, `REINDEX`, `ANALYZE`, `EXPLAIN` and the transaction words are not reserved
+//! Users (Phase 10):
+//!
+//! ```text
+//! create_user  := CREATE USER name PASSWORD text [ADMIN]
+//! set_password := ALTER USER name PASSWORD text
+//! drop_user    := DROP USER name
+//! grant        := GRANT rights ON name TO name
+//! revoke       := REVOKE rights ON name FROM name
+//! rights       := ALL | right (, right)*      right := SELECT | INSERT | UPDATE | DELETE
+//! show         := SHOW USERS | SHOW GRANTS
+//! ```
+//!
+//! `UNIQUE`, `INDEX`, `REINDEX`, `ANALYZE`, `EXPLAIN`, the transaction words and those for
+//! users are not reserved
 //! words: like type names, they are recognised only where they stand above, so tables
 //! and columns called `index` or `end` (made before) can still be named.
 //!
@@ -62,7 +75,8 @@ use rustdb_common::{Error, Result};
 
 use crate::ast::{
     BinaryOp, CallArgs, ColumnDef, ColumnRef, Expr, FromClause, InSet, InsertSource, Join,
-    JoinKind, Literal, OrderBy, Select, SelectItem, Statement, TableRef, TypeName, UnaryOp,
+    JoinKind, Literal, OrderBy, Password, Right, Select, SelectItem, Statement, TableRef, TypeName,
+    UnaryOp,
 };
 use crate::lexer::tokenize;
 use crate::token::{Keyword, Pos, Token, TokenKind};
@@ -223,8 +237,11 @@ impl Parser {
 
     fn statement(&mut self) -> Result<Statement> {
         const STATEMENT: &str = "a statement (SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, \
-             REINDEX, ANALYZE, EXPLAIN, BEGIN, COMMIT, ROLLBACK)";
+             REINDEX, ANALYZE, EXPLAIN, BEGIN, COMMIT, ROLLBACK, GRANT, REVOKE, SHOW)";
         if let Some(statement) = self.transaction_control()? {
+            return Ok(statement);
+        }
+        if let Some(statement) = self.user_management()? {
             return Ok(statement);
         }
         if self.eat_word("explain") {
@@ -287,8 +304,98 @@ impl Parser {
         Ok(Some(statement))
     }
 
+    /// `ALTER USER`, `GRANT`, `REVOKE` or `SHOW`, if one starts here.
+    fn user_management(&mut self) -> Result<Option<Statement>> {
+        if self.eat_word("alter") {
+            if !self.eat_word("user") {
+                return Err(self.unexpected("USER"));
+            }
+            let name = self.name("user name")?;
+            let password = self.password()?;
+            return Ok(Some(Statement::SetPassword { name, password }));
+        }
+        if self.eat_word("show") {
+            if self.eat_word("users") {
+                return Ok(Some(Statement::ShowUsers));
+            }
+            if self.eat_word("grants") {
+                return Ok(Some(Statement::ShowGrants));
+            }
+            return Err(self.unexpected("USERS or GRANTS"));
+        }
+        let grant = self.eat_word("grant");
+        if !grant && !self.eat_word("revoke") {
+            return Ok(None);
+        }
+        let rights = if self.eat_word("all") {
+            vec![Right::All]
+        } else {
+            self.comma_list(|p| {
+                for (keyword, right) in [
+                    (Keyword::Select, Right::Select),
+                    (Keyword::Insert, Right::Insert),
+                    (Keyword::Update, Right::Update),
+                    (Keyword::Delete, Right::Delete),
+                ] {
+                    if p.eat_keyword(keyword) {
+                        return Ok(right);
+                    }
+                }
+                Err(p.unexpected("SELECT, INSERT, UPDATE, DELETE or ALL"))
+            })?
+        };
+        self.expect_keyword(Keyword::On)?;
+        let table = self.name("table name")?;
+        if grant {
+            if !self.eat_word("to") {
+                return Err(self.unexpected("TO"));
+            }
+        } else {
+            self.expect_keyword(Keyword::From)?;
+        }
+        let user = self.name("user name")?;
+        Ok(Some(if grant {
+            Statement::Grant {
+                rights,
+                table,
+                user,
+            }
+        } else {
+            Statement::Revoke {
+                rights,
+                table,
+                user,
+            }
+        }))
+    }
+
+    /// `PASSWORD 'text'`.
+    fn password(&mut self) -> Result<Password> {
+        if !self.eat_word("password") {
+            return Err(self.unexpected("PASSWORD"));
+        }
+        match &self.peek().kind {
+            TokenKind::String(text) => {
+                let password = Password(text.clone());
+                self.advance();
+                Ok(password)
+            }
+            _ => Err(self.unexpected("a password in quotes")),
+        }
+    }
+
     fn create(&mut self) -> Result<Statement> {
         self.expect_keyword(Keyword::Create)?;
+        if self.eat_word("user") {
+            let name = self.name("user name")?;
+            let password = self.password()?;
+            let admin = self.eat_word("admin");
+            return Ok(Statement::CreateUser {
+                name,
+                password,
+                admin,
+            });
+        }
         if self.eat_keyword(Keyword::Database) {
             let name = self.name("database name")?;
             return Ok(Statement::CreateDatabase { name });
@@ -303,7 +410,7 @@ impl Parser {
             return self.create_index(false);
         }
         if !self.eat_keyword(Keyword::Table) {
-            return Err(self.unexpected("TABLE, INDEX, UNIQUE INDEX or DATABASE"));
+            return Err(self.unexpected("TABLE, INDEX, UNIQUE INDEX, USER or DATABASE"));
         }
         let name = self.name("table name")?;
         self.expect(&TokenKind::LParen, "'('")?;
@@ -387,8 +494,12 @@ impl Parser {
             let name = self.name("index name")?;
             return Ok(Statement::DropIndex { name });
         }
+        if self.eat_word("user") {
+            let name = self.name("user name")?;
+            return Ok(Statement::DropUser { name });
+        }
         if !self.eat_keyword(Keyword::Table) {
-            return Err(self.unexpected("TABLE or INDEX"));
+            return Err(self.unexpected("TABLE, INDEX or USER"));
         }
         let name = self.name("table name")?;
         Ok(Statement::DropTable { name })
@@ -1230,7 +1341,8 @@ mod tests {
             error("CREATE TABLE t (a INTEGER").contains("expected ',' or ')', found end of input")
         );
         assert!(error("CREATE TABLE select (a INTEGER)").contains("SELECT is a reserved word"));
-        assert!(error("CREATE VIEW v").contains("expected TABLE, INDEX, UNIQUE INDEX or DATABASE"));
+        assert!(error("CREATE VIEW v")
+            .contains("expected TABLE, INDEX, UNIQUE INDEX, USER or DATABASE"));
     }
 
     #[test]
@@ -1632,15 +1744,15 @@ mod tests {
             ("create index i on t", "expected '('"),
             ("create index i on t ()", "expected column name, found ')'"),
             ("create index i on t (a b)", "expected ',' or ')'"),
-            ("create view v", "expected TABLE, INDEX, UNIQUE INDEX or DATABASE"),
+            ("create view v", "expected TABLE, INDEX, UNIQUE INDEX, USER or DATABASE"),
             ("drop index", "expected index name, found end of input"),
-            ("drop view v", "expected TABLE or INDEX"),
+            ("drop view v", "expected TABLE, INDEX or USER"),
             ("reindex", "expected table name"),
             ("reindex select", "SELECT is a reserved word"),
             ("explain", "expected a statement"),
             ("explain explain select 1", "not EXPLAIN again"),
             ("explain select 1 2", "1:18: expected FROM, found number 2"),
-            ("index i", "expected a statement (SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, REINDEX, ANALYZE, EXPLAIN, BEGIN, COMMIT, ROLLBACK)"),
+            ("index i", "expected a statement (SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, REINDEX, ANALYZE, EXPLAIN, BEGIN, COMMIT, ROLLBACK, GRANT, REVOKE, SHOW)"),
             ("analyze select", "SELECT is a reserved word"),
             ("analyze t u", "1:11"),
             ("explain analyze t", "expected SELECT after EXPLAIN ANALYZE"),
@@ -1715,6 +1827,71 @@ mod tests {
             let printed = e.to_string();
             let back = parse_expression(&printed).unwrap_or_else(|err| panic!("{printed}: {err}"));
             assert_eq!(back, e, "{printed}");
+        }
+    }
+
+    #[test]
+    fn user_statements() {
+        for sql in [
+            "DROP USER ann",
+            "GRANT ALL ON t TO ann",
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON t TO ann",
+            "REVOKE SELECT ON t FROM ann",
+            "SHOW USERS",
+            "SHOW GRANTS",
+        ] {
+            assert_eq!(parse(sql).unwrap()[0].to_string(), sql);
+        }
+        let statements = parse(
+            "create user ann password 'it''s me'; CREATE USER b PASSWORD 'x' ADMIN; \
+             ALTER USER ann PASSWORD ''",
+        )
+        .unwrap();
+        let password = |text: &str| Password(text.into());
+        assert_eq!(
+            statements,
+            [
+                Statement::CreateUser {
+                    name: "ann".into(),
+                    password: password("it's me"),
+                    admin: false,
+                },
+                Statement::CreateUser {
+                    name: "b".into(),
+                    password: password("x"),
+                    admin: true,
+                },
+                Statement::SetPassword {
+                    name: "ann".into(),
+                    password: password(""),
+                },
+            ]
+        );
+        // Neither way of printing shows the password.
+        assert_eq!(
+            statements[0].to_string(),
+            "CREATE USER ann PASSWORD '********'"
+        );
+        assert!(!format!("{statements:?}").contains("it's me"));
+        // The words are still free for names.
+        for word in [
+            "user", "users", "password", "admin", "grant", "revoke", "show", "grants", "alter",
+            "to", "all",
+        ] {
+            let sql = format!("SELECT {word} FROM {word}");
+            assert_eq!(parse(&sql).unwrap()[0].to_string(), sql);
+        }
+        for (sql, why) in [
+            ("CREATE USER ann", "expected PASSWORD"),
+            ("CREATE USER ann PASSWORD secret", "a password in quotes"),
+            ("ALTER TABLE t", "expected USER"),
+            ("GRANT ON t TO ann", "SELECT, INSERT, UPDATE, DELETE or ALL"),
+            ("GRANT ALL, SELECT ON t TO ann", "expected ON"),
+            ("GRANT ALL ON t FROM ann", "expected TO"),
+            ("REVOKE ALL ON t TO ann", "expected FROM"),
+            ("SHOW TABLES", "USERS or GRANTS"),
+        ] {
+            assert!(error(sql).contains(why), "{sql}: {}", error(sql));
         }
     }
 }

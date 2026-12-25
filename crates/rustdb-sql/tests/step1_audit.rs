@@ -607,9 +607,12 @@ fn malformed_statements_report_where_and_what() {
         ),
         (
             "CREATE",
-            "1:7: expected TABLE, INDEX, UNIQUE INDEX or DATABASE, found end of input",
+            "1:7: expected TABLE, INDEX, UNIQUE INDEX, USER or DATABASE, found end of input",
         ),
-        ("DROP", "1:5: expected TABLE or INDEX, found end of input"),
+        (
+            "DROP",
+            "1:5: expected TABLE, INDEX or USER, found end of input",
+        ),
         (
             "DROP TABLE",
             "1:11: expected table name, found end of input",
@@ -975,7 +978,7 @@ fn statement_separators() {
     assert!(error("DROP TABLE a DROP TABLE b")
         .contains("1:14: expected ';' or end of input, found DROP"));
     assert!(error("DROP TABLE a;\nDROP TABLE b;\nDROP TABL c")
-        .contains("3:6: expected TABLE or INDEX, found name tabl"));
+        .contains("3:6: expected TABLE, INDEX or USER, found name tabl"));
     assert!(error("DROP TABLE a; hello").contains("1:15: expected a statement"));
     // An error in a later statement means no statements at all are returned.
     assert!(parse("DROP TABLE a; DROP").is_err());

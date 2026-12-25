@@ -15,7 +15,7 @@ documentation, approval. A phase starts only after the previous one is approved.
 | 7     | Transactions and concurrency         | 2         | Done        |
 | 8     | Query optimization                   | 2 (v0.2)  | Done        |
 | 9     | Server and networking                | 3         | In progress |
-| 10    | Security                             | 3         | Not started |
+| 10    | Security                             | 3         | In progress |
 | 11    | Backup and administration            | 3         | Not started |
 | 12    | CLI, Studio, SDKs                    | 3 (v1.0)  | Not started |
 | 13    | Advanced data and AI                 | 4         | Not started |
@@ -245,6 +245,18 @@ Design: [phase9/SERVER_DESIGN.md](phase9/SERVER_DESIGN.md).
 - [x] Step 4: `rustdb serve`, `rustdb connect`, Ctrl+C
 - [x] Step 5: network model test, killed server, mutation check, benchmark, docs
 - [ ] Phase approval (owner)
+
+## Phase 10 checklist
+
+Design: [phase10/SECURITY_DESIGN.md](phase10/SECURITY_DESIGN.md).
+
+- [x] Design note written; decisions D1–D8 taken as recommended, because the owner asked for
+  Phases 9 and 10 in one go
+- [x] Step 1: users, rights and password hashes: records, file format 5, SQL
+- [x] Step 2: login over the network, rights checked for every statement
+- [x] Step 3: TLS, audit log, other computers
+- [ ] Step 4: attack tests, mutation check, docs
+- [ ] Review of D1–D8 and phase approval (owner)
 
 ## First real milestone
 

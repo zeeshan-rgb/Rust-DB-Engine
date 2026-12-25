@@ -404,6 +404,6 @@ mod tests {
 
     #[test]
     fn version_line_mentions_format() {
-        assert!(version_line().contains("file format v4"));
+        assert!(version_line().contains("file format v5"));
     }
 }

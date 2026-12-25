@@ -32,6 +32,21 @@ rustdb-execution = { path = "crates/rustdb-execution" }
 rustdb-protocol = { path = "crates/rustdb-protocol" }
 rustdb-server = { path = "crates/rustdb-server" }
 
+# Password hashes (docs/phase10/SECURITY_DESIGN.md D4).
+argon2 = "0.6"
+# Encryption (D5). graviola needs no C compiler, unlike rustls' own choices.
+rustls = { version = "0.23", default-features = false, features = ["std"] }
+rustls-graviola = "0.4"
+# Reads a password from the terminal without showing it.
+# Not 7.5, for the same reason as ctrlc below; and Cargo.lock keeps its helper rtoolbox
+# at a version that builds here.
+rpassword = "~7.4"
 # Not 3.5: its Windows bindings need a tool (dlltool with an assembler) that the GNU
 # toolchain of Rust does not bring along.
 ctrlc = { version = "~3.4.7", features = ["termination"] }
+
+# Checking a password is slow on purpose; without optimization it takes a second.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

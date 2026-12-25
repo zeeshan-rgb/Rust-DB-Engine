@@ -348,6 +348,15 @@ pub fn bind(statement: &Statement, schemas: &dyn Schemas) -> Result<BoundStateme
             })
         }
         Statement::DropIndex { name } => Ok(BoundStatement::DropIndex { name: name.clone() }),
+        Statement::CreateUser { .. }
+        | Statement::SetPassword { .. }
+        | Statement::DropUser { .. }
+        | Statement::Grant { .. }
+        | Statement::Revoke { .. }
+        | Statement::ShowUsers
+        | Statement::ShowGrants => Err(Error::InvalidInput(
+            "users are managed by the session, not the executor".into(),
+        )),
         Statement::Begin => Ok(BoundStatement::Begin),
         Statement::Commit => Ok(BoundStatement::Commit),
         Statement::Rollback => Ok(BoundStatement::Rollback),
