@@ -1,6 +1,6 @@
 # RustDB User Guide
 
-From nothing to a database that several people use, with backups and a copy. For version 2.0.0.
+From nothing to a database that several people use, with backups and a copy. For version 2.0.1.
 The commands were run on Windows while writing this guide, except those for a second computer. To show RustDB to others, use
 the [demo guide](DEMO_GUIDE.md).
 

@@ -8,7 +8,7 @@ SQL engine, indexes and transactions.
 **Start here:** the [user guide](docs/USER_GUIDE.md) goes from the first database to backups and
 copies; the [demo guide](docs/DEMO_GUIDE.md) shows it all in 15 minutes.
 
-Version 2.0.0: all [14 phases](docs/RUSTDB_DEVELOPMENT_ROADMAP.md) are built.
+Version 2.0.1: all [14 phases](docs/RUSTDB_DEVELOPMENT_ROADMAP.md) are built.
 RustDB stores tables and rows in
 its own file format, keeps them across restarts and detects damage, and runs SQL
 (CREATE/DROP TABLE, INSERT ... VALUES and INSERT ... SELECT, SELECT with

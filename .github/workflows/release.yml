@@ -1,6 +1,6 @@
 # Makes a release DRAFT with programs for Windows and Linux when a version tag is pushed:
-#   git tag v2.0.0
-#   git push origin v2.0.0
+#   git tag v2.0.1
+#   git push origin v2.0.1
 # The draft is visible to the owner only. Publishing it is done by hand on GitHub.
 name: Release draft
 
@@ -42,9 +42,13 @@ jobs:
         shell: bash
         run: |
           folder="rustdb-${GITHUB_REF_NAME#v}-${{ matrix.name }}"
-          mkdir "$folder"
+          mkdir -p "$folder/docs"
           cp target/release/${{ matrix.program }} README.md LICENSE-* "$folder"
-          cp docs/phase11/ADMIN_GUIDE.md docs/phase14/OPERATIONS_GUIDE.md docs/RUSTDB_SQL_SPECIFICATION.md "$folder"
+          # In the same folders as here, so that the links between the guides work.
+          cd docs
+          cp --parents -r USER_GUIDE.md DEMO_GUIDE.md RUSTDB_SQL_SPECIFICATION.md demo phase10/SECURITY_GUIDE.md \
+            phase11/ADMIN_GUIDE.md phase12/WEB_GUIDE.md phase14/OPERATIONS_GUIDE.md "../$folder/docs"
+          cd ..
           if [ "${{ runner.os }}" = Windows ]; then 7z a "$folder.zip" "$folder"
           else tar czf "$folder.tar.gz" "$folder"; fi
       - uses: actions/upload-artifact@v4

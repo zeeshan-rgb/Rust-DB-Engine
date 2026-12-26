@@ -2,7 +2,7 @@
 
 A live demo in 15 minutes: what to type, what appears, and what to say. It ends with a server that is
 killed, rows that come back from the past, and a copy that takes over. Every step was run on Windows
-with version 2.0.0; times differ from computer to computer.
+with version 2.0.1; times differ from computer to computer.
 
 **Only 5 minutes?** Do parts 1, 3, 5 and 6.
 
@@ -35,7 +35,7 @@ cd D:\RustDB\demo
 It ends with `Ready.` Then start the server in this window, **window 1**:
 
 ```powershell
-..\rustdb.exe serve shop.rdb --web-port 4748 --history history --backup-dir backups
+..\rustdb.exe serve shop.rdb --web-port 4748 --history history --backup-dir backups --statement-timeout 300
 ```
 
 Open **window 2**, a second PowerShell, and go to the same folder:
@@ -172,7 +172,7 @@ Stop-Process -Force -Id (Get-NetTCPConnection -LocalPort 4747 -State Listen).Own
 Window 1 is back at its prompt. Start the server there again (arrow up, Enter):
 
 ```powershell
-..\rustdb.exe serve shop.rdb --web-port 4748 --history history --backup-dir backups
+..\rustdb.exe serve shop.rdb --web-port 4748 --history history --backup-dir backups --statement-timeout 300
 ```
 
 In **window 2**:
@@ -211,7 +211,7 @@ Start-Sleep 2; $safe = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd HH:mm:s
 ..\rustdb.exe connect -c "DELETE FROM orders"
 ```
 
-It takes about 10 seconds: use them to say what just went wrong. **You see** `100002 rows affected`.
+It takes 10 to 20 seconds, longer if the computer is busy: say what just went wrong. **You see** `100002 rows affected`.
 (If you skipped part 5, all numbers here are lower by one.) Then bring back the moment before, into a new file:
 
 ```powershell
