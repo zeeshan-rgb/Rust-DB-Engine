@@ -10,6 +10,8 @@
 //! - [`index`]: index upkeep, index scans and the format upgrade (Phase 5)
 //! - [`stats`]: what `ANALYZE` counts, and its catalog records (Phase 8)
 //! - [`users`]: users and what they may do (Phase 10)
+//! - [`definitions`]: views, triggers and functions (Phase 13)
+//! - [`words`]: words of a text, for full-text search (Phase 13)
 //! - [`backup`]: copying a database while it is used (Phase 11)
 //! - [`compact`], [`dump`]: a smaller file, and an SQL script (Phase 11)
 //! - [`Database`]: one handle that ties it together (used by Phase 4)
@@ -23,6 +25,7 @@ pub mod backup;
 pub mod catalog;
 pub mod compact;
 pub mod database;
+pub mod definitions;
 pub mod dump;
 pub mod heap;
 pub mod index;
@@ -32,6 +35,7 @@ pub mod slotted;
 pub mod stats;
 pub mod types;
 pub mod users;
+pub mod words;
 
 #[cfg(test)]
 pub(crate) mod testutil;
@@ -43,6 +47,7 @@ pub use catalog::{
 };
 pub use compact::CompactReport;
 pub use database::{Database, Facts, TableScan, TableStats, TablesReport, DEFAULT_CACHE_PAGES};
+pub use definitions::{Definition, DefinitionKind, Definitions};
 pub use dump::create_index_sql;
 pub use heap::RowId;
 pub use index::{IndexScan, UpgradeReport};
@@ -52,5 +57,5 @@ pub use stats::{
     histogram_key, AnalyzeReport, ColumnStatistics, IndexStatistics, TableStatistics,
     HISTOGRAM_RANGES, MAX_BOUND_SIZE,
 };
-pub use types::{Column, DataType, Row, TableId, TableSchema, Value};
+pub use types::{vector_text, Column, DataType, Row, TableId, TableSchema, Value, MAX_DIMENSION};
 pub use users::{Rights, User, Users};

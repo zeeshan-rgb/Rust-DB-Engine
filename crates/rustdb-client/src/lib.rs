@@ -81,6 +81,32 @@ impl ToValue for bool {
     }
 }
 
+/// NaN and infinity are refused when the statement runs.
+impl ToValue for f64 {
+    fn to_value(self) -> Value {
+        Value::Real(self)
+    }
+}
+
+impl ToValue for f32 {
+    fn to_value(self) -> Value {
+        Value::Real(self.into())
+    }
+}
+
+/// A VECTOR.
+impl ToValue for Vec<f32> {
+    fn to_value(self) -> Value {
+        Value::Vector(self)
+    }
+}
+
+impl ToValue for &[f32] {
+    fn to_value(self) -> Value {
+        Value::Vector(self.to_vec())
+    }
+}
+
 macro_rules! integers {
     ($($t:ty),*) => {$(
         impl ToValue for $t {
@@ -113,7 +139,28 @@ impl FromValue for Value {
 impl FromValue for String {
     fn from_value(value: &Value) -> Option<String> {
         match value {
-            Value::Text(text) => Some(text.clone()),
+            // JSON is read as its text.
+            Value::Text(text) | Value::Json(text) => Some(text.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// From a REAL, or an INTEGER that is exact as one.
+impl FromValue for f64 {
+    fn from_value(value: &Value) -> Option<f64> {
+        match value {
+            Value::Real(r) => Some(*r),
+            Value::Integer(i) if i.unsigned_abs() <= 1 << 53 => Some(*i as f64),
+            _ => None,
+        }
+    }
+}
+
+impl FromValue for Vec<f32> {
+    fn from_value(value: &Value) -> Option<Vec<f32>> {
+        match value {
+            Value::Vector(v) => Some(v.clone()),
             _ => None,
         }
     }
@@ -189,6 +236,9 @@ impl Row {
                 Value::Integer(_) => "an INTEGER",
                 Value::Text(_) => "a TEXT",
                 Value::Boolean(_) => "a BOOLEAN",
+                Value::Real(_) => "a REAL",
+                Value::Json(_) => "a JSON value",
+                Value::Vector(_) => "a VECTOR",
             };
             Error::InvalidInput(format!(
                 "column {} holds {kind}, which does not fit {}",
@@ -297,6 +347,15 @@ impl Connection {
     }
 
     fn run(&mut self, sql: &str, values: &[Value]) -> Result<Vec<Result<StatementResult>>> {
+        // A server would take these for a broken message.
+        for value in values {
+            match value {
+                Value::Real(r) => Value::real(*r).map(|_| ())?,
+                Value::Json(text) => Value::json(text).map(|_| ())?,
+                Value::Vector(v) => Value::vector(v.clone()).map(|_| ())?,
+                _ => {}
+            }
+        }
         match &mut self.0 {
             Inner::File(session) => Ok(session.execute_with(sql, values)),
             Inner::Server(client) => client.execute_with(sql, values),

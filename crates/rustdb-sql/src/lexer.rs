@@ -5,6 +5,7 @@
 
 use rustdb_common::{Error, Result};
 
+use crate::ast::Real;
 use crate::token::{Keyword, Pos, Token, TokenKind};
 use crate::MAX_IDENTIFIER_LEN;
 
@@ -119,31 +120,57 @@ impl Lexer {
         Ok(TokenKind::Ident(word.to_ascii_lowercase()))
     }
 
+    /// Digits, then a fraction and an exponent if there are (`12`, `1.5`, `1e-3`).
     fn number(&mut self, pos: Pos) -> Result<TokenKind> {
-        let mut value: u64 = 0;
-        let mut too_large = false;
-        while let Some(c) = self.peek() {
-            if let Some(d) = c.to_digit(10) {
-                match value.checked_mul(10).and_then(|v| v.checked_add(d as u64)) {
-                    Some(v) => value = v,
-                    None => too_large = true,
-                }
-                self.bump();
-            } else if c.is_alphanumeric() || c == '_' {
-                return Err(syntax(pos, "a number cannot be followed by letters"));
-            } else if c == '.' {
-                return Err(syntax(
-                    pos,
-                    "numbers with a fraction are not supported (INTEGER is the only number type)",
-                ));
-            } else {
-                break;
+        let start = self.at;
+        self.digits();
+        let mut whole = true;
+        if self.peek() == Some('.') {
+            whole = false;
+            self.bump();
+            if !self.digits() {
+                return Err(syntax(self.pos, "a digit must follow the '.' of a number"));
             }
         }
-        if too_large {
-            return Err(syntax(pos, "integer is too large (INTEGER is 64-bit)"));
+        if matches!(self.peek(), Some('e' | 'E')) {
+            let sign = usize::from(matches!(self.peek_next(), Some('+' | '-')));
+            let digit = self.chars.get(self.at + 1 + sign);
+            if digit.is_some_and(char::is_ascii_digit) {
+                whole = false;
+                for _ in 0..=sign {
+                    self.bump();
+                }
+                self.digits();
+            }
         }
-        Ok(TokenKind::Integer(value))
+        if self
+            .peek()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.')
+        {
+            return Err(syntax(pos, "a number cannot be followed by letters"));
+        }
+        let text: String = self.chars[start..self.at].iter().collect();
+        if whole {
+            return text.parse().map(TokenKind::Integer).map_err(|_| {
+                syntax(
+                    pos,
+                    "integer is too large (INTEGER is 64-bit; write 1e20 for a REAL)",
+                )
+            });
+        }
+        match text.parse().ok().and_then(Real::new) {
+            Some(r) => Ok(TokenKind::Real(r)),
+            None => Err(syntax(pos, "the number is too large for REAL")),
+        }
+    }
+
+    /// Whether there was at least one.
+    fn digits(&mut self) -> bool {
+        let start = self.at;
+        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            self.bump();
+        }
+        self.at > start
     }
 
     fn string(&mut self, pos: Pos) -> Result<TokenKind> {

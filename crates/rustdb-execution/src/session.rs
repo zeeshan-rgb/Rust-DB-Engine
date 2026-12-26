@@ -31,14 +31,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use rustdb_catalog::{create_index_sql, Database, Rights, TableSchema, TablesReport, Value};
+use rustdb_catalog::{
+    create_index_sql, vector_text, Database, DefinitionKind, Rights, TableSchema, TablesReport,
+    Value,
+};
 use rustdb_common::{Error, Result, StopSignal};
 use rustdb_sql::ast::Right;
-use rustdb_sql::{Literal, Statement};
+use rustdb_sql::{Defined, Literal, Real, Statement};
 use rustdb_transaction::{Connection, Engine};
 
 use crate::access::{Identity, Power};
-use crate::binder::bind;
+use crate::binder::{bind, kind_of, relation_columns};
 use crate::executor::{execute_with, Limits, StatementResult};
 use crate::host::{Host, SESSION_COLUMNS};
 use crate::password;
@@ -243,10 +246,14 @@ impl Session {
         })
     }
 
-    /// The names of the tables, one per line (the shell's `.tables`).
+    /// The names of the tables, one per line, then those of the views (the shell's
+    /// `.tables`).
     pub fn describe_tables(&mut self) -> Result<String> {
         self.read_with_power(|db, power| {
-            let names = visible_tables(db, power);
+            let mut names = visible_tables(db, power);
+            let views = db.definitions().of_kind(DefinitionKind::View);
+            let views = views.filter(|v| power.sees_id(db, v.id));
+            names.extend(views.map(|v| format!("{} (view)", v.name)));
             if names.is_empty() {
                 return Ok("no tables\n".into());
             }
@@ -254,10 +261,14 @@ impl Session {
         })
     }
 
-    /// The CREATE statements of `table`, or of every table if it is empty (the shell's
-    /// `.schema`).
+    /// The CREATE statements of `table` (or view), or of everything if it is empty (the
+    /// shell's `.schema`).
     pub fn describe_schema(&mut self, table: &str) -> Result<String> {
         self.read_with_power(|db, power| {
+            let all = power == Power::Everything;
+            if let Some(view) = db.view(table).filter(|_| all) {
+                return Ok(format!("{};\n", view.sql));
+            }
             let mut schemas: Vec<_> = if table.is_empty() {
                 db.tables()
                     .into_iter()
@@ -269,6 +280,14 @@ impl Session {
             };
             schemas.sort_by(|a, b| a.name.cmp(&b.name));
             let mut text = String::new();
+            let definitions = |kind| -> String {
+                let all = db.definitions().in_order(kind).into_iter();
+                all.map(|d| format!("{};\n", d.sql)).collect()
+            };
+            let whole = all && table.is_empty();
+            if whole {
+                text.push_str(&definitions(DefinitionKind::Function));
+            }
             if schemas.is_empty() {
                 text.push_str("no tables\n");
             }
@@ -281,6 +300,10 @@ impl Session {
                     }
                     text.push_str(&format!("{};\n", create_index_sql(&schema, &index)));
                 }
+            }
+            if whole {
+                text.push_str(&definitions(DefinitionKind::View));
+                text.push_str(&definitions(DefinitionKind::Trigger));
             }
             Ok(text)
         })
@@ -321,8 +344,8 @@ impl Session {
         values: &[Value],
         mut give: impl FnMut(Result<StatementResult>) -> bool,
     ) {
-        let values: Vec<Literal> = values.iter().map(literal).collect();
-        let statements = match rustdb_sql::parse_with(sql, &values) {
+        let values: Result<Vec<Literal>> = values.iter().map(literal).collect();
+        let statements = match values.and_then(|v| rustdb_sql::parse_with(sql, &v)) {
             Ok(statements) => statements,
             Err(e) => {
                 give(Err(e));
@@ -416,7 +439,10 @@ impl Session {
                 })
             }
             Statement::ShowColumns { table } => self.read_with_power(|db, power| {
-                let schema = visible_table(db, power, table)?;
+                let schema = match db.view(table) {
+                    Some(view) if power.sees_id(db, view.id) => relation_columns(db, table)?,
+                    _ => visible_table(db, power, table)?,
+                };
                 Ok(StatementResult::Rows {
                     columns: ["column", "type", "not_null", "primary_key"]
                         .map(String::from)
@@ -435,6 +461,9 @@ impl Session {
                         .collect(),
                 })
             }),
+            Statement::ShowDefinitions { what } => {
+                self.read_with_power(|db, power| show_definitions(db, power, *what))
+            }
             Statement::ShowIndexes { table } => self.read_with_power(|db, power| {
                 let schema = visible_table(db, power, table)?;
                 let rows = db.table_indexes(table)?.into_iter().map(|index| {
@@ -448,29 +477,32 @@ impl Session {
                         columns.join(", ").as_str().into(),
                         Value::Boolean(index.unique),
                         Value::Boolean(index.primary),
+                        Value::Boolean(index.fulltext),
                     ]
                 });
                 Ok(StatementResult::Rows {
                     rows: rows.collect(),
-                    columns: ["index", "columns", "unique", "primary_key"]
+                    columns: ["index", "columns", "unique", "primary_key", "fulltext"]
                         .map(String::from)
                         .to_vec(),
                 })
             }),
             Statement::ShowGrants => self.read_with_power(|db, power| {
-                let mut tables = db.tables();
-                tables.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+                let tables = db.tables().into_iter().map(|t| (&t.name, t.id));
+                let views = db.definitions().of_kind(DefinitionKind::View);
+                let mut tables: Vec<_> = tables.chain(views.map(|v| (&v.name, v.id))).collect();
+                tables.sort_unstable();
                 let mut rows = Vec::new();
                 for user in db.users() {
                     if power != Power::Everything && power != Power::Granted(user.id) {
                         continue;
                     }
-                    for table in &tables {
-                        let rights = db.rights(user.id, table.id);
+                    for (table, id) in &tables {
+                        let rights = db.rights(user.id, *id);
                         if !rights.is_none() {
                             rows.push(vec![
                                 Value::from(user.name.as_str()),
-                                Value::from(table.name.as_str()),
+                                Value::from(table.as_str()),
                                 Value::from(rights.to_string().as_str()),
                             ]);
                         }
@@ -675,13 +707,53 @@ impl Session {
     }
 }
 
-fn literal(value: &Value) -> Literal {
-    match value {
+fn literal(value: &Value) -> Result<Literal> {
+    Ok(match value {
         Value::Null => Literal::Null,
         Value::Integer(i) => Literal::Integer(*i),
         Value::Text(t) => Literal::Text(t.clone()),
         Value::Boolean(b) => Literal::Boolean(*b),
+        Value::Real(r) => Literal::Real(Real::new(*r).ok_or_else(|| {
+            Error::InvalidInput(format!("{r} is not a REAL: it must be a finite number"))
+        })?),
+        // Their texts turn into what they were wherever JSON or a VECTOR is needed.
+        Value::Json(t) => Literal::Text(t.clone()),
+        Value::Vector(v) => Literal::Text(vector_text(v)),
+    })
+}
+
+/// SHOW VIEWS, TRIGGERS and FUNCTIONS. A user sees the views they have a right on, but not
+/// how these are made; the triggers are for administrators.
+fn show_definitions(db: &Database, power: Power, what: Defined) -> Result<StatementResult> {
+    if what == Defined::Trigger {
+        power.need_admin("list the triggers")?;
     }
+    let table = |id| db.tables().into_iter().find(|t| t.id == id);
+    let mut rows = Vec::new();
+    for d in db.definitions().of_kind(kind_of(what)) {
+        let is_view = what == Defined::View;
+        if is_view && !power.sees_id(db, d.id) {
+            continue;
+        }
+        let mut row = vec![Value::from(d.name.as_str())];
+        if what == Defined::Trigger {
+            row.push(table(d.table).map_or(Value::Null, |t| t.name.as_str().into()));
+        }
+        row.push(match is_view && power != Power::Everything {
+            true => Value::Null,
+            false => d.sql.as_str().into(),
+        });
+        rows.push(row);
+    }
+    let name = kind_of(what).as_str();
+    let columns = match what {
+        Defined::Trigger => vec![name, "table", "definition"],
+        _ => vec![name, "definition"],
+    };
+    Ok(StatementResult::Rows {
+        columns: columns.into_iter().map(String::from).collect(),
+        rows,
+    })
 }
 
 fn visible_tables(db: &Database, power: Power) -> Vec<String> {

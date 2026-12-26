@@ -11,7 +11,7 @@
 //! | reserved       | u32, zero                                               |
 //! | table name     | u16 length + bytes                                      |
 //! | column count   | u16                                                     |
-//! | each column    | name (u16 length + bytes), type u8, flags u8            |
+//! | each column    | name (u16 length + bytes), type u8, flags u8; a VECTOR also its dimension u16 |
 //!
 //! Column flags: bit 0 NOT NULL, bit 1 PRIMARY KEY; other bits must be zero.
 //! The fixed fields come first, so updating "last page" never changes the size.
@@ -26,7 +26,7 @@
 //! | index id       | u32, never 0; same counter as table ids                 |
 //! | table id       | u32                                                     |
 //! | root page      | u32                                                     |
-//! | flags          | u8: bit 0 UNIQUE, bit 1 PRIMARY KEY index               |
+//! | flags          | u8: bit 0 UNIQUE, bit 1 PRIMARY KEY index, bit 2 FULLTEXT |
 //! | index name     | u16 length + bytes                                      |
 //! | column count   | u8, 1 to 16                                             |
 //! | columns        | u8 each: the column's position in the table             |
@@ -35,11 +35,13 @@
 //!
 //! **Statistics records** (format version 4, Phase 8) start with the marker
 //! `u32::MAX`, which is never a table id; see [`crate::stats`]. **Security records**
-//! (format version 5, Phase 10) start with `u32::MAX - 1`; see [`crate::users`].
+//! (format version 5, Phase 10) start with `u32::MAX - 1`; see [`crate::users`]. **Definitions** of
+//! views, triggers and functions (format version 6, Phase 13) start with `u32::MAX - 2`;
+//! see [`crate::definitions`].
 //!
 //! **Size limit.** A catalog record is one slotted-page record, so it can be at most
 //! [`MAX_CATALOG_RECORD_SIZE`] (4048) bytes. Its exact size is
-//! [`catalog_record_size`]: 20 + table name + 4 + name per column. The largest
+//! [`catalog_record_size`]: 20 + table name + 4 + name per column (6 for a VECTOR). The largest
 //! definition the other limits allow (63-byte names, 255 columns) would be 17,168
 //! bytes, so this limit is the one that binds for wide tables: for example 255
 //! columns fit when every name is at most 11 bytes, and 59 columns always fit. It is
@@ -51,6 +53,7 @@ use std::sync::Arc;
 use rustdb_common::{Error, Result};
 use rustdb_storage::{BufferPool, PageId};
 
+use crate::definitions::{Definitions, DEFINITION_MARKER};
 use crate::heap::{Chain, Cursor, RowId};
 use crate::slotted::MAX_RECORD_SIZE;
 use crate::stats::{self, TableStatistics, STATISTICS_MARKER};
@@ -65,15 +68,20 @@ pub(crate) const FIRST_FORMAT_WITH_INDEXES: u32 = 2;
 const FIRST_FORMAT_WITH_STATISTICS: u32 = 4;
 /// Users and rights exist from file format 5 on.
 const FIRST_FORMAT_WITH_USERS: u32 = 5;
+/// REAL, JSON, VECTOR, full-text indexes, views, triggers and functions exist from file
+/// format 6 on.
+const FIRST_FORMAT_WITH_DEFINITIONS: u32 = 6;
 /// Ids above this are markers of other records.
-const MAX_ID: u32 = SECURITY_MARKER - 1;
+const MAX_ID: u32 = DEFINITION_MARKER - 1;
 
+const VECTOR_CODE: u8 = 6;
 const FLAG_NOT_NULL: u8 = 1;
 const FLAG_PRIMARY_KEY: u8 = 2;
 
 const INDEX_MARKER: u32 = 0;
 const INDEX_FLAG_UNIQUE: u8 = 1;
 const INDEX_FLAG_PRIMARY: u8 = 2;
+const INDEX_FLAG_FULLTEXT: u8 = 4;
 
 /// Most columns in one index.
 pub const MAX_INDEX_COLUMNS: usize = 16;
@@ -88,7 +96,14 @@ pub const MAX_CATALOG_RECORD_SIZE: usize = MAX_RECORD_SIZE;
 
 /// Exact size in bytes of the catalog record for a table definition.
 pub fn catalog_record_size(table_name: &str, columns: &[Column]) -> usize {
-    let columns: usize = columns.iter().map(|c| 2 + c.name.len() + 2).sum();
+    let dimension = |c: &Column| match c.data_type {
+        DataType::Vector(_) => 2,
+        _ => 0,
+    };
+    let columns: usize = columns
+        .iter()
+        .map(|c| 2 + c.name.len() + 2 + dimension(c))
+        .sum();
     16 + 2 + table_name.len() + 2 + columns
 }
 
@@ -127,6 +142,8 @@ pub struct IndexInfo {
     pub unique: bool,
     /// The index of the table's PRIMARY KEY, created and dropped with the table.
     pub primary: bool,
+    /// Has an entry for each word of a TEXT column, instead of one for each row.
+    pub fulltext: bool,
     /// Positions of the indexed columns in the table, in index order.
     pub columns: Vec<usize>,
     pub(crate) catalog_rid: RowId,
@@ -143,6 +160,7 @@ pub struct Catalog {
     /// Where each statistics record is stored.
     statistics_records: BTreeMap<stats::RecordKey, RowId>,
     pub(crate) users: Arc<Users>,
+    pub(crate) definitions: Arc<Definitions>,
     /// Last page of the catalog chain (`None` until the first record is written).
     pub(crate) last_page: Option<PageId>,
     next_id: TableId,
@@ -157,6 +175,7 @@ impl Catalog {
             statistics: BTreeMap::new(),
             statistics_records: BTreeMap::new(),
             users: Arc::default(),
+            definitions: Arc::default(),
             last_page: None,
             next_id: 1,
         };
@@ -176,6 +195,13 @@ impl Catalog {
                     )));
                 }
                 let index = decode_index(&bytes, rid)?;
+                if index.fulltext && pool.header().format_version < FIRST_FORMAT_WITH_DEFINITIONS {
+                    return Err(Error::Corrupt(format!(
+                        "catalog record {rid} is a full-text index, but the file uses format \
+                         {}, which has none",
+                        pool.header().format_version
+                    )));
+                }
                 if !ids.insert(index.id) || catalog.indexes.contains_key(&index.name) {
                     return Err(Error::Corrupt(format!(
                         "catalog has two entries for index {} (id {})",
@@ -222,7 +248,32 @@ impl Catalog {
                 }
                 continue;
             }
+            if bytes.len() >= 4 && bytes[..4] == DEFINITION_MARKER.to_le_bytes() {
+                if pool.header().format_version < FIRST_FORMAT_WITH_DEFINITIONS {
+                    return Err(Error::Corrupt(format!(
+                        "catalog record {rid} defines a view, trigger or function, but the \
+                         file uses format {}, which has none",
+                        pool.header().format_version
+                    )));
+                }
+                let id = catalog.definitions_mut().load(&bytes, rid)?;
+                if !ids.insert(id) {
+                    return Err(Error::Corrupt(format!("two things have the id {id}")));
+                }
+                catalog.next_id = catalog.next_id.max(id.saturating_add(1));
+                continue;
+            }
             let info = decode_table(&bytes, rid)?;
+            let is_old = |t| matches!(t, DataType::Integer | DataType::Text | DataType::Boolean);
+            if pool.header().format_version < FIRST_FORMAT_WITH_DEFINITIONS
+                && !info.schema.columns.iter().all(|c| is_old(c.data_type))
+            {
+                return Err(Error::Corrupt(format!(
+                    "table {} has a column of a type that format {} does not have",
+                    info.schema.name,
+                    pool.header().format_version
+                )));
+            }
             let id = info.schema.id;
             if !ids.insert(id) || catalog.tables.contains_key(&info.schema.name) {
                 return Err(Error::Corrupt(format!(
@@ -251,9 +302,14 @@ impl Catalog {
         catalog.last_page = Chain::CATALOG.pages(pool, root)?.last().copied();
         catalog.check_indexes(pool.page_count())?;
         catalog.load_statistics(found_statistics)?;
+        let is_table = |id| catalog.tables.values().any(|t| t.schema.id == id);
+        catalog
+            .definitions
+            .check(is_table, |name| catalog.tables.contains_key(name))?;
+        let views = &catalog.definitions;
         catalog
             .users
-            .check(|id| catalog.tables.values().any(|t| t.schema.id == id))?;
+            .check(|id| is_table(id) || views.is_view(id))?;
         Ok(catalog)
     }
 
@@ -379,6 +435,15 @@ impl Catalog {
             }
             if index.root.0 == 0 || index.root.0 >= page_count {
                 return Err(bad(format!("root page {} is outside the file", index.root)));
+            }
+            let types = index.columns.iter().map(|&c| columns[c].data_type);
+            if types.clone().any(|t| !t.is_comparable()) {
+                return Err(bad("it has a column whose type has no order".into()));
+            }
+            if index.fulltext
+                && (index.unique || index.primary || types.collect::<Vec<_>>() != [DataType::Text])
+            {
+                return Err(bad("a full-text index is on one TEXT column".into()));
             }
             if index.primary {
                 let pk = table.schema.primary_key();
@@ -558,6 +623,7 @@ impl Catalog {
         if self.tables.contains_key(&name) {
             return Err(Error::InvalidInput(format!("table {name} already exists")));
         }
+        self.definitions.check_no_view(&name)?;
         let id = self.take_id()?;
         let mut info = TableInfo {
             schema: TableSchema { id, name, columns },
@@ -605,6 +671,7 @@ impl Catalog {
         self.statistics.remove(&info.schema.id);
         self.users_mut()
             .remove_rights(pool, |_, table| table == info.schema.id)?;
+        self.remove_triggers_of(pool, info.schema.id)?;
         Chain::table(info.schema.id).free_all(pool, info.first_page)
     }
 
@@ -686,6 +753,9 @@ fn encode_table(info: &TableInfo) -> Vec<u8> {
             flags |= FLAG_PRIMARY_KEY;
         }
         out.push(flags);
+        if let DataType::Vector(n) = column.data_type {
+            out.extend_from_slice(&n.to_le_bytes());
+        }
     }
     out
 }
@@ -703,6 +773,9 @@ fn encode_index(index: &IndexInfo) -> Vec<u8> {
     if index.primary {
         flags |= INDEX_FLAG_PRIMARY;
     }
+    if index.fulltext {
+        flags |= INDEX_FLAG_FULLTEXT;
+    }
     out.push(flags);
     put_name(&mut out, &index.name);
     out.push(index.columns.len() as u8);
@@ -719,7 +792,7 @@ fn decode_index(bytes: &[u8], rid: RowId) -> Result<IndexInfo> {
     let table = r.u32().ok_or_else(short)?;
     let root = r.u32().ok_or_else(short)?;
     let flags = r.u8().ok_or_else(short)?;
-    if flags & !(INDEX_FLAG_UNIQUE | INDEX_FLAG_PRIMARY) != 0 {
+    if flags & !(INDEX_FLAG_UNIQUE | INDEX_FLAG_PRIMARY | INDEX_FLAG_FULLTEXT) != 0 {
         return Err(bad("unknown index flags"));
     }
     let name = r.name().ok_or_else(|| bad("bad index name"))?;
@@ -748,6 +821,7 @@ fn decode_index(bytes: &[u8], rid: RowId) -> Result<IndexInfo> {
         root: PageId(root),
         unique: flags & INDEX_FLAG_UNIQUE != 0,
         primary: flags & INDEX_FLAG_PRIMARY != 0,
+        fulltext: flags & INDEX_FLAG_FULLTEXT != 0,
         columns,
         catalog_rid: rid,
     })
@@ -774,7 +848,10 @@ fn decode_table(bytes: &[u8], rid: RowId) -> Result<TableInfo> {
         let col_name = r.name().ok_or_else(|| bad("bad column name"))?;
         let code = r.u8().ok_or_else(|| bad("too short"))?;
         let flags = r.u8().ok_or_else(|| bad("too short"))?;
-        let data_type = DataType::from_code(code).ok_or_else(|| bad("unknown column type"))?;
+        let data_type = match code {
+            VECTOR_CODE => DataType::Vector(r.u16().ok_or_else(|| bad("too short"))?),
+            _ => DataType::from_code(code).ok_or_else(|| bad("unknown column type"))?,
+        };
         if flags & !(FLAG_NOT_NULL | FLAG_PRIMARY_KEY) != 0 {
             return Err(bad("unknown column flags"));
         }

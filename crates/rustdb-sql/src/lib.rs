@@ -15,8 +15,9 @@ pub mod parser;
 pub mod token;
 
 pub use ast::{
-    BinaryOp, CallArgs, ColumnDef, ColumnRef, Expr, FromClause, InSet, InsertSource, Join,
-    JoinKind, Literal, OrderBy, Select, SelectItem, Statement, TableRef, TypeName, UnaryOp,
+    BinaryOp, CallArgs, ColumnDef, ColumnRef, Defined, Expr, FromClause, Function, InSet,
+    InsertSource, Join, JoinKind, Literal, OrderBy, Real, Select, SelectItem, Statement, TableRef,
+    Trigger, TriggerAction, TriggerEvent, TypeName, UnaryOp,
 };
 pub use lexer::tokenize;
 pub use parser::{parse, parse_expression, parse_with};

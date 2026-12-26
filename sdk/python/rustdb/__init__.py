@@ -4,6 +4,8 @@ It speaks the network protocol (docs/RUSTDB_PROTOCOL.md) with the standard libra
 """
 
 import ipaddress
+import json
+import math
 import re
 import socket
 import ssl
@@ -14,7 +16,7 @@ apilevel = "2.0"
 threadsafety = 1  # Threads may share the module, not a connection; cancel() excepted.
 paramstyle = "qmark"
 
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 DEFAULT_PORT = 4747
 _MAX_REPLY = 64 * 1024 * 1024
 _MAX_REQUEST = 16 * 1024 * 1024
@@ -107,7 +109,18 @@ def _put_value(value):
             raise DataError(f"{value} does not fit INTEGER (64 bits)") from None
     if isinstance(value, str):
         return b"\2" + _put_text(value)
-    raise InterfaceError(f"a {type(value).__name__} cannot be a value: use int, str, bool or None")
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise DataError(f"{value} does not fit REAL, which holds finite numbers")
+        return b"\5" + struct.pack("<d", value)
+    if isinstance(value, (dict, list, tuple)):
+        # JSON; or a VECTOR, where one is needed and it is a list of numbers.
+        try:
+            return b"\6" + _put_text(json.dumps(value, allow_nan=False))
+        except (TypeError, ValueError) as e:
+            raise DataError(f"this cannot be JSON: {e}") from None
+    raise InterfaceError(f"a {type(value).__name__} cannot be a value: "
+                         "use int, float, str, bool, dict, list or None")
 
 
 class _Reader:
@@ -143,6 +156,12 @@ class _Reader:
             return self.text()
         if kind in (3, 4):
             return kind == 4
+        if kind == 5:
+            return self.take("<d")
+        if kind == 6:
+            return json.loads(self.text())
+        if kind == 7:
+            return [self.take("<f") for _ in range(self.take("<I"))]
         raise OperationalError(f"the server sent a value of an unknown type ({kind})")
 
 

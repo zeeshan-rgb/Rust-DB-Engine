@@ -26,8 +26,8 @@ use std::io::{BufRead, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use rustdb_catalog::Value;
-use rustdb_common::json::write_text;
+use rustdb_catalog::{vector_text, Value};
+use rustdb_common::json::{write_real, write_text};
 use rustdb_common::{Error, StopSignal};
 use rustdb_execution::{Session, StatementResult};
 use rustdb_protocol::{Canceller, Client, Describe};
@@ -638,11 +638,16 @@ fn value_of(field: Option<String>, kind: &str) -> Result<Value, String> {
             Ok(i) => Ok(Value::Integer(i)),
             Err(_) => Err(format!("'{text}' is not an INTEGER")),
         },
+        "REAL" => match text.trim().parse().map(Value::real) {
+            Ok(Ok(r)) => Ok(r),
+            _ => Err(format!("'{text}' is not a REAL")),
+        },
         "BOOLEAN" => match text.trim().to_ascii_lowercase().as_str() {
             "true" => Ok(Value::Boolean(true)),
             "false" => Ok(Value::Boolean(false)),
             _ => Err(format!("'{text}' is not true or false")),
         },
+        // A text that is to be JSON or a VECTOR is checked where it is stored.
         _ => Ok(Value::Text(text)),
     }
 }
@@ -750,6 +755,9 @@ pub fn render_as(result: &StatementResult, mode: Mode) -> String {
                 Value::Integer(i) => out.push_str(&i.to_string()),
                 Value::Boolean(b) => out.push_str(if *b { "true" } else { "false" }),
                 Value::Text(text) => write_text(&mut out, text),
+                Value::Real(r) => write_real(&mut out, *r),
+                Value::Json(json) => out.push_str(json),
+                Value::Vector(v) => out.push_str(&vector_text(v)),
             }
         }
         out.push_str("}\n");
@@ -761,7 +769,8 @@ pub fn render_as(result: &StatementResult, mode: Mode) -> String {
 fn plain(value: &Value) -> Option<String> {
     match value {
         Value::Null => None,
-        Value::Text(text) => Some(text.clone()),
+        Value::Text(text) | Value::Json(text) => Some(text.clone()),
+        Value::Vector(v) => Some(vector_text(v)),
         Value::Boolean(b) => Some(b.to_string()),
         other => Some(other.to_string()),
     }
@@ -771,6 +780,9 @@ fn plain(value: &Value) -> Option<String> {
 /// row stays one line.
 fn cell(value: &Value) -> String {
     match value {
+        Value::Vector(v) => vector_text(v),
+        // JSON has its control characters escaped already.
+        Value::Json(s) => s.clone(),
         Value::Text(s) => s
             .chars()
             .flat_map(|c| {
@@ -827,7 +839,7 @@ fn table(columns: &[String], rows: &[Vec<Value>]) -> String {
                 .zip(&widths)
                 .zip(values)
                 .map(|((c, &w), v)| match v {
-                    Value::Integer(_) => format!("{c:>w$}"),
+                    Value::Integer(_) | Value::Real(_) => format!("{c:>w$}"),
                     _ => format!("{c:<w$}"),
                 })
                 .collect(),
@@ -930,6 +942,9 @@ id  | name        | ok
             "S,id,b\r\n\"a,\"\"b\"\"\nc\",1,true\r\n\"\",2,\r\n,3,FALSE\r\n",
         );
         write("twice.csv", "id\n4\n5\n1\n");
+        // The second batch fails: the first is undone too.
+        let many: String = (10..310).map(|i| format!("{}\n", i % 290 + 10)).collect();
+        write("many.csv", &format!("id\n{many}"));
         write("wrong.csv", "id,s\n6,x\n7x,y\n");
         write(
             "bad.sql",
@@ -951,6 +966,10 @@ id  | name        | ok
         assert!(text.ends_with(rows), "{text}");
         for (command, why) in [
             (format!(".import {} t", path("twice.csv")), "from line 2 on"),
+            (
+                format!(".import {} t", path("many.csv")),
+                "from line 202 on",
+            ),
             (
                 format!(".import {} t", path("wrong.csv")),
                 "line 3, column id: '7x' is not",

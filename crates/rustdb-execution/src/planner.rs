@@ -29,6 +29,10 @@
 //! cannot change what a LEFT JOIN pads. Tables change places only within a run of INNER
 //! and CROSS joins whose ON conditions are all of that kind.
 //!
+//! **Views** (Phase 13): most were written out by the binder. One that could not be (it
+//! groups, or has a LIMIT, or stands in a join) is a step that runs the view's own plan.
+//! There are no statistics of a view, so a FROM with one is planned by the rules.
+//!
 //! A subquery is planned the same way, as a SELECT of its own, when it first runs. In a
 //! printed plan it shows as `$1`, and its plan follows the main plan.
 
@@ -39,13 +43,14 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 
-use rustdb_catalog::IndexInfo;
+use rustdb_catalog::{DataType, IndexInfo};
 
 use crate::binder::{
     Aggregate, AggregateFunction, BoundFrom, BoundSelect, JoinKind, SortKey, TableFacts,
 };
 use crate::cost::{self, columns_of, conditions_of, share_of_all, split, Col, Estimate};
-use crate::expr::{BoundExpr, BoundSubquery, SubqueryKind};
+use crate::expr::{Apply, BoundExpr, BoundSubquery, SubqueryKind};
+use crate::functions::Builtin;
 use rustdb_sql::BinaryOp;
 
 /// How the planner chooses. Everything but `Auto` is for tests and benchmarks.
@@ -107,6 +112,16 @@ pub enum Plan {
         range: IndexRange,
         backwards: bool,
     },
+    /// The rows whose `column` has one word of `query` (a full-text index knows them), in
+    /// storage order for a whole word. A Filter above looks for the others.
+    TextSearch {
+        table: String,
+        index: String,
+        column: usize,
+        query: BoundExpr,
+    },
+    /// The rows of a view.
+    View { name: String, plan: Box<Plan> },
     /// One group row with the MIN or MAX of columns of a whole table, each read from
     /// one end of an index.
     IndexEnds { table: String, ends: Vec<IndexEnd> },
@@ -321,7 +336,10 @@ fn simple(expr: &BoundExpr) -> bool {
             !arithmetic && simple(left) && simple(right)
         }
         BoundExpr::InList { expr, list, .. } => simple(expr) && list.iter().all(simple),
-        BoundExpr::Neg(_) | BoundExpr::Subquery(_) => false,
+        BoundExpr::Call { function, args } => function.is_safe() && args.iter().all(simple),
+        // Everything has a text. An INTEGER can always be a REAL too, but a TEXT cannot.
+        BoundExpr::Cast { expr, to } => *to == DataType::Text && simple(expr),
+        BoundExpr::Neg(_) | BoundExpr::Subquery(_) | BoundExpr::Apply(_) => false,
     }
 }
 
@@ -349,9 +367,12 @@ fn each_column(expr: &BoundExpr, f: &mut impl FnMut(usize)) {
     match expr {
         BoundExpr::Column(c) => f(*c),
         BoundExpr::Literal(_) | BoundExpr::Outer { .. } | BoundExpr::Subquery(_) => {}
-        BoundExpr::Not(e) | BoundExpr::Neg(e) | BoundExpr::IsNull { expr: e, .. } => {
-            each_column(e, f)
-        }
+        BoundExpr::Not(e)
+        | BoundExpr::Neg(e)
+        | BoundExpr::IsNull { expr: e, .. }
+        | BoundExpr::Cast { expr: e, .. } => each_column(e, f),
+        BoundExpr::Call { args, .. } => args.iter().for_each(|e| each_column(e, f)),
+        BoundExpr::Apply(apply) => apply.args.iter().for_each(|e| each_column(e, f)),
         BoundExpr::Binary { left, right, .. } => {
             each_column(left, f);
             each_column(right, f);
@@ -365,10 +386,36 @@ fn each_column(expr: &BoundExpr, f: &mut impl FnMut(usize)) {
 
 /// `expr` with every column position changed by `to`.
 fn moved(expr: &BoundExpr, to: &impl Fn(usize) -> usize) -> BoundExpr {
-    let part = |e: &BoundExpr| Box::new(moved(e, to));
+    replaced(expr, &|c| BoundExpr::Column(to(c)))
+}
+
+/// `expr` with each column of the row replaced by what `to` gives for it. Columns of the
+/// row that a subquery reads from inside stay.
+pub(crate) fn replaced(expr: &BoundExpr, to: &impl Fn(usize) -> BoundExpr) -> BoundExpr {
+    let part = |e: &BoundExpr| Box::new(replaced(e, to));
+    let all = |list: &[BoundExpr]| list.iter().map(|e| replaced(e, to)).collect();
     match expr {
-        BoundExpr::Column(c) => BoundExpr::Column(to(*c)),
-        BoundExpr::Literal(_) | BoundExpr::Outer { .. } | BoundExpr::Subquery(_) => expr.clone(),
+        BoundExpr::Column(c) => to(*c),
+        BoundExpr::Literal(_) | BoundExpr::Outer { .. } => expr.clone(),
+        BoundExpr::Subquery(sub) => {
+            let mut sub = sub.clone();
+            if let SubqueryKind::In { expr, .. } = &mut sub.kind {
+                *expr = part(expr);
+            }
+            BoundExpr::Subquery(sub)
+        }
+        BoundExpr::Cast { expr, to } => BoundExpr::Cast {
+            expr: part(expr),
+            to: *to,
+        },
+        BoundExpr::Call { function, args } => BoundExpr::Call {
+            function: *function,
+            args: all(args),
+        },
+        BoundExpr::Apply(apply) => BoundExpr::Apply(Box::new(Apply {
+            args: all(&apply.args),
+            ..apply.as_ref().clone()
+        })),
         BoundExpr::Not(e) => BoundExpr::Not(part(e)),
         BoundExpr::Neg(e) => BoundExpr::Neg(part(e)),
         BoundExpr::IsNull { expr, negated } => BoundExpr::IsNull {
@@ -386,7 +433,7 @@ fn moved(expr: &BoundExpr, to: &impl Fn(usize) -> usize) -> BoundExpr {
             negated,
         } => BoundExpr::InList {
             expr: part(expr),
-            list: list.iter().map(|e| moved(e, to)).collect(),
+            list: all(list),
             negated: *negated,
         },
     }
@@ -398,7 +445,12 @@ fn row_free(expr: &BoundExpr) -> bool {
     match expr {
         BoundExpr::Literal(_) | BoundExpr::Outer { .. } => true,
         BoundExpr::Column(_) => false,
-        BoundExpr::Not(e) | BoundExpr::Neg(e) | BoundExpr::IsNull { expr: e, .. } => row_free(e),
+        BoundExpr::Not(e)
+        | BoundExpr::Neg(e)
+        | BoundExpr::IsNull { expr: e, .. }
+        | BoundExpr::Cast { expr: e, .. } => row_free(e),
+        BoundExpr::Call { args, .. } => args.iter().all(row_free),
+        BoundExpr::Apply(apply) => apply.args.iter().all(row_free),
         BoundExpr::Binary { left, right, .. } => row_free(left) && row_free(right),
         BoundExpr::InList { expr, list, .. } => row_free(expr) && list.iter().all(row_free),
         BoundExpr::Subquery(sub) => {
@@ -478,6 +530,30 @@ fn ranges(index: &IndexInfo, conditions: &[BoundExpr]) -> Vec<IndexRange> {
     out
 }
 
+/// The full-text searches of `conditions` that an index of the table can help with.
+fn text_searches(table: &str, facts: &TableFacts, conditions: &[BoundExpr]) -> Vec<Plan> {
+    let search = |condition: &BoundExpr| {
+        let BoundExpr::Call {
+            function: Builtin::Match,
+            args,
+        } = condition
+        else {
+            return None;
+        };
+        let [BoundExpr::Column(c), query] = args.as_slice() else {
+            return None;
+        };
+        let index = facts.word_indexes.iter().find(|i| i.columns == [*c])?;
+        (row_free(query) && simple(query)).then(|| Plan::TextSearch {
+            table: table.into(),
+            index: index.name.clone(),
+            column: *c,
+            query: query.clone(),
+        })
+    };
+    conditions.iter().filter_map(search).collect()
+}
+
 /// The index to read for `conditions`, by rules (Phase 5 decision D8). Best is, in this
 /// order: a unique index with every column equal (one row at most), the most equal
 /// columns, an IN list of at most [`RULE_IN_LIST`] values on the next column, a range on
@@ -552,6 +628,7 @@ fn order_of(index: &IndexInfo, range: &IndexRange, keys: &[(usize, bool)]) -> Op
 /// A table of the FROM.
 struct Table<'a> {
     name: &'a str,
+    view: Option<&'a BoundSelect>,
     offset: usize,
     facts: &'a TableFacts,
     /// Conditions tested while the table is read, on its own rows.
@@ -598,11 +675,13 @@ struct Planner<'a> {
 impl<'a> Planner<'a> {
     fn new(select: &'a BoundSelect, optimizer: &'a Optimizer) -> Planner<'a> {
         let from = &select.from;
-        let joined = from.joins.iter().map(|j| (&j.table, j.offset, &j.facts));
-        let tables: Vec<Table> = std::iter::once((&from.table, 0, &from.facts))
+        let joined = from.joins.iter();
+        let joined = joined.map(|j| (&j.table, &j.view, j.offset, &j.facts));
+        let tables: Vec<Table> = std::iter::once((&from.table, &from.view, 0, &from.facts))
             .chain(joined)
-            .map(|(name, offset, facts)| Table {
+            .map(|(name, view, offset, facts)| Table {
                 name,
+                view: view.as_deref(),
                 offset,
                 facts,
                 early: Vec::new(),
@@ -681,9 +760,7 @@ impl<'a> Planner<'a> {
     /// The ways to read table `t` for `conditions`, with a Filter above when `test`.
     fn reads(&self, t: usize, conditions: &[BoundExpr], test: bool) -> Vec<Side> {
         let table = &self.tables[t];
-        let scan = Plan::Scan {
-            table: table.name.into(),
-        };
+        let scan = whole(table.name, table.view, self.optimizer);
         let index_scan = |range| Plan::IndexScan {
             table: table.name.into(),
             range,
@@ -695,11 +772,19 @@ impl<'a> Planner<'a> {
             let ranges = indexes.iter().flat_map(|i| ranges(i, &normal));
             std::iter::once(scan)
                 .chain(ranges.map(index_scan))
+                .chain(text_searches(table.name, table.facts, &normal))
                 .collect()
         } else {
             match choose_index(&normal, indexes, true) {
                 Some(range) => vec![index_scan(range)],
-                None => vec![scan],
+                None => {
+                    let mut searches = text_searches(table.name, table.facts, &normal);
+                    searches.truncate(1);
+                    if searches.is_empty() {
+                        searches.push(scan);
+                    }
+                    searches
+                }
             }
         };
         let test = if test { conditions } else { &[] };
@@ -1382,13 +1467,21 @@ fn project(select: &BoundSelect, input: Plan) -> Plan {
     }
 }
 
+/// Every row of a table or a view.
+fn whole(name: &str, view: Option<&BoundSelect>, optimizer: &Optimizer) -> Plan {
+    match view {
+        None => Plan::Scan { table: name.into() },
+        Some(select) => Plan::View {
+            name: name.into(),
+            plan: Box::new(plan_select_with(select, optimizer)),
+        },
+    }
+}
+
 /// The FROM as Phase 7 planned it: an index by the rules without joins; else scans,
 /// joined as written, by hash where ON has a key.
 fn plan_off(select: &BoundSelect) -> Plan {
     let from = &select.from;
-    let scan = |table: &String| Plan::Scan {
-        table: table.clone(),
-    };
     if from.joins.is_empty() {
         let conditions = select.filter.as_ref().map(conditions_of);
         return match choose_index(&conditions.unwrap_or_default(), &from.facts.indexes, false) {
@@ -1397,14 +1490,14 @@ fn plan_off(select: &BoundSelect) -> Plan {
                 range,
                 backwards: false,
             },
-            None => scan(&from.table),
+            None => whole(&from.table, from.view.as_deref(), &Optimizer::Off),
         };
     }
-    let mut plan = scan(&from.table);
+    let mut plan = whole(&from.table, from.view.as_deref(), &Optimizer::Off);
     for join in &from.joins {
         let conditions = join.on.as_ref().map(conditions_of).unwrap_or_default();
         let keys = equalities(&conditions, join.offset, join.facts.width);
-        let right = Box::new(scan(&join.table));
+        let right = Box::new(whole(&join.table, join.view.as_deref(), &Optimizer::Off));
         plan = Plan::Join {
             left: Box::new(plan),
             left_offset: 0,
@@ -1531,6 +1624,29 @@ impl<'a> Estimator<'a> {
                     met: range.conditions(),
                 }
             }
+            Plan::TextSearch {
+                table,
+                column,
+                query,
+                ..
+            } => {
+                let facts = self.facts[table.as_str()];
+                let statistics = facts.statistics.as_ref();
+                Priced {
+                    estimate: statistics.map(|s| cost::text_search(s)).unwrap_or_default(),
+                    cols: columns_of(statistics, facts.width),
+                    met: vec![BoundExpr::Call {
+                        function: Builtin::Match,
+                        args: vec![BoundExpr::Column(*column), query.clone()],
+                    }],
+                }
+            }
+            // Not priced: a view has no statistics (see `can_price`).
+            Plan::View { .. } => Priced {
+                estimate: Estimate::default(),
+                cols: Vec::new(),
+                met: Vec::new(),
+            },
             Plan::IndexEnds { ends, .. } => Priced {
                 estimate: cost::index_ends(ends.len()),
                 cols: vec![None; ends.len()],
@@ -1691,7 +1807,11 @@ impl Plan {
     /// order, so a step has the same number in each.
     fn inputs(&self) -> Vec<(&Plan, usize)> {
         match self {
-            Plan::Scan { .. } | Plan::IndexScan { .. } | Plan::IndexEnds { .. } => Vec::new(),
+            Plan::Scan { .. }
+            | Plan::IndexScan { .. }
+            | Plan::TextSearch { .. }
+            | Plan::IndexEnds { .. } => Vec::new(),
+            Plan::View { plan, .. } => vec![(plan.as_ref(), 0)],
             Plan::Join {
                 left,
                 left_offset,
@@ -1739,6 +1859,16 @@ impl Plan {
                 let back = if *backwards { " backwards" } else { "" };
                 format!("IndexScan {table} using {}{back}", range.text(shift))
             }
+            Plan::TextSearch {
+                table,
+                index,
+                column,
+                query,
+            } => format!(
+                "TextSearch {table} using {index} (#{} {query})",
+                column + shift
+            ),
+            Plan::View { name, .. } => format!("View {name}"),
             Plan::IndexEnds { table, ends } => {
                 let ends: Vec<String> = ends
                     .iter()
@@ -1811,6 +1941,12 @@ impl Plan {
     /// One line per step, each indented under the step it feeds.
     fn lines(&self, indent: usize, shift: usize, out: &mut Vec<String>) {
         out.push(format!("{:w$}{}", "", self.text(shift), w = indent * 2));
+        // Inside a view, columns are counted from its own first table.
+        let shift = if matches!(self, Plan::View { .. }) {
+            0
+        } else {
+            shift
+        };
         for (input, offset) in self.inputs() {
             input.lines(indent + 1, shift + offset, out);
         }
@@ -1835,7 +1971,9 @@ impl Plan {
                 keys.iter().map(|k| &k.expr).for_each(&mut *f)
             }
             Plan::Project { columns, .. } => columns.iter().for_each(&mut *f),
-            Plan::Scan { .. } | Plan::IndexEnds { .. } | Plan::Limit { .. } => {}
+            Plan::TextSearch { query, .. } => f(query),
+            Plan::Scan { .. } | Plan::View { .. } | Plan::IndexEnds { .. } | Plan::Limit { .. } => {
+            }
         }
         for (input, _) in self.inputs() {
             input.each_expression(f);

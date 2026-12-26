@@ -6,7 +6,8 @@
 //!
 //! Bit `i` of the bitmap (byte `i / 8`, bit `i % 8`, least significant first) is 1 if
 //! column `i` is NULL. INTEGER: 8 bytes little-endian. BOOLEAN: 1 byte, 0 or 1.
-//! TEXT: u32 little-endian length, then UTF-8 bytes.
+//! TEXT: u32 little-endian length, then UTF-8 bytes. REAL: the 8 bytes of an IEEE 754
+//! number, little-endian. JSON: as TEXT. VECTOR(n): n numbers of 4 bytes, little-endian.
 
 use rustdb_common::{Error, Result};
 
@@ -30,7 +31,11 @@ pub fn encode_row(values: &[Value]) -> Result<Vec<u8>> {
             Value::Null => out[bitmap_at + i / 8] |= 1 << (i % 8),
             Value::Integer(v) => out.extend_from_slice(&v.to_le_bytes()),
             Value::Boolean(v) => out.push(*v as u8),
-            Value::Text(v) => {
+            Value::Real(v) => out.extend_from_slice(&v.to_le_bytes()),
+            Value::Vector(v) => v
+                .iter()
+                .for_each(|n| out.extend_from_slice(&n.to_le_bytes())),
+            Value::Text(v) | Value::Json(v) => {
                 let len = u32::try_from(v.len())
                     .map_err(|_| Error::InvalidInput("TEXT value longer than 4 GiB".into()))?;
                 out.extend_from_slice(&len.to_le_bytes());
@@ -66,20 +71,7 @@ pub fn decode_row(bytes: &[u8], types: &[DataType]) -> Result<Row> {
             row.push(Value::Null);
             continue;
         }
-        row.push(match data_type {
-            DataType::Integer => Value::Integer(i64::from_le_bytes(r.array()?)),
-            DataType::Boolean => match r.array::<1>()?[0] {
-                0 => Value::Boolean(false),
-                1 => Value::Boolean(true),
-                other => return Err(corrupt(format!("BOOLEAN byte is {other}"))),
-            },
-            DataType::Text => {
-                let len = u32::from_le_bytes(r.array()?) as usize;
-                let text = std::str::from_utf8(r.take(len)?)
-                    .map_err(|_| corrupt("TEXT value is not valid UTF-8".into()))?;
-                Value::Text(text.to_string())
-            }
-        });
+        row.push(r.value(*data_type)?);
     }
     if r.pos != bytes.len() {
         return Err(corrupt(format!(
@@ -117,36 +109,18 @@ pub fn decode_column(bytes: &[u8], types: &[DataType], index: usize) -> Result<V
         if is_null(i) {
             continue;
         }
-        match data_type {
-            DataType::Integer => {
-                r.take(8)?;
-            }
-            DataType::Boolean => {
-                r.take(1)?;
-            }
-            DataType::Text => {
-                let len = u32::from_le_bytes(r.array()?) as usize;
-                r.take(len)?;
-            }
-        }
+        let len = match data_type {
+            DataType::Integer | DataType::Real => 8,
+            DataType::Boolean => 1,
+            DataType::Vector(n) => usize::from(*n) * 4,
+            DataType::Text | DataType::Json => u32::from_le_bytes(r.array()?) as usize,
+        };
+        r.take(len)?;
     }
     if is_null(index) {
         return Ok(Value::Null);
     }
-    Ok(match types[index] {
-        DataType::Integer => Value::Integer(i64::from_le_bytes(r.array()?)),
-        DataType::Boolean => match r.array::<1>()?[0] {
-            0 => Value::Boolean(false),
-            1 => Value::Boolean(true),
-            other => return Err(corrupt(format!("BOOLEAN byte is {other}"))),
-        },
-        DataType::Text => {
-            let len = u32::from_le_bytes(r.array()?) as usize;
-            let text = std::str::from_utf8(r.take(len)?)
-                .map_err(|_| corrupt("TEXT value is not valid UTF-8".into()))?;
-            Value::Text(text.to_string())
-        }
-    })
+    r.value(types[index])
 }
 
 fn corrupt(msg: String) -> Error {
@@ -168,6 +142,47 @@ impl<'a> Reader<'a> {
         let out = &self.buf[self.pos..end];
         self.pos = end;
         Ok(out)
+    }
+
+    fn text(&mut self) -> Result<String> {
+        let len = u32::from_le_bytes(self.array()?) as usize;
+        let text = std::str::from_utf8(self.take(len)?)
+            .map_err(|_| corrupt("TEXT value is not valid UTF-8".into()))?;
+        Ok(text.to_string())
+    }
+
+    /// The next value, which is not NULL.
+    fn value(&mut self, data_type: DataType) -> Result<Value> {
+        Ok(match data_type {
+            DataType::Integer => Value::Integer(i64::from_le_bytes(self.array()?)),
+            DataType::Real => {
+                let r = f64::from_le_bytes(self.array()?);
+                if !r.is_finite() {
+                    return Err(corrupt(format!("REAL value is {r}")));
+                }
+                Value::Real(r)
+            }
+            DataType::Boolean => match self.array::<1>()?[0] {
+                0 => Value::Boolean(false),
+                1 => Value::Boolean(true),
+                other => return Err(corrupt(format!("BOOLEAN byte is {other}"))),
+            },
+            DataType::Text => Value::Text(self.text()?),
+            DataType::Json => Value::Json(self.text()?),
+            DataType::Vector(n) => {
+                let bytes = self.take(usize::from(n) * 4)?;
+                let v: Vec<f32> = bytes
+                    .as_chunks()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b))
+                    .collect();
+                if v.iter().any(|n| !n.is_finite()) {
+                    return Err(corrupt("a number in a VECTOR is not finite".into()));
+                }
+                Value::Vector(v)
+            }
+        })
     }
 
     fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
@@ -204,6 +219,33 @@ mod tests {
     }
 
     #[test]
+    fn the_types_of_phase_13_round_trip_and_are_skipped_right() {
+        let types = [Real, Json, Vector(3), Real, Integer];
+        let row = vec![
+            Value::Real(-1.5e300),
+            Value::json("{\"b\": [1, 2.0], \"a\": null}").unwrap(),
+            Value::vector(vec![1.0, -0.5, 3e30]).unwrap(),
+            Value::Real(0.0),
+            7.into(),
+        ];
+        round_trip(row.clone(), &types);
+        let bytes = encode_row(&row).unwrap();
+        for (i, value) in row.iter().enumerate() {
+            assert_eq!(&decode_column(&bytes, &types, i).unwrap(), value);
+        }
+        // Real, then JSON "{}", then a vector: numbers that are not finite are damage.
+        for (at, value) in [
+            (3, f64::NAN.to_le_bytes().to_vec()),
+            (11, f32::INFINITY.to_le_bytes().to_vec()),
+        ] {
+            let mut bad = encode_row(&[1.5.into(), Value::Vector(vec![1.0])]).unwrap();
+            bad[at..at + value.len()].copy_from_slice(&value);
+            let err = decode_row(&bad, &[Real, Vector(1)]).unwrap_err();
+            assert!(matches!(err, Error::Corrupt(_)), "{err}");
+        }
+    }
+
+    #[test]
     fn null_in_every_position() {
         let types = [
             Integer, Text, Boolean, Integer, Text, Boolean, Integer, Text, Boolean,
@@ -216,7 +258,7 @@ mod tests {
                     (true, _) => Value::Null,
                     (_, Integer) => Value::Integer(i as i64),
                     (_, Text) => Value::Text(format!("v{i}")),
-                    (_, Boolean) => Value::Boolean(i % 2 == 0),
+                    (_, _) => Value::Boolean(i % 2 == 0),
                 })
                 .collect();
             round_trip(values, &types);

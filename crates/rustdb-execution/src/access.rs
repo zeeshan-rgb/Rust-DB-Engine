@@ -3,17 +3,20 @@
 //!
 //! Two layers: [`needs`] walks the syntax tree and lists every table a statement names,
 //! with the rights that takes; then the binder only gets to see the tables on that list
-//! ([`Allowed`]). A place the walk missed makes the statement fail, not leak.
+//! ([`Allowed`]). A place the walk missed makes the statement fail, not leak. What a view
+//! reads, and what a trigger does, takes no rights of the one who uses it.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use rustdb_catalog::{Database, IndexInfo, Rights, TableSchema, TableStatistics, Users};
+use rustdb_catalog::{
+    Database, Definition, DefinitionKind, IndexInfo, Rights, TableSchema, TableStatistics, Users,
+};
 use rustdb_common::{Error, Result};
-use rustdb_sql::ast::{CallArgs, JoinKind};
-use rustdb_sql::{Expr, InSet, InsertSource, Select, SelectItem, Statement};
+use rustdb_sql::Statement;
 
 use crate::binder::Schemas;
+use crate::names::Names;
 
 /// Who a session works for.
 #[derive(Clone, Default)]
@@ -88,9 +91,14 @@ impl Power {
 
     /// Whether to show that the table exists.
     pub(crate) fn sees(self, db: &Database, table: &TableSchema) -> bool {
+        self.sees_id(db, table.id)
+    }
+
+    /// The same for the id of a table or a view.
+    pub(crate) fn sees_id(self, db: &Database, id: u32) -> bool {
         match self {
             Power::Everything => true,
-            Power::Granted(user) => !db.rights(user, table.id).is_none(),
+            Power::Granted(user) => !db.rights(user, id).is_none(),
         }
     }
 
@@ -104,8 +112,9 @@ impl Power {
             Needs::Admin(what) => return self.need_admin(what).map(|()| unreachable!()),
         };
         for (name, needed) in &tables {
-            let table = Database::table(db, name).ok();
-            let has = table.map_or(Rights::NONE, |t| db.rights(user, t.id));
+            let table = Database::table(db, name).ok().map(|t| t.id);
+            let id = table.or_else(|| db.view(name).map(|v| v.id));
+            let has = id.map_or(Rights::NONE, |id| db.rights(user, id));
             let missing = needed.without(has);
             if !missing.is_none() {
                 // The same words for a table that does not exist.
@@ -154,6 +163,17 @@ impl Schemas for Allowed<'_> {
             .then(|| Schemas::statistics(self.db, name))
             .flatten()
     }
+
+    fn definition(&self, kind: DefinitionKind, name: &str) -> Option<Arc<Definition>> {
+        // Anyone may call any function: it only sees its arguments.
+        (kind != DefinitionKind::View || self.sees(name))
+            .then(|| Schemas::definition(self.db, kind, name))
+            .flatten()
+    }
+
+    fn inside(&self) -> &dyn Schemas {
+        self.db
+    }
 }
 
 /// What a statement takes.
@@ -166,47 +186,38 @@ enum Needs {
 }
 
 fn needs(statement: &Statement) -> Needs {
-    let mut walk = Walk::default();
+    let mut names = Names::default();
     // Every kind of statement is listed, so that a new one cannot be forgotten.
     match statement {
-        Statement::Select(select) | Statement::ExplainAnalyze(select) => walk.select(select),
+        Statement::ExplainAnalyze(select) => names.select(select),
         Statement::Explain(inner) => return needs(inner),
-        Statement::Insert {
-            table,
-            columns: _,
-            source,
-        } => {
-            walk.table(table, Rights::INSERT);
-            match source {
-                InsertSource::Values(rows) => rows.iter().flatten().for_each(|e| walk.expr(e)),
-                InsertSource::Select(select) => walk.select(select),
-            }
-        }
-        Statement::Update {
-            table,
-            assignments,
-            filter,
-        } => {
-            walk.table(table, Rights::UPDATE.and(Rights::SELECT));
-            assignments.iter().for_each(|(_, e)| walk.expr(e));
-            filter.iter().for_each(|e| walk.expr(e));
-        }
-        Statement::Delete { table, filter } => {
-            walk.table(table, Rights::DELETE.and(Rights::SELECT));
-            filter.iter().for_each(|e| walk.expr(e));
+        Statement::Select(_)
+        | Statement::Insert { .. }
+        | Statement::Update { .. }
+        | Statement::Delete { .. } => {
+            names.add(statement);
         }
         Statement::Begin
         | Statement::Commit
         | Statement::Rollback
         | Statement::ShowGrants
         | Statement::ShowTables
+        | Statement::ShowDefinitions { .. }
         | Statement::ShowColumns { .. }
         | Statement::ShowIndexes { .. } => {}
         Statement::CreateDatabase { .. } => return Needs::Admin("create databases"),
         Statement::CreateTable { .. } | Statement::DropTable { .. } => {
             return Needs::Admin("create and drop tables")
         }
+        // A view shows, and a trigger does, what its maker may.
+        Statement::CreateView { .. }
+        | Statement::CreateTrigger(_)
+        | Statement::CreateFunction(_)
+        | Statement::DropDefinition { .. } => {
+            return Needs::Admin("create and drop views, triggers and functions")
+        }
         Statement::CreateIndex { .. }
+        | Statement::CreateFulltextIndex { .. }
         | Statement::DropIndex { .. }
         | Statement::Reindex { .. }
         | Statement::Analyze { .. } => return Needs::Admin("change indexes and statistics"),
@@ -221,73 +232,7 @@ fn needs(statement: &Statement) -> Needs {
         | Statement::ShowSessions
         | Statement::StopSession { .. } => return Needs::Admin("manage the server"),
     }
-    Needs::Tables(walk.0)
-}
-
-#[derive(Default)]
-struct Walk(BTreeMap<String, Rights>);
-
-impl Walk {
-    fn table(&mut self, name: &str, rights: Rights) {
-        let needed = self.0.entry(name.to_ascii_lowercase()).or_default();
-        *needed = needed.and(rights);
-    }
-
-    // The patterns name every field, so that a new one cannot be forgotten.
-    fn select(&mut self, select: &Select) {
-        let Select {
-            items,
-            from,
-            filter,
-            group_by: _,
-            having,
-            order_by: _,
-            limit: _,
-        } = select;
-        self.table(&from.table.name, Rights::SELECT);
-        for join in &from.joins {
-            self.table(&join.table.name, Rights::SELECT);
-            match &join.kind {
-                JoinKind::Inner(on) | JoinKind::Left(on) => self.expr(on),
-                JoinKind::Cross => {}
-            }
-        }
-        for item in items {
-            match item {
-                SelectItem::Wildcard | SelectItem::TableWildcard(_) => {}
-                SelectItem::Expr { expr, alias: _ } => self.expr(expr),
-            }
-        }
-        filter.iter().chain(having).for_each(|e| self.expr(e));
-    }
-
-    // As deep as the parser lets expressions be, so the stack is large enough.
-    fn expr(&mut self, expr: &Expr) {
-        match expr {
-            Expr::Literal(_) | Expr::Column(_) => {}
-            Expr::Unary { op: _, expr } | Expr::IsNull { expr, negated: _ } => self.expr(expr),
-            Expr::Binary { op: _, left, right } => {
-                self.expr(left);
-                self.expr(right);
-            }
-            Expr::Call { name: _, args } => match args {
-                CallArgs::Star => {}
-                CallArgs::List(args) => args.iter().for_each(|e| self.expr(e)),
-            },
-            Expr::Subquery(select) | Expr::Exists(select) => self.select(select),
-            Expr::In {
-                expr,
-                set,
-                negated: _,
-            } => {
-                self.expr(expr);
-                match set {
-                    InSet::Subquery(select) => self.select(select),
-                    InSet::List(values) => values.iter().for_each(|e| self.expr(e)),
-                }
-            }
-        }
-    }
+    Needs::Tables(names.tables)
 }
 
 #[cfg(test)]

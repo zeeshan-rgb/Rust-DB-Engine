@@ -11,6 +11,7 @@
 //! step. Files damaged otherwise (or by a crash before format 3) are found by
 //! `check_tables` and repaired by [`Database::reindex`].
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use rustdb_common::{Error, Result, FORMAT_VERSION};
@@ -22,9 +23,26 @@ use crate::database::{Database, DEFAULT_CACHE_PAGES};
 use crate::heap::{Chain, RowId};
 use crate::key::{check_key_size, encode_key};
 use crate::row::decode_row;
-use crate::types::{normalize_name, Row, TableId, Value};
+use crate::types::{normalize_name, DataType, Row, TableId, Value};
+use crate::words::{distinct_words, Term};
 
 const ROW_ID_SIZE: usize = 10;
+
+/// What a new index is for.
+#[derive(Clone, Copy)]
+pub(crate) struct IndexKind {
+    pub unique: bool,
+    pub primary: bool,
+    pub fulltext: bool,
+}
+
+impl IndexKind {
+    pub const PRIMARY: IndexKind = IndexKind {
+        unique: true,
+        primary: true,
+        fulltext: false,
+    };
+}
 
 /// What [`Database::upgrade`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,9 +67,30 @@ fn key_values(index: &IndexInfo, row: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-/// The row's key in `index`.
+/// The row's key in `index`, which is not a full-text index.
 pub(crate) fn key_of(index: &IndexInfo, row: &[Value]) -> Vec<u8> {
     encode_key(&key_values(index, row))
+}
+
+/// The row's keys in `index`: one, or in a full-text index one for each different word.
+/// In order, without repetition.
+pub(crate) fn keys_of(index: &IndexInfo, row: &[Value]) -> Vec<Vec<u8>> {
+    if !index.fulltext {
+        return vec![key_of(index, row)];
+    }
+    match row.get(index.columns[0]) {
+        Some(Value::Text(text)) => distinct_words(text)
+            .into_iter()
+            .map(|word| encode_key(&[Value::Text(word)]))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The keys in `a` that are not in `b`.
+fn without(a: &[Vec<u8>], b: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let kept = a.iter().filter(|key| !b.contains(key));
+    kept.cloned().collect()
 }
 
 fn has_null(index: &IndexInfo, row: &[Value]) -> bool {
@@ -166,23 +205,25 @@ impl Database {
         }
     }
 
-    /// The keys of `row` in each of `indexes`. With `check`, a key over the size
+    /// The keys of `row` in each of `indexes` (see [`keys_of`]). With `check`, a key over the size
     /// limit is refused (decision D6).
     pub(crate) fn keys_for(
         &self,
         indexes: &[IndexInfo],
         row: &[Value],
         check: bool,
-    ) -> Result<Vec<Vec<u8>>> {
-        let mut keys = Vec::with_capacity(indexes.len());
+    ) -> Result<Vec<Vec<Vec<u8>>>> {
+        let mut all = Vec::with_capacity(indexes.len());
         for index in indexes {
-            let key = key_of(index, row);
+            let keys = keys_of(index, row);
             if check {
-                check_key_size(&key, &format!("index {}", index.name))?;
+                for key in &keys {
+                    check_key_size(key, &format!("index {}", index.name))?;
+                }
             }
-            keys.push(key);
+            all.push(keys);
         }
-        Ok(keys)
+        Ok(all)
     }
 
     /// The row, other than `except`, whose key in `index` is `key`.
@@ -211,10 +252,10 @@ impl Database {
         &mut self,
         info: &TableInfo,
         indexes: &[IndexInfo],
-        keys: &[Vec<u8>],
+        keys: &[Vec<Vec<u8>>],
         row: &[Value],
         except: Option<RowId>,
-        old_keys: Option<&[Vec<u8>]>,
+        old_keys: Option<&[Vec<Vec<u8>>]>,
     ) -> Result<()> {
         for (i, index) in indexes.iter().enumerate() {
             if !index.unique || has_null(index, row) {
@@ -223,7 +264,7 @@ impl Database {
             if old_keys.is_some_and(|old| old[i] == keys[i]) {
                 continue;
             }
-            if let Some(other) = self.find_key_owner(index, &keys[i], except)? {
+            if let Some(other) = self.find_key_owner(index, &keys[i][0], except)? {
                 return Err(duplicate(
                     index,
                     info,
@@ -237,11 +278,11 @@ impl Database {
 
     pub(crate) fn add_entries(
         &mut self,
-        indexes: &[IndexInfo],
+        index: &IndexInfo,
         keys: &[Vec<u8>],
         rid: RowId,
     ) -> Result<()> {
-        for (index, key) in indexes.iter().zip(keys) {
+        for key in keys {
             if !tree(index).insert(&mut self.pool, &entry(key, rid))? {
                 return Err(Error::Corrupt(format!(
                     "index {} already has an entry for row {rid}",
@@ -255,11 +296,11 @@ impl Database {
     pub(crate) fn remove_entries(
         &mut self,
         info: &TableInfo,
-        indexes: &[IndexInfo],
+        index: &IndexInfo,
         keys: &[Vec<u8>],
         rid: RowId,
     ) -> Result<()> {
-        for (index, key) in indexes.iter().zip(keys) {
+        for key in keys {
             if !tree(index).delete(&mut self.pool, &entry(key, rid))? {
                 return Err(Error::Corrupt(format!(
                     "index {} has no entry for row {rid}; run REINDEX {}",
@@ -268,6 +309,40 @@ impl Database {
             }
         }
         Ok(())
+    }
+
+    /// Removes the entries whose key the changed row no longer has.
+    pub(crate) fn remove_old_entries(
+        &mut self,
+        info: &TableInfo,
+        index: &IndexInfo,
+        (old, new): (&[Vec<u8>], &[Vec<u8>]),
+        rid: RowId,
+    ) -> Result<()> {
+        if old == new {
+            return Ok(());
+        }
+        self.remove_entries(info, index, &without(old, new), rid)
+    }
+
+    /// After [`Database::remove_old_entries`] and writing the row: adds the entries of
+    /// its new keys, and replaces those it keeps if it moved to another row id.
+    pub(crate) fn add_new_entries(
+        &mut self,
+        info: &TableInfo,
+        index: &IndexInfo,
+        (old, new): (&[Vec<u8>], &[Vec<u8>]),
+        (rid, new_rid): (RowId, RowId),
+    ) -> Result<()> {
+        if new_rid != rid {
+            let kept: Vec<_> = old.iter().filter(|k| new.contains(k)).cloned().collect();
+            self.remove_entries(info, index, &kept, rid)?;
+            return self.add_entries(index, new, new_rid);
+        }
+        if old == new {
+            return Ok(());
+        }
+        self.add_entries(index, &without(new, old), new_rid)
     }
 
     /// All indexes, sorted by name.
@@ -295,7 +370,12 @@ impl Database {
         columns: &[&str],
         unique: bool,
     ) -> Result<()> {
-        self.atomic(|db| db.create_index_now(name, table, columns, unique))
+        self.atomic(|db| db.create_index_now(name, table, columns, unique, false))
+    }
+
+    /// Creates a full-text index on one TEXT column (docs/phase13/ADVANCED_DESIGN.md §4).
+    pub fn create_fulltext_index(&mut self, name: &str, table: &str, column: &str) -> Result<()> {
+        self.atomic(|db| db.create_index_now(name, table, &[column], false, true))
     }
 
     fn create_index_now(
@@ -304,6 +384,7 @@ impl Database {
         table: &str,
         columns: &[&str],
         unique: bool,
+        fulltext: bool,
     ) -> Result<()> {
         let name = normalize_name(name, "index")?;
         if self.catalog.index(&name).is_ok() {
@@ -330,9 +411,25 @@ impl Database {
                     info.schema.columns[c].name
                 )));
             }
+            let c_type = info.schema.columns[c].data_type;
+            if fulltext && c_type != DataType::Text {
+                return Err(Error::InvalidInput(format!(
+                    "a FULLTEXT index needs a TEXT column, but {column} is {c_type}"
+                )));
+            }
+            if !c_type.is_comparable() {
+                return Err(Error::InvalidInput(format!(
+                    "column {column} cannot be indexed: a {c_type} has no order"
+                )));
+            }
             positions.push(c);
         }
-        self.add_index(name, &info, positions, unique, false)
+        let kind = IndexKind {
+            unique,
+            fulltext,
+            primary: false,
+        };
+        self.add_index(name, &info, positions, kind)
     }
 
     /// Builds an index's tree from the table's rows, then writes its catalog record.
@@ -341,16 +438,16 @@ impl Database {
         name: String,
         info: &TableInfo,
         columns: Vec<usize>,
-        unique: bool,
-        primary: bool,
+        kind: IndexKind,
     ) -> Result<()> {
         let mut index = IndexInfo {
             id: self.catalog.take_id()?,
             name,
             table: info.schema.id,
             root: PageId(0),
-            unique,
-            primary,
+            unique: kind.unique,
+            primary: kind.primary,
+            fulltext: kind.fulltext,
             columns,
             catalog_rid: RowId {
                 page: PageId(0),
@@ -375,11 +472,12 @@ impl Database {
         let mut keyed = Vec::with_capacity(rows.len());
         for (rid, row) in &rows {
             self.watch.check()?;
-            let key = key_of(index, row);
-            check_key_size(&key, &format!("index {} (row {rid})", index.name)).map_err(|e| {
-                Error::InvalidInput(format!("cannot {doing} index {}: {e}", index.name))
-            })?;
-            keyed.push((key, *rid, has_null(index, row), row));
+            for key in keys_of(index, row) {
+                check_key_size(&key, &format!("index {} (row {rid})", index.name)).map_err(
+                    |e| Error::InvalidInput(format!("cannot {doing} index {}: {e}", index.name)),
+                )?;
+                keyed.push((key, *rid, has_null(index, row), row));
+            }
         }
         keyed.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
         if index.unique {
@@ -493,7 +591,25 @@ impl Database {
             index: index.name.clone(),
             index_id: index.id,
             cursor: tree(index).range(lower, upper),
+            seen: None,
         })
+    }
+
+    /// Starts a scan over the rows that hold a word, by a full-text index. Each row comes
+    /// once, in no useful order.
+    pub fn word_scan(&self, index: &str, term: &Term) -> Result<IndexScan> {
+        let mut key = encode_key(&[Value::from(term.word.as_str())]);
+        if term.prefix {
+            key.truncate(key.len() - 2); // without the end mark
+        }
+        let mut scan = self.index_scan(
+            index,
+            KeyBound::Included(key.clone()),
+            KeyBound::Included(key),
+        )?;
+        // A row can have several words that start alike.
+        scan.seen = term.prefix.then(HashSet::new);
+        Ok(scan)
     }
 
     /// Checks one index against its table (part of `check_tables`): the tree's
@@ -510,7 +626,10 @@ impl Database {
         let rows = self.read_rows(info)?;
         let mut expected: Vec<Vec<u8>> = rows
             .iter()
-            .map(|(rid, row)| entry(&key_of(index, row), *rid))
+            .flat_map(|(rid, row)| {
+                let keys = keys_of(index, row).into_iter();
+                keys.map(|key| entry(&key, *rid))
+            })
             .collect();
         expected.sort();
         let mut actual = Vec::with_capacity(expected.len());
@@ -589,7 +708,7 @@ impl Database {
     /// Phase 6 decision D9). It checks the whole file first and writes the new version
     /// number last.
     ///
-    /// From formats 3 and 4 (Phase 8 decision D3) nothing else changes: the log is replayed if
+    /// From formats 3 to 5 (Phase 8 decision D3) nothing else changes: the log is replayed if
     /// needed, and the new version number is one logged transaction, so a crash leaves
     /// the old file or the upgraded one.
     ///
@@ -636,7 +755,7 @@ impl Database {
                 continue; // format 2 has them already
             }
             let name = primary_key_index_name(&info.schema.name);
-            db.atomic(|db| db.add_index(name, &info, vec![pk], true, true))?;
+            db.atomic(|db| db.add_index(name, &info, vec![pk], IndexKind::PRIMARY))?;
             report.indexes_built += 1;
             report.rows_indexed += db.table_stats(&info.schema.name)?.rows;
         }
@@ -659,6 +778,8 @@ pub struct IndexScan {
     index: String,
     index_id: u32,
     cursor: RangeCursor,
+    /// The rows returned so far, if one could come again.
+    seen: Option<HashSet<RowId>>,
 }
 
 impl IndexScan {
@@ -684,6 +805,9 @@ impl IndexScan {
         };
         while let Some(e) = self.cursor.next(&mut db.pool)? {
             let rid = entry_row_id(&self.index, &e)?;
+            if self.seen.as_mut().is_some_and(|seen| !seen.insert(rid)) {
+                continue;
+            }
             if let Some(bytes) = Chain::table(self.table_id).get(&mut db.pool, rid)? {
                 return Ok(Some((rid, decode_row(&bytes, &types)?)));
             }
@@ -831,7 +955,9 @@ mod tests {
             .unwrap();
         let indexes = db.catalog.table_indexes(info.schema.id);
         let keys = db.keys_for(&indexes, &row, true).unwrap();
-        db.add_entries(&indexes, &keys, rid).unwrap();
+        for (index, keys) in indexes.iter().zip(&keys) {
+            db.add_entries(index, keys, rid).unwrap();
+        }
         let err = check_error(&mut db);
         assert!(err.contains("unique index by_email"), "{err}");
         assert!(err.contains("have the same key"), "{err}");

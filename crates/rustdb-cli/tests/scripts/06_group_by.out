@@ -60,8 +60,11 @@ NULL   | NULL          | NULL
 (3 rows)
 error: invalid input: column item must be in GROUP BY or inside an aggregate (line 44)
 error: invalid input: aggregates are not allowed in WHERE (use HAVING to filter groups): COUNT(*) (line 45)
-error: invalid input: AVG is not supported yet: RustDB has no decimal type for a fractional average (use SUM(x) and COUNT(x)) (line 46)
-error: invalid input: type error: SUM needs INTEGER, but its argument is TEXT, in SUM(item) (line 47)
+AVG(qty)
+--------
+     4.0
+(1 row)
+error: invalid input: type error: SUM needs numbers, but its argument is TEXT, in SUM(item) (line 47)
 error: syntax error at 48:41: expected ';' or end of input, found '+'
 created table big
 2 rows affected

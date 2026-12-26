@@ -45,4 +45,4 @@ sharding research.
 
 ## Not in scope for v1.0
 
-Distributed operation, vector search, AI features.
+Distributed operation, vector search, AI features. (Vector search came with Phase 13, after v1.0.)

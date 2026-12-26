@@ -1,11 +1,12 @@
-# RustDB Storage Format, version 5
+# RustDB Storage Format, version 6
 
 Status: approved for Phase 2 (2026-12-04); completed by the Phase 2 audit (2026-12-04).
 Version 2 (Phase 5 step 2) adds index pages (§4, type 5) and index records in the
 catalog (§9.3). Version 3 (Phase 6) adds the write-ahead log (§10), the database id
 and checkpoint LSN in page 0 (§6), and replaces the Phase 2 write order (§8). Version 4
 (Phase 8 step 2) adds statistics records in the catalog (§9.3), version 5 (Phase 10) users
-and rights there. Files of versions 1 to 4 are converted by `rustdb upgrade` (§6). Design of version 3:
+and rights there, version 6 (Phase 13) new column types, full-text indexes, and records of
+views, triggers and functions. Files of versions 1 to 5 are converted by `rustdb upgrade` (§6). Design of version 3:
 [phase6/WAL_DESIGN.md](phase6/WAL_DESIGN.md).
 Implemented in `crates/rustdb-storage`; design notes in
 [phase2/STORAGE_ENGINE_DESIGN.md](phase2/STORAGE_ENGINE_DESIGN.md).
@@ -100,7 +101,7 @@ Offsets are file offsets (the content offset is the file offset minus 24).
 |--------|------|------|-------|------|
 | 0–23 | 24 | — | page header | Type 1 (Header), page number 0. |
 | 24 | 8 | bytes | magic | `52 55 53 54 44 42 00 00` (`"RUSTDB\0\0"`). |
-| 32 | 4 | u32 | format version | `5`. A version `1` to `4` file is refused by a normal open, with a hint to run `rustdb upgrade FILE`, and nothing is written to it. The upgrade builds the PRIMARY KEY indexes (from version 1), writes every page, creates the log with a new database id, and writes `5` here last. From versions 3 and 4 it replays the log if needed and changes only this number, in a logged transaction, so that upgrade is crash safe. The read-only tools (`info`, `check`, `tables`) open older versions without changing them. Other versions are rejected as damage. |
+| 32 | 4 | u32 | format version | `6`. A version `1` to `5` file is refused by a normal open, with a hint to run `rustdb upgrade FILE`, and nothing is written to it. The upgrade builds the PRIMARY KEY indexes (from version 1), writes every page, creates the log with a new database id, and writes `6` here last. From versions 3 to 5 it replays the log if needed and changes only this number, in a logged transaction, so that upgrade is crash safe. The read-only tools (`info`, `check`, `tables`) open older versions without changing them. Other versions are rejected as damage. |
 | 36 | 4 | u32 | page size | Must be `4096`. |
 | 40 | 4 | u32 | page count | Pages in the file, including page 0. At least 1. |
 | 44 | 4 | u32 | first free page | Head of the free list; 0 = empty. Must be < page count. |
@@ -218,7 +219,7 @@ page; a full last page gets a new page linked after it.
 |--------------|---------------------|---------------------------------------------|
 | column count | u16                 |                                             |
 | null bitmap  | ceil(count / 8)     | bit i (byte i/8, bit i%8, LSB first) = 1 if column i is NULL; unused bits zero |
-| values       | per non-null column | INTEGER: i64, 8 bytes. BOOLEAN: 1 byte, 0 or 1. TEXT: u32 length + UTF-8 |
+| values       | per non-null column | INTEGER: i64, 8 bytes. BOOLEAN: 1 byte, 0 or 1. TEXT: u32 length + UTF-8. REAL: 8 bytes IEEE 754, finite, never -0.0. JSON: as TEXT. VECTOR(n): n × 4 bytes IEEE 754 |
 
 Columns are stored in schema order; types come from the catalog, not the row. A row with
 fewer stored columns than the schema reads the missing ones as NULL. Example:
@@ -229,18 +230,18 @@ fewer stored columns than the schema reads the missing ones as NULL. Example:
 
 The catalog is a chain of Metadata pages with owner 0, starting at the header's
 `catalog root` (0 = no tables yet). Each record describes one table, from version 2
-also one index, from version 4 also statistics, and from version 5 also users and rights
-(all below). A table record:
+also one index, from version 4 also statistics, from version 5 also users and rights, and
+from version 6 also views, triggers and functions (all below). A table record:
 
 | field        | size                                              |
 |--------------|---------------------------------------------------|
-| table id     | u32, from 1 to FFFFFFFD                           |
+| table id     | u32, from 1 to FFFFFFFC                           |
 | first page   | u32                                               |
 | last page    | u32                                               |
 | reserved     | u32, zero                                         |
 | table name   | u16 length + bytes                                |
 | column count | u16, 1 to 255                                     |
-| each column  | name (u16 length + bytes), type u8 (1 INTEGER, 2 TEXT, 3 BOOLEAN), flags u8 (bit 0 NOT NULL, bit 1 PRIMARY KEY, others zero) |
+| each column  | name (u16 length + bytes), type u8 (1 INTEGER, 2 TEXT, 3 BOOLEAN; from version 6 also 4 REAL, 5 JSON, 6 VECTOR), flags u8 (bit 0 NOT NULL, bit 1 PRIMARY KEY, others zero), for a VECTOR its dimension u16 (1 to 1000) |
 
 Names are stored lowercase: ASCII letters, digits and `_`, not starting with a digit,
 1 to 63 bytes, unique within a table. At most one PRIMARY KEY column, which is always
@@ -256,7 +257,7 @@ and the id of the owner:
 | kind u8 | owner u32 | then |
 |---|---|---|
 | 1, table | table id | rows u64, pages u32 |
-| 2, column | table id | column position u16, NULLs u64, different values u64, bound size u8 (BOOLEAN 2, INTEGER 9, TEXT 32), number of bounds u8 (0 or 33), then 33 slots of length u8 + *bound size* bytes, unused bytes zero |
+| 2, column | table id | column position u16, NULLs u64, different values u64, bound size u8 (BOOLEAN 2, INTEGER and REAL 9, others 32), number of bounds u8 (0 or 33), then 33 slots of length u8 + *bound size* bytes, unused bytes zero |
 | 3, index | index id | page changes u64, columns u8, then u64 per column: different keys of the first 1, 2, … columns |
 
 Histogram bounds are index keys ([phase5/INDEX_DESIGN.md §4](phase5/INDEX_DESIGN.md)) cut to 32 bytes, in order. An
@@ -275,6 +276,20 @@ than the table's rows. Dropping a table or index deletes its records.
 There is at most one right record per user and table. Loading rejects one whose user or
 table does not exist, two users of one name, and users without any administrator.
 
+**Definition records (version 6).** They start with `u32 FFFFFFFD`, then:
+
+| field | size |
+|---|---|
+| kind | u8: 1 view, 2 trigger, 3 function |
+| id | u32, from the same counter as table ids |
+| table id | u32: a trigger's table, else 0 |
+| name | u16 length + bytes |
+| text | u16 length + bytes: the CREATE statement |
+
+A view shares its names with tables; triggers and functions have names of their own. A right
+record may name a view's id. Loading rejects two of one kind with the same name, a view named like a
+table, and a trigger whose table does not exist.
+
 **Index records (version 2).** They start with `u32 0`, which no table id is:
 
 | field        | size                                              |
@@ -283,7 +298,7 @@ table does not exist, two users of one name, and users without any administrator
 | index id     | u32, never 0; from the same counter as table ids  |
 | table id     | u32                                               |
 | root page    | u32, the B+Tree's root; it never moves (REINDEX writes a new root here) |
-| flags        | u8: bit 0 UNIQUE, bit 1 PRIMARY KEY index, others zero |
+| flags        | u8: bit 0 UNIQUE, bit 1 PRIMARY KEY index, bit 2 full-text (version 6), others zero |
 | index name   | u16 length + bytes                                |
 | column count | u8, 1 to 16                                       |
 | columns      | u8 each, the column's position in the table       |
@@ -295,6 +310,9 @@ duplicate index names or ids (also against table ids), a name not in lowercase f
 PRIMARY KEY index that does not match its table, a missing PRIMARY KEY index, and any
 index record in a version 1 file. Index pages and entries: [phase5/INDEX_DESIGN.md
 §4–§6](phase5/INDEX_DESIGN.md).
+
+A full-text index is on one TEXT column and has an entry for each different word of each row:
+its key is the word (§4 of the [Phase 13 design](phase13/ADVANCED_DESIGN.md)) as a TEXT.
 
 **Schema limits**
 

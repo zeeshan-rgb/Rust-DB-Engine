@@ -23,6 +23,7 @@ use rustdb_storage::{
 
 use crate::catalog::{primary_key_index_name, Catalog, IndexInfo, TableInfo};
 use crate::heap::{Chain, Cursor, RowId};
+use crate::index::IndexKind;
 use crate::key::encode_key;
 use crate::row::{decode_row, encode_row};
 use crate::types::{normalize_name, Column, DataType, Row, TableId, TableSchema, Value};
@@ -319,7 +320,7 @@ impl Database {
             .expect("just created");
         if let Some(pk) = info.schema.primary_key() {
             let pk_name = primary_key_index_name(&info.schema.name);
-            if let Err(e) = self.add_index(pk_name, &info, vec![pk], true, true) {
+            if let Err(e) = self.add_index(pk_name, &info, vec![pk], IndexKind::PRIMARY) {
                 self.catalog.drop_table(&mut self.pool, &info.schema.name)?;
                 return Err(e);
             }
@@ -379,7 +380,9 @@ impl Database {
             self.catalog
                 .set_last_page(&mut self.pool, &info.schema.name, new_last)?;
         }
-        self.add_entries(&indexes, &keys, rid)?;
+        for (index, keys) in indexes.iter().zip(&keys) {
+            self.add_entries(index, keys, rid)?;
+        }
         Ok(rid)
     }
 
@@ -430,15 +433,11 @@ impl Database {
                 .set_last_page(&mut self.pool, &info.schema.name, new_last)?;
         }
         // An entry changes when the key changes, or when the row moved (new row id).
-        let changed: Vec<usize> = (0..indexes.len())
-            .filter(|&i| old_keys[i] != new_keys[i] || new_rid != rid)
-            .collect();
-        let pick = |all: &[IndexInfo]| changed.iter().map(|&i| all[i].clone()).collect::<Vec<_>>();
-        let pick_keys =
-            |all: &[Vec<u8>]| changed.iter().map(|&i| all[i].clone()).collect::<Vec<_>>();
-        let (ix, old_k, new_k) = (pick(&indexes), pick_keys(&old_keys), pick_keys(&new_keys));
-        self.remove_entries(&info, &ix, &old_k, rid)?;
-        self.add_entries(&ix, &new_k, new_rid)?;
+        for (i, index) in indexes.iter().enumerate() {
+            let keys = (&old_keys[i][..], &new_keys[i][..]);
+            self.remove_old_entries(&info, index, keys, rid)?;
+            self.add_new_entries(&info, index, keys, (rid, new_rid))?;
+        }
         Ok(Some(new_rid))
     }
 
@@ -482,14 +481,7 @@ impl Database {
             let old_keys = self.keys_for(&indexes, &old_row, false)?;
             let new_keys = self.keys_for(&indexes, &values, true)?;
             for (i, index) in indexes.iter().enumerate() {
-                if old_keys[i] != new_keys[i] {
-                    self.remove_entries(
-                        &info,
-                        std::slice::from_ref(index),
-                        std::slice::from_ref(&old_keys[i]),
-                        rid,
-                    )?;
-                }
+                self.remove_old_entries(&info, index, (&old_keys[i], &new_keys[i]), rid)?;
             }
             work.push(Some((rid, values, old_keys, new_keys)));
         }
@@ -522,14 +514,8 @@ impl Database {
                     .set_last_page(&mut self.pool, &info.schema.name, new_last)?;
             }
             for (i, index) in indexes.iter().enumerate() {
-                let one = std::slice::from_ref(index);
-                if old_keys[i] != new_keys[i] {
-                    self.add_entries(one, std::slice::from_ref(&new_keys[i]), new_rid)?;
-                } else if new_rid != rid {
-                    let key = std::slice::from_ref(&old_keys[i]);
-                    self.remove_entries(&info, one, key, rid)?;
-                    self.add_entries(one, key, new_rid)?;
-                }
+                let keys = (&old_keys[i][..], &new_keys[i][..]);
+                self.add_new_entries(&info, index, keys, (rid, new_rid))?;
             }
             results.push(Some(new_rid));
         }
@@ -555,7 +541,9 @@ impl Database {
         if !chain.delete(&mut self.pool, rid)? {
             return Ok(false);
         }
-        self.remove_entries(&info, &indexes, &keys, rid)?;
+        for (index, keys) in indexes.iter().zip(&keys) {
+            self.remove_entries(&info, index, keys, rid)?;
+        }
         Ok(true)
     }
 

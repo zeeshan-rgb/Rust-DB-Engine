@@ -338,3 +338,96 @@ fn rights_and_statements_of_many_threads() {
         assert_eq!(rows[0][0], Value::Integer(done + 2));
     });
 }
+
+/// Views, triggers and functions (docs/phase13/ADVANCED_DESIGN.md §5-§7): a right on a view is
+/// enough to read it, and triggers do what they do with the rights of who made them.
+#[test]
+fn views_and_triggers_lend_their_makers_rights() {
+    let test = Test::new("lend");
+    let (mut root, mut ann) = (test.user("root"), test.user("ann"));
+    for sql in [
+        "CREATE FUNCTION twice(x INTEGER) RETURNS INTEGER AS x * 2",
+        "INSERT INTO hidden VALUES (1), (2)",
+        "CREATE VIEW few AS SELECT n, twice(n) AS m FROM hidden WHERE n < 5",
+        "CREATE VIEW pairs AS SELECT h.n AS n, t.n AS other FROM hidden h JOIN t ON h.n < t.n + 1",
+        "CREATE VIEW secret AS SELECT n FROM hidden",
+        "CREATE TRIGGER note AFTER INSERT ON t DO INSERT INTO hidden VALUES (new.n + 100)",
+        "CREATE TRIGGER low AFTER INSERT ON t WHEN new.n < 0 DO RAISE 'too low'",
+    ] {
+        run(&mut root, sql).unwrap();
+    }
+    // Without a right, a view is not there; nor may ann make or drop anything.
+    let missing = denied(&mut ann, "SELECT * FROM nothing");
+    let hides = |ann: &mut Session, sql: &str| {
+        let why = denied(ann, sql);
+        assert_eq!(why.replace("few", "nothing"), missing, "{sql}");
+    };
+    hides(&mut ann, "SELECT * FROM few");
+    for sql in [
+        "CREATE VIEW v AS SELECT n FROM t",
+        "DROP VIEW few",
+        "CREATE TRIGGER g AFTER INSERT ON t DO DELETE FROM hidden",
+        "DROP TRIGGER note",
+        "CREATE FUNCTION f(x INTEGER) RETURNS INTEGER AS x",
+        "DROP FUNCTION twice",
+        "SHOW TRIGGERS",
+    ] {
+        denied(&mut ann, sql);
+    }
+    let shown = |session: &mut Session, sql: &str| match run(session, sql) {
+        Ok(StatementResult::Rows { rows, .. }) => rows,
+        other => panic!("{sql}: {other:?}"),
+    };
+    assert!(shown(&mut ann, "SHOW VIEWS").is_empty());
+
+    run(&mut root, "GRANT SELECT ON few TO ann").unwrap();
+    let rows = shown(&mut ann, "SELECT n, m FROM few ORDER BY n");
+    let numbers = |a: i64, b: i64| vec![Value::Integer(a), Value::Integer(b)];
+    assert_eq!(rows, [numbers(1, 2), numbers(2, 4)]);
+    let views = shown(&mut ann, "SHOW VIEWS");
+    assert_eq!(views, [vec![Value::from("few"), Value::Null]]);
+    assert_eq!(ann.describe_tables().unwrap(), "few (view)\n");
+    assert!(!ann.describe_schema("").unwrap().contains("hidden"));
+    assert_eq!(shown(&mut ann, "SHOW COLUMNS FROM few").len(), 2);
+    for sql in [
+        "SELECT * FROM hidden",
+        "SELECT * FROM secret",
+        "SELECT few.n FROM few JOIN hidden ON few.n = hidden.n",
+        "SELECT n FROM few WHERE EXISTS (SELECT 1 FROM hidden WHERE hidden.n = few.n)",
+        "DELETE FROM few",
+    ] {
+        denied(&mut ann, sql);
+    }
+    let e = run(&mut ann, "SHOW COLUMNS FROM secret").unwrap_err();
+    assert!(e.to_string().contains("no table named secret"), "{e}");
+    // A condition of the reader never meets rows that the view leaves out: its error
+    // would tell what is in them.
+    run(&mut root, "GRANT SELECT ON pairs TO ann").unwrap();
+    for analyzed in [false, true] {
+        for sql in [
+            "SELECT n FROM few WHERE 10 / (n - 7) < 100",
+            "SELECT n FROM pairs WHERE 10 / (n - 7) < 100",
+            "SELECT 10 / (n - 7) FROM pairs",
+            "SELECT p.n FROM pairs p JOIN few f ON 10 / (p.n - 7) < f.n + 100",
+            "SELECT n FROM pairs GROUP BY n HAVING SUM(10 / (n - 7)) < 100",
+        ] {
+            assert!(!shown(&mut ann, sql).is_empty(), "{sql}, {analyzed}");
+        }
+        run(&mut root, "ANALYZE").unwrap();
+    }
+
+    // The trigger writes where ann may not, and its error undoes both.
+    run(&mut root, "GRANT INSERT ON t TO ann").unwrap();
+    run(&mut ann, "INSERT INTO t VALUES (50)").unwrap();
+    assert!(matches!(
+        run(&mut ann, "INSERT INTO t VALUES (51), (-1)"),
+        Err(Error::Constraint(why)) if why.contains("too low")
+    ));
+    denied(&mut ann, "SELECT * FROM hidden");
+    let rows = shown(&mut root, "SELECT n FROM hidden WHERE n > 99");
+    assert_eq!(rows, [vec![Value::Integer(150)]]);
+    // Rights end with the view.
+    run(&mut root, "DROP VIEW few").unwrap();
+    run(&mut root, "CREATE VIEW few AS SELECT n FROM hidden").unwrap();
+    hides(&mut ann, "SELECT * FROM few");
+}

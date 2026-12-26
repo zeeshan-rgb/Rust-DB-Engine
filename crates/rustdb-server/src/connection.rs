@@ -473,7 +473,8 @@ fn send_result(
 
 fn size_of_value(value: &Value) -> usize {
     match value {
-        Value::Text(text) => 5 + text.len(),
+        Value::Text(text) | Value::Json(text) => 5 + text.len(),
+        Value::Vector(v) => 5 + 4 * v.len(),
         _ => 9,
     }
 }

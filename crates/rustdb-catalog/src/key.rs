@@ -8,6 +8,11 @@
 //! | INTEGER | `01`, then 8 bytes big-endian with the sign bit flipped               |
 //! | TEXT    | `01`, then the UTF-8 bytes with each `00` written as `00 FF`, then `00 00` |
 //!
+//! | REAL    | `01`, then 8 bytes big-endian: the number's bits, all flipped if it is negative, else only the sign bit |
+//!
+//! JSON and VECTOR values have no order and are never index keys. Statistics count their
+//! different values by these bytes: JSON as TEXT, VECTOR as `01` and 4 bytes per number.
+//!
 //! NULL sorts first. TEXT sorts by its UTF-8 bytes, as the SQL engine compares it.
 //! Every encoding shows where it ends, so a composite key is simply the encodings of
 //! its columns one after another, and a key followed by more bytes (an index entry
@@ -36,7 +41,18 @@ pub fn encode_value(value: &Value, out: &mut Vec<u8>) {
             out.push(NOT_NULL);
             out.extend_from_slice(&((*i as u64) ^ (1 << 63)).to_be_bytes());
         }
-        Value::Text(s) => {
+        Value::Real(r) => {
+            out.push(NOT_NULL);
+            let bits = (r + 0.0).to_bits();
+            let flip = if bits >> 63 == 1 { u64::MAX } else { 1 << 63 };
+            out.extend_from_slice(&(bits ^ flip).to_be_bytes());
+        }
+        Value::Vector(v) => {
+            out.push(NOT_NULL);
+            v.iter()
+                .for_each(|n| out.extend_from_slice(&n.to_be_bytes()));
+        }
+        Value::Text(s) | Value::Json(s) => {
             out.push(NOT_NULL);
             for &b in s.as_bytes() {
                 out.push(b);
@@ -97,16 +113,23 @@ pub fn decode_key(bytes: &[u8], types: &[DataType]) -> Result<(Vec<Value>, usize
                 values.push(Value::Boolean(b == 1));
                 pos += 1;
             }
-            DataType::Integer => {
+            DataType::Integer | DataType::Real => {
                 let raw: [u8; 8] = bytes
                     .get(pos..pos + 8)
                     .ok_or_else(|| bad("too short"))?
                     .try_into()
                     .expect("8 bytes");
-                values.push(Value::Integer((u64::from_be_bytes(raw) ^ (1 << 63)) as i64));
+                let bits = u64::from_be_bytes(raw);
+                values.push(if t == DataType::Integer {
+                    Value::Integer((bits ^ (1 << 63)) as i64)
+                } else {
+                    let flip = if bits >> 63 == 0 { u64::MAX } else { 1 << 63 };
+                    Value::real(f64::from_bits(bits ^ flip)).map_err(|_| bad("not a number"))?
+                });
                 pos += 8;
             }
-            DataType::Text => {
+            DataType::Vector(_) => return Err(bad("a VECTOR is never a key")),
+            DataType::Text | DataType::Json => {
                 let mut text = Vec::new();
                 loop {
                     let b = *bytes.get(pos).ok_or_else(|| bad("text has no end mark"))?;
@@ -160,6 +183,20 @@ mod tests {
         ] {
             v.push(s.into());
         }
+        for r in [
+            f64::MIN,
+            -1.5,
+            -1.0,
+            -5e-324,
+            0.0,
+            5e-324,
+            0.1,
+            1.0,
+            2e19,
+            f64::MAX,
+        ] {
+            v.push(r.into());
+        }
         v
     }
 
@@ -173,6 +210,9 @@ mod tests {
             [1, 0x7F, 255, 255, 255, 255, 255, 255, 255]
         );
         assert_eq!(encode_key(&["a\0".into()]), [1, b'a', 0, 0xFF, 0, 0]);
+        assert_eq!(encode_key(&[1.0.into()]), [1, 0xBF, 0xF0, 0, 0, 0, 0, 0, 0]);
+        // There is one zero.
+        assert_eq!(encode_key(&[Value::Real(-0.0)]), encode_key(&[0.0.into()]));
     }
 
     #[test]
@@ -213,6 +253,7 @@ mod tests {
                     (_, Value::Null) => std::cmp::Ordering::Greater,
                     (Value::Integer(x), Value::Integer(y)) => x.cmp(y),
                     (Value::Boolean(x), Value::Boolean(y)) => x.cmp(y),
+                    (Value::Real(x), Value::Real(y)) => x.total_cmp(y),
                     (Value::Text(x), Value::Text(y)) => x.as_bytes().cmp(y.as_bytes()),
                     _ => unreachable!(),
                 };
@@ -247,7 +288,9 @@ mod tests {
 
     #[test]
     fn damaged_keys_are_corrupt_not_a_panic() {
-        let cases: [(&[u8], DataType); 6] = [
+        let cases: [(&[u8], DataType); 8] = [
+            (&[1, 255, 240, 0, 0, 0, 0, 0, 0], DataType::Real), // infinity
+            (&[1, 0, 0, 0, 0], DataType::Vector(1)),
             (&[], DataType::Integer),
             (&[2], DataType::Integer),
             (&[1, 0, 0], DataType::Integer),

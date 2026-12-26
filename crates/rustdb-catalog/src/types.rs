@@ -3,12 +3,15 @@
 use std::collections::HashSet;
 use std::fmt;
 
+use rustdb_common::json::Json;
 use rustdb_common::{Error, Result};
 
 /// Most columns a table can have.
 pub const MAX_COLUMNS: usize = 255;
 /// Longest table or column name, in bytes.
 pub const MAX_NAME_LEN: usize = 63;
+/// Most numbers in a VECTOR: a row must fit on one page.
+pub const MAX_DIMENSION: u16 = 1000;
 
 /// Identifies a table. Ids start at 1 and are never reused.
 pub type TableId = u32;
@@ -19,6 +22,12 @@ pub enum DataType {
     Integer,
     Text,
     Boolean,
+    /// A 64-bit floating point number; never infinite and never NaN.
+    Real,
+    /// A JSON text in its shortest form.
+    Json,
+    /// This many 32-bit floating point numbers.
+    Vector(u16),
 }
 
 impl DataType {
@@ -28,14 +37,20 @@ impl DataType {
             DataType::Integer => 1,
             DataType::Text => 2,
             DataType::Boolean => 3,
+            DataType::Real => 4,
+            DataType::Json => 5,
+            DataType::Vector(_) => 6,
         }
     }
 
+    /// The type of a code without further facts; a VECTOR also needs its dimension.
     pub fn from_code(code: u8) -> Option<DataType> {
         match code {
             1 => Some(DataType::Integer),
             2 => Some(DataType::Text),
             3 => Some(DataType::Boolean),
+            4 => Some(DataType::Real),
+            5 => Some(DataType::Json),
             _ => None,
         }
     }
@@ -45,13 +60,25 @@ impl DataType {
             DataType::Integer => "INTEGER",
             DataType::Text => "TEXT",
             DataType::Boolean => "BOOLEAN",
+            DataType::Real => "REAL",
+            DataType::Json => "JSON",
+            DataType::Vector(_) => "VECTOR",
         }
+    }
+
+    /// Whether values of this type have an order and can be compared. Only those can be
+    /// keys of an index.
+    pub fn is_comparable(self) -> bool {
+        !matches!(self, DataType::Json | DataType::Vector(_))
     }
 }
 
 impl fmt::Display for DataType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.sql_name())
+        match self {
+            DataType::Vector(n) => write!(f, "VECTOR({n})"),
+            _ => f.write_str(self.sql_name()),
+        }
     }
 }
 
@@ -62,6 +89,12 @@ pub enum Value {
     Integer(i64),
     Text(String),
     Boolean(bool),
+    /// Make it with [`Value::real`], which refuses infinity and NaN.
+    Real(f64),
+    /// Make it with [`Value::json`], which checks it.
+    Json(String),
+    /// Make it with [`Value::vector`], which checks it.
+    Vector(Vec<f32>),
 }
 
 impl Value {
@@ -72,6 +105,90 @@ impl Value {
             Value::Integer(_) => Some(DataType::Integer),
             Value::Text(_) => Some(DataType::Text),
             Value::Boolean(_) => Some(DataType::Boolean),
+            Value::Real(_) => Some(DataType::Real),
+            Value::Json(_) => Some(DataType::Json),
+            Value::Vector(v) => Some(DataType::Vector(v.len() as u16)),
+        }
+    }
+
+    /// A REAL. There is one zero: `-0.0` becomes `0.0`.
+    pub fn real(r: f64) -> Result<Value> {
+        if !r.is_finite() {
+            return Err(Error::InvalidInput(
+                "the result is too large for REAL, or not a number".into(),
+            ));
+        }
+        Ok(Value::Real(r + 0.0))
+    }
+
+    /// A JSON value from its text.
+    pub fn json(text: &str) -> Result<Value> {
+        match Json::parse(text) {
+            Ok(json) => Ok(Value::Json(json.to_string())),
+            Err(why) => Err(Error::InvalidInput(format!("not JSON: {why}"))),
+        }
+    }
+
+    pub fn vector(numbers: Vec<f32>) -> Result<Value> {
+        if numbers.is_empty() || numbers.len() > MAX_DIMENSION as usize {
+            return Err(Error::InvalidInput(format!(
+                "a VECTOR has 1 to {MAX_DIMENSION} numbers, not {}",
+                numbers.len()
+            )));
+        }
+        if numbers.iter().any(|n| !n.is_finite()) {
+            return Err(Error::InvalidInput(
+                "a number is too large for a VECTOR, whose numbers have 32 bits".into(),
+            ));
+        }
+        Ok(Value::Vector(numbers.iter().map(|n| n + 0.0).collect()))
+    }
+
+    /// A VECTOR from a text like `[1, 2.5, -3]`.
+    pub fn vector_from_text(text: &str) -> Result<Value> {
+        let wrong =
+            |why: &str| Error::InvalidInput(format!("not a VECTOR, such as '[1, 2.5]': {why}"));
+        let json = Json::parse(text).map_err(|why| wrong(&why))?;
+        let Json::Array(items) = json else {
+            return Err(wrong("it is not a list"));
+        };
+        let number = |item: &Json| match item {
+            Json::Integer(i) => Ok(*i as f32),
+            Json::Real(r) => Ok(*r as f32),
+            _ => Err(wrong("the list holds something that is not a number")),
+        };
+        Value::vector(items.iter().map(number).collect::<Result<_>>()?)
+    }
+
+    /// The value as a column of type `to` stores it: an INTEGER becomes a REAL, a TEXT
+    /// becomes JSON or a VECTOR. Any other value must have the type already.
+    pub fn stored_as(self, to: DataType) -> Result<Value> {
+        let value = match (self, to) {
+            (Value::Integer(i), DataType::Real) => Value::Real(i as f64),
+            (Value::Text(text), DataType::Json) => Value::json(&text)?,
+            (Value::Text(text), DataType::Vector(_)) => Value::vector_from_text(&text)?,
+            (value, _) => value,
+        };
+        match value.data_type() {
+            Some(t) if t != to => Err(Error::InvalidInput(format!(
+                "{} was expected, not {}",
+                to,
+                match t {
+                    DataType::Vector(_) => t.to_string(),
+                    _ => format!("{t} {value}"),
+                }
+            ))),
+            _ => Ok(value),
+        }
+    }
+
+    /// Whether the value is one its type allows. Values from the constructors always are.
+    fn is_sound(&self) -> bool {
+        match self {
+            Value::Real(r) => r.is_finite(),
+            Value::Json(text) => Json::parse(text).is_ok_and(|j| j.to_string() == *text),
+            Value::Vector(v) => v.iter().all(|n| n.is_finite()),
+            _ => true,
         }
     }
 
@@ -83,6 +200,13 @@ impl Value {
 impl From<i64> for Value {
     fn from(v: i64) -> Value {
         Value::Integer(v)
+    }
+}
+
+/// For tests and constants: panics on infinity and NaN.
+impl From<f64> for Value {
+    fn from(v: f64) -> Value {
+        Value::real(v).expect("a finite number")
     }
 }
 
@@ -113,8 +237,25 @@ impl fmt::Display for Value {
             Value::Text(v) => write!(f, "'{}'", v.replace('\'', "''")),
             Value::Boolean(true) => f.write_str("TRUE"),
             Value::Boolean(false) => f.write_str("FALSE"),
+            Value::Real(r) => write!(f, "{r:?}"),
+            Value::Json(text) => write!(f, "'{}'", text.replace('\'', "''")),
+            Value::Vector(v) => write!(f, "'{}'", vector_text(v)),
         }
     }
+}
+
+/// `[1,2.5,-3]`: reads back as the same numbers.
+pub fn vector_text(numbers: &[f32]) -> String {
+    let mut out = String::from("[");
+    for (i, n) in numbers.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let text = format!("{n:?}");
+        out.push_str(text.strip_suffix(".0").unwrap_or(&text));
+    }
+    out.push(']');
+    out
 }
 
 /// A row: one value per column, in column order.
@@ -217,6 +358,12 @@ impl TableSchema {
                         self.name, column.name, column.data_type
                     )));
                 }
+                _ if !value.is_sound() => {
+                    return Err(Error::InvalidInput(format!(
+                        "column {}.{}: {value} is not a proper {}",
+                        self.name, column.name, column.data_type
+                    )));
+                }
                 _ => {}
             }
         }
@@ -257,6 +404,24 @@ pub fn normalize_name(name: &str, what: &str) -> Result<String> {
     Ok(lower)
 }
 
+fn check_type(column: &Column) -> Result<()> {
+    if let DataType::Vector(n) = column.data_type {
+        if n == 0 || n > MAX_DIMENSION {
+            return Err(Error::InvalidInput(format!(
+                "column {}: a VECTOR has 1 to {MAX_DIMENSION} numbers, not {n}",
+                column.name
+            )));
+        }
+    }
+    if column.primary_key && !column.data_type.is_comparable() {
+        return Err(Error::InvalidInput(format!(
+            "column {}: a {} cannot be a PRIMARY KEY",
+            column.name, column.data_type
+        )));
+    }
+    Ok(())
+}
+
 /// Checks a new table definition and returns it with normalized names.
 pub(crate) fn check_new_table(name: &str, columns: Vec<Column>) -> Result<(String, Vec<Column>)> {
     let name = normalize_name(name, "table")?;
@@ -277,6 +442,7 @@ pub(crate) fn check_new_table(name: &str, columns: Vec<Column>) -> Result<(Strin
                 column.name
             )));
         }
+        check_type(&column)?;
         if column.primary_key {
             primary_keys += 1;
             column.not_null = true;
@@ -305,6 +471,7 @@ pub(crate) fn check_new_table(name: &str, columns: Vec<Column>) -> Result<(Strin
 pub(crate) fn check_new_column(schema: &TableSchema, column: Column) -> Result<Column> {
     let mut column = column;
     column.name = normalize_name(&column.name, "column")?;
+    check_type(&column)?;
     if schema.columns.len() >= MAX_COLUMNS {
         return Err(Error::InvalidInput(format!(
             "table {} already has {MAX_COLUMNS} columns",

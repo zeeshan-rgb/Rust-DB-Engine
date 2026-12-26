@@ -267,7 +267,7 @@ impl Catalog {
         Arc::make_mut(&mut self.users)
     }
 
-    fn insert_record(&mut self, pool: &mut BufferPool, bytes: &[u8]) -> Result<RowId> {
+    pub(crate) fn insert_record(&mut self, pool: &mut BufferPool, bytes: &[u8]) -> Result<RowId> {
         let last = self.last_page_or_new(pool)?;
         let (rid, last) = Chain::CATALOG.insert(pool, last, bytes)?;
         self.last_page = Some(last);
@@ -394,9 +394,26 @@ impl Database {
         })
     }
 
-    /// Adds to a user's rights on a table.
+    /// The id by which rights on a table or a view are kept.
+    fn relation(&self, name: &str) -> Result<TableId> {
+        match self.view(name) {
+            Some(view) => Ok(view.id),
+            None => Ok(self.table(name)?.id),
+        }
+    }
+
+    fn grantable(&self, rights: Rights, name: &str) -> Result<TableId> {
+        if self.view(name).is_some() && !Rights::SELECT.include(rights) {
+            return Err(Error::InvalidInput(format!(
+                "{name} is a view, which can only be read: only SELECT can be granted on it"
+            )));
+        }
+        self.relation(name)
+    }
+
+    /// Adds to a user's rights on a table or a view.
     pub fn grant(&mut self, rights: Rights, table: &str, user: &str) -> Result<()> {
-        let (table, user) = (self.table(table)?.id, self.user(user)?.clone());
+        let (table, user) = (self.grantable(rights, table)?, self.user(user)?.clone());
         if user.admin {
             return Err(Error::InvalidInput(format!(
                 "{} is an administrator and may do everything already",
@@ -412,7 +429,7 @@ impl Database {
 
     /// Takes away rights on a table; those the user does not have are ignored.
     pub fn revoke(&mut self, rights: Rights, table: &str, user: &str) -> Result<()> {
-        let (table, user) = (self.table(table)?.id, self.user(user)?.clone());
+        let (table, user) = (self.relation(table)?, self.user(user)?.clone());
         if user.admin {
             return Err(Error::InvalidInput(format!(
                 "{} is an administrator, whose rights cannot be taken away one by one",

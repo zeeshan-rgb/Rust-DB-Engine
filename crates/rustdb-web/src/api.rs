@@ -4,8 +4,8 @@
 use std::net::IpAddr;
 use std::sync::{Arc, TryLockError};
 
-use rustdb_catalog::{Row, Value};
-use rustdb_common::json::{write_text, Json};
+use rustdb_catalog::{vector_text, Row, Value};
+use rustdb_common::json::{write_real, write_text, Json};
 use rustdb_common::Error;
 use rustdb_execution::StatementResult;
 use rustdb_protocol::Login;
@@ -249,12 +249,9 @@ fn value(json: &Json) -> std::result::Result<Value, Response> {
         Json::Boolean(b) => Value::Boolean(*b),
         Json::Integer(i) => Value::Integer(*i),
         Json::Text(t) => Value::Text(t.clone()),
-        _ => {
-            return Err(refuse(
-                400,
-                "values are texts, whole numbers, true, false or null",
-            ))
-        }
+        Json::Real(r) => Value::real(*r).map_err(|e| refuse(400, &e.to_string()))?,
+        // A list of numbers is a VECTOR where one is needed.
+        Json::Array(_) | Json::Object(_) => Value::Json(json.to_string()),
     })
 }
 
@@ -387,6 +384,11 @@ fn put_value(out: &mut String, value: &Value, shape: &Shape) {
         }
         Value::Integer(i) => out.push_str(&i.to_string()),
         Value::Text(text) => write_text(out, text),
+        Value::Real(r) => write_real(out, *r),
+        // The numbers in it can be too large for JavaScript, too.
+        Value::Json(json) if shape.big_integers_as_text => write_text(out, json),
+        Value::Json(json) => out.push_str(json),
+        Value::Vector(v) => out.push_str(&vector_text(v)),
     }
 }
 

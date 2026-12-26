@@ -5,6 +5,7 @@
 //!   is touched.
 //! - [`expr`]: bound expressions and their evaluation against one row: SQL's
 //!   three-valued NULL logic, checked 64-bit arithmetic, byte-wise text order.
+//! - [`functions`]: conversions and the functions of expressions (Phase 13).
 //! - [`planner`]: bound statement → plan, the cheapest one when the tables have
 //!   statistics (Phase 8).
 //! - [`cost`]: how many rows a condition keeps and what a step costs.
@@ -20,7 +21,9 @@ pub mod binder;
 pub mod cost;
 pub mod executor;
 pub mod expr;
+pub mod functions;
 pub mod host;
+mod names;
 pub mod password;
 pub mod planner;
 pub mod session;
@@ -30,7 +33,7 @@ pub use binder::{
     BoundStatement, Grouping, JoinKind, OutputColumn, Schemas, SortKey, TableFacts,
 };
 pub use executor::{execute, execute_with, Limits, Operator, StatementResult};
-pub use expr::{compare, BoundExpr, BoundSubquery, Env, SubqueryKind};
+pub use expr::{compare, Apply, BoundExpr, BoundSubquery, Env, SubqueryKind};
 pub use host::Host;
 pub use planner::{plan_select, plan_select_with, IndexRange, JoinMethod, Optimizer, Plan};
 pub use rustdb_transaction::{Connection, Engine, DEFAULT_BUSY_TIMEOUT};

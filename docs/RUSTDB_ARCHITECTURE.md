@@ -20,9 +20,9 @@ Crates are added when their phase starts.
 | rustdb-common      | Errors, logging, shared constants    | 1     |
 | rustdb-storage     | File header, pages, buffer pool; WAL, recovery, checkpoints (Phase 6, inside the buffer pool: [design D3](phase6/WAL_DESIGN.md)) | 2, 6 |
 | rustdb-cli         | Command-line program (`rustdb`)      | 1     |
-| rustdb-catalog     | Types, rows, table metadata; copying, compacting and dumping a database ([design](phase11/BACKUP_DESIGN.md)) | 3, 11 |
+| rustdb-catalog     | Types, rows, table metadata; copying, compacting and dumping a database ([design](phase11/BACKUP_DESIGN.md)); words of full-text indexes, records of views, triggers and functions | 3, 11, 13 |
 | rustdb-sql         | Lexer, parser, AST                   | 4     |
-| rustdb-execution   | Binder, planner, executor, sessions, permission checks ([design](phase10/SECURITY_DESIGN.md)) | 4     |
+| rustdb-execution   | Binder, planner, executor, sessions, permission checks ([design](phase10/SECURITY_DESIGN.md)); functions, search, views and triggers ([design](phase13/ADVANCED_DESIGN.md)) | 4, 13 |
 | rustdb-index       | B+Tree                               | 5     |
 | rustdb-transaction | `Engine`: sessions sharing one database, the writer token (one writer from BEGIN to COMMIT), busy timeout, readers on the last commit ([design](phase7/TRANSACTIONS_DESIGN.md)). Statement marks and the committed view live in rustdb-storage and rustdb-catalog. | 7     |
 | rustdb-protocol    | Network messages, their bytes, and the client ([protocol](RUSTDB_PROTOCOL.md)) | 9     |

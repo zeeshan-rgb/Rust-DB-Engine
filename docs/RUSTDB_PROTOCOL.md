@@ -12,7 +12,9 @@ content. Numbers are little-endian. A *text* is its length in bytes (4 bytes) an
 UTF-8. A *list* is the number of its elements (4 bytes) and the elements.
 
 A *value* is one byte for its type, then: 0 NULL, nothing; 1 INTEGER, 8 bytes;
-2 TEXT, a text; 3 FALSE and 4 TRUE, nothing.
+2 TEXT, a text; 3 FALSE and 4 TRUE, nothing; 5 REAL, 8 bytes (IEEE 754, finite);
+6 JSON, a text; 7 VECTOR, the number of its numbers (4 bytes, 1 to 1000), and each in 4
+bytes (IEEE 754, finite).
 
 | Limit | Bytes |
 |---|---:|
@@ -70,4 +72,4 @@ The server may send Closing at any time between messages, and closes the connect
 The version goes up with every change that older programs would not understand. Hello
 starts the same in every version, so that both sides can say that they do not match.
 
-**Versions.** 1: Phase 9. 2: ExecuteWith (Phase 12).
+**Versions.** 1: Phase 9. 2: ExecuteWith (Phase 12). 3: REAL, JSON and VECTOR values (Phase 13).

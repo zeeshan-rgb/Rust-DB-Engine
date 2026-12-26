@@ -65,6 +65,41 @@ fn program(db: &mut Connection) {
     assert_eq!(count(db), 0);
     let added = db.transaction(|db| db.execute("INSERT INTO u VALUES (1), (2)", &[]));
     assert_eq!((added.unwrap(), count(db)), (2, 2));
+
+    db.execute("CREATE TABLE v (r REAL, j JSON, v VECTOR(2))", &[])
+        .unwrap();
+    let json = "{\"a\":[1,2.5]}";
+    let row = values![0.1, json, vec![0.1f32, -2.0]];
+    db.execute("INSERT INTO v VALUES (?, ?, ?)", row).unwrap();
+    let read = db
+        .query_first(
+            "SELECT r, j, v, L2_DISTANCE(v, ?) AS d, COUNT(*) AS n FROM v GROUP BY r LIMIT 1",
+            values![vec![0.1f32, 1.0]],
+        )
+        .is_err();
+    assert!(read, "j is neither grouped nor aggregated");
+    let sql = "SELECT r, j, v, L2_DISTANCE(v, ?) AS d, 3 AS n FROM v WHERE r = ?";
+    let row = db
+        .query_first(sql, values![vec![0.1f32, 1.0], 0.1])
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.get::<f64>("r").unwrap(), 0.1);
+    assert_eq!(row.get::<f64>("n").unwrap(), 3.0);
+    assert_eq!(row.get::<String>("j").unwrap(), json);
+    assert_eq!(row.get::<Vec<f32>>("v").unwrap(), [0.1, -2.0]);
+    assert_eq!(row.get::<f64>("d").unwrap(), 3.0);
+    assert!(row.get::<i64>("r").is_err());
+    // Refused before it is sent, and the connection goes on.
+    for wrong in [f64::NAN, f64::INFINITY] {
+        assert!(db
+            .execute("INSERT INTO v (r) VALUES (?)", values![wrong])
+            .is_err());
+    }
+    let wrong = [Value::Json("{".into())];
+    assert!(db.execute("INSERT INTO v (j) VALUES (?)", &wrong).is_err());
+    let wrong = [Value::Vector(vec![f32::NAN])];
+    assert!(db.execute("INSERT INTO v (v) VALUES (?)", &wrong).is_err());
+    assert_eq!(count(db), 2);
 }
 
 #[test]

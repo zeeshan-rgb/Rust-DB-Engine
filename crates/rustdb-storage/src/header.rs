@@ -237,7 +237,7 @@ mod tests {
         header.database_id = 0;
         let read = DatabaseHeader::from_page(&header.to_page()).unwrap();
         assert_eq!(read.format_version, 1);
-        assert_eq!(DatabaseHeader::new().format_version, 5);
+        assert_eq!(DatabaseHeader::new().format_version, 6);
         // Formats 1 and 2 had no id: those bytes were reserved.
         header.database_id = 5;
         let err = DatabaseHeader::from_page(&header.to_page()).unwrap_err();

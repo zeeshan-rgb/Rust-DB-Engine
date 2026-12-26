@@ -90,6 +90,7 @@ aside { grid-area: tables; overflow: auto; padding: 12px 8px 12px 16px; }
 #tables { list-style: none; margin: 8px 0 0; padding: 0; }
 #tables .table { display: flex; }
 #tables button { border-color: transparent; padding: 3px 6px; }
+#tables .kind { align-self: center; padding-right: 6px; font-size: .9rem; color: var(--soft); }
 #tables .name { flex: 1; text-align: left; overflow-wrap: anywhere; }
 #tables .columns { margin: 0 0 8px 30px; padding: 0; list-style: none; font-size: .9rem; }
 #tables .columns span { color: var(--soft); }

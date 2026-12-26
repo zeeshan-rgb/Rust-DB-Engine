@@ -11,7 +11,7 @@ error: syntax error at 10:31: expected ')', found ';'
 error: invalid input: no table named missing (line 14)
 error: invalid input: table p has no column named nope (line 15)
 error: invalid input: type error: WHERE needs a BOOLEAN, but name is TEXT (line 16)
-error: invalid input: type error: + needs INTEGER, but name is TEXT, in id + name (line 17)
+error: invalid input: type error: + needs numbers, but name is TEXT, in id + name (line 17)
 error: invalid input: row 1 of VALUES has 2 values, but 3 columns are being filled (line 18)
 error: invalid input: column id is listed twice (line 19)
 error: syntax error at 20:30: expected ';' or end of input, found '+'

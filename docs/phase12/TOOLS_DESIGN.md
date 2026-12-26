@@ -68,3 +68,13 @@ bytes and end after 15 idle minutes. Headers up to 16 KB, bodies up to 16 MB, by
 4. Rust and Python SDKs
 5. Command line
 6. Tests, mutation check, guide, documentation
+
+## 5. As built
+
+- All steps are done. The REST API, both SDKs and the shell are tested against real servers on
+  Windows and Linux; the Python tests run in CI.
+- Studio was looked at by hand in one browser (Chromium), in light and dark, at full and at
+  phone width, with and without a login. It has no automatic tests of its own.
+- **Not tested:** Studio in Firefox and Safari, or with a screen reader; the web server under
+  load or on the open internet.
+- Protocol version 3 followed in Phase 13; server and clients must be of one version.

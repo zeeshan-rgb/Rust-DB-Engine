@@ -124,7 +124,9 @@ impl Database {
             Ok(true)
         })?;
         let mut statistics = rows.finish(pages);
-        for index in self.catalog.table_indexes(info.schema.id) {
+        let indexes = self.catalog.table_indexes(info.schema.id);
+        // A full-text index has an entry for each word: these counts do not fit it.
+        for index in indexes.into_iter().filter(|i| !i.fulltext) {
             let mut entries =
                 IndexCollector::new(index.columns.iter().map(|&c| types[c]).collect());
             let mut cursor = tree(&index).range(KeyBound::Unbounded, KeyBound::Unbounded);
@@ -162,8 +164,9 @@ pub(crate) fn is_of_table(key: &RecordKey, table: TableId) -> bool {
 fn bound_size(data_type: DataType) -> usize {
     match data_type {
         DataType::Boolean => 2,
-        DataType::Integer => 9,
-        DataType::Text => MAX_BOUND_SIZE,
+        DataType::Integer | DataType::Real => 9,
+        DataType::Text | DataType::Json => MAX_BOUND_SIZE,
+        DataType::Vector(n) => MAX_BOUND_SIZE.min(1 + usize::from(n) * 4),
     }
 }
 

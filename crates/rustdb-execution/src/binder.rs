@@ -5,14 +5,17 @@
 //! - every table and column named exists; column names become row positions. In a
 //!   SELECT with joins the row is the FROM tables' rows side by side, and names are
 //!   resolved over all of them (Phase 4b part 2, design note §4);
-//! - every expression is well-typed: arithmetic on INTEGER, `AND OR NOT` on BOOLEAN,
+//! - every expression is well-typed: arithmetic on numbers, `AND OR NOT` on BOOLEAN,
 //!   comparisons between values of the same type, WHERE is BOOLEAN, INSERT and SET
-//!   values match their column. NULL fits anywhere. There are no implicit conversions;
+//!   values match their column. NULL fits anywhere. The few implicit conversions are
+//!   listed in [`crate::functions`];
 //! - INSERT column lists have no duplicates, every VALUES row has the right number of
 //!   values, and a NOT NULL column cannot be left out;
 //! - a subquery is bound as a SELECT of its own, with the queries around it as outer
 //!   scopes (Phase 4b part 3, design note §4): its shape, its type, where it may appear,
-//!   and whether it is correlated.
+//!   and whether it is correlated;
+//! - views, functions and triggers are SQL texts (Phase 13): they are parsed and bound
+//!   where they are used, with rights of their own ([`Schemas::inside`]).
 //!
 //! All of this happens before any row is read or written, so these mistakes never
 //! leave a statement half done. What the binder cannot know (a value that turns out
@@ -21,17 +24,32 @@
 //! Errors: a wrong name, type or count is `InvalidInput`; leaving out a NOT NULL
 //! column is `Constraint`.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
-use rustdb_catalog::{Column, DataType, Database, IndexInfo, TableSchema, TableStatistics, Value};
+use rustdb_catalog::{
+    Column, DataType, Database, Definition, DefinitionKind, IndexInfo, TableSchema,
+    TableStatistics, Value,
+};
 use rustdb_common::{Error, Result};
 use rustdb_sql::{
     ast, BinaryOp, InSet, InsertSource, Literal, SelectItem, Statement, TypeName, UnaryOp,
 };
 
-use crate::expr::{BoundExpr, BoundSubquery, SubqueryKind};
+use crate::expr::{Apply, BoundExpr, BoundSubquery, SubqueryKind};
+use crate::functions::{can_cast, cast, convert, same_number, widen, Builtin, Typed};
+use crate::names::height;
+use crate::planner::replaced;
+
+/// How deep the views and functions used by a statement may be nested in each other: the
+/// heights of their expressions, added up, plus a few for each. With this much on top of
+/// the deepest statement, binding and running still fit on a small stack.
+pub const MAX_NESTED: usize = 64;
+/// Most views one statement may use, counting those inside views.
+const MAX_VIEWS: usize = 1000;
 
 /// Where the binder finds table definitions. [`Database`] is one; tests use a list.
 pub trait Schemas {
@@ -47,6 +65,15 @@ pub trait Schemas {
     fn statistics(&self, _name: &str) -> Option<Arc<TableStatistics>> {
         None
     }
+
+    /// The view or function called `name`. None by default.
+    fn definition(&self, _kind: DefinitionKind, _name: &str) -> Option<Arc<Definition>> {
+        None
+    }
+
+    /// What views, functions and triggers see: everything, also when the one who uses
+    /// them does not.
+    fn inside(&self) -> &dyn Schemas;
 }
 
 /// What the planner knows about a table.
@@ -55,6 +82,8 @@ pub struct TableFacts {
     /// Number of columns.
     pub width: usize,
     pub indexes: Vec<IndexInfo>,
+    /// The full-text indexes.
+    pub word_indexes: Vec<IndexInfo>,
     /// `None` without an ANALYZE, and also when it found no rows: the table has most
     /// likely been filled since, and plans made for an empty table would be the worst
     /// ones for a full one.
@@ -62,9 +91,14 @@ pub struct TableFacts {
 }
 
 fn facts(schemas: &dyn Schemas, table: &TableSchema) -> TableFacts {
+    let (word_indexes, indexes) = schemas
+        .indexes(&table.name)
+        .into_iter()
+        .partition(|i| i.fulltext);
     TableFacts {
         width: table.columns.len(),
-        indexes: schemas.indexes(&table.name),
+        indexes,
+        word_indexes,
         statistics: schemas.statistics(&table.name).filter(|s| s.rows > 0),
     }
 }
@@ -82,11 +116,23 @@ impl Schemas for Database {
     fn statistics(&self, name: &str) -> Option<Arc<TableStatistics>> {
         Database::statistics(self, name).ok().flatten()
     }
+
+    fn definition(&self, kind: DefinitionKind, name: &str) -> Option<Arc<Definition>> {
+        self.definitions().get(kind, name).cloned()
+    }
+
+    fn inside(&self) -> &dyn Schemas {
+        self
+    }
 }
 
 impl Schemas for Vec<TableSchema> {
     fn table(&self, name: &str) -> Option<&TableSchema> {
         self.iter().find(|t| t.name == name)
+    }
+
+    fn inside(&self) -> &dyn Schemas {
+        self
     }
 }
 
@@ -139,6 +185,23 @@ pub enum BoundStatement {
         columns: Vec<String>,
         unique: bool,
     },
+    CreateFulltextIndex {
+        name: String,
+        table: String,
+        column: String,
+    },
+    /// CREATE VIEW, TRIGGER or FUNCTION, whose text was bound to check it. `table` is a
+    /// trigger's.
+    CreateDefinition {
+        kind: DefinitionKind,
+        name: String,
+        table: Option<String>,
+        sql: String,
+    },
+    DropDefinition {
+        kind: DefinitionKind,
+        name: String,
+    },
     DropIndex {
         name: String,
     },
@@ -180,6 +243,8 @@ pub struct BoundSelect {
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoundFrom {
     pub table: String,
+    /// Set if `table` is a view: its query.
+    pub view: Option<Arc<BoundSelect>>,
     pub joins: Vec<BoundJoin>,
     pub facts: TableFacts,
 }
@@ -189,6 +254,7 @@ impl BoundFrom {
     pub fn table(name: &str) -> BoundFrom {
         BoundFrom {
             table: name.into(),
+            view: None,
             joins: Vec::new(),
             facts: TableFacts::default(),
         }
@@ -201,6 +267,8 @@ impl BoundFrom {
 pub struct BoundJoin {
     pub kind: JoinKind,
     pub table: String,
+    /// Set if `table` is a view: its query.
+    pub view: Option<Arc<BoundSelect>>,
     pub facts: TableFacts,
     pub on: Option<BoundExpr>,
     /// Where the table's columns start in the joined row: ON's columns below this
@@ -252,6 +320,7 @@ pub struct Aggregate {
 pub enum AggregateFunction {
     Count,
     Sum,
+    Avg,
     Min,
     Max,
 }
@@ -261,6 +330,7 @@ impl AggregateFunction {
         match self {
             AggregateFunction::Count => "COUNT",
             AggregateFunction::Sum => "SUM",
+            AggregateFunction::Avg => "AVG",
             AggregateFunction::Min => "MIN",
             AggregateFunction::Max => "MAX",
         }
@@ -300,11 +370,12 @@ pub struct SortKey {
 /// Binds one parsed statement against the tables in `schemas`.
 pub fn bind(statement: &Statement, schemas: &dyn Schemas) -> Result<BoundStatement> {
     let stmt = Stmt::new(schemas);
-    let sub = Sub {
-        stmt: &stmt,
-        outer: None,
-        refused: None,
-    };
+    bind_statement(statement, Sub::top(&stmt))
+}
+
+/// Binds a statement; `sub.outer` holds the row of the trigger it belongs to, if any.
+fn bind_statement(statement: &Statement, sub: Sub) -> Result<BoundStatement> {
+    let schemas = sub.stmt.schemas;
     match statement {
         Statement::CreateDatabase { name } => {
             Ok(BoundStatement::CreateDatabase { name: name.clone() })
@@ -322,7 +393,7 @@ pub fn bind(statement: &Statement, schemas: &dyn Schemas) -> Result<BoundStateme
             source,
         } => match source {
             InsertSource::Values(rows) => {
-                bind_insert(table(schemas, name)?, columns.as_deref(), rows)
+                bind_insert(table(schemas, name)?, columns.as_deref(), rows, sub)
             }
             InsertSource::Select(select) => {
                 bind_insert_select(table(schemas, name)?, columns.as_deref(), select, sub)
@@ -348,6 +419,58 @@ pub fn bind(statement: &Statement, schemas: &dyn Schemas) -> Result<BoundStateme
             })
         }
         Statement::DropIndex { name } => Ok(BoundStatement::DropIndex { name: name.clone() }),
+        Statement::CreateFulltextIndex {
+            name,
+            table: table_name,
+            column,
+        } => {
+            let schema = table(schemas, table_name)?;
+            let i = column_index(schema, column)?;
+            Ok(BoundStatement::CreateFulltextIndex {
+                name: name.clone(),
+                table: schema.name.clone(),
+                column: schema.columns[i].name.clone(),
+            })
+        }
+        Statement::CreateView { name, select } => {
+            view_columns(name, select)?;
+            sub.stmt.view(name, select)?;
+            Ok(BoundStatement::CreateDefinition {
+                kind: DefinitionKind::View,
+                name: name.clone(),
+                table: None,
+                sql: statement.to_string(),
+            })
+        }
+        Statement::CreateFunction(function) => {
+            let name = &function.name;
+            if AggregateFunction::named(name).is_some() || Builtin::named(name).is_some() {
+                return Err(Error::InvalidInput(format!(
+                    "{} is a function that RustDB has already",
+                    name.to_ascii_uppercase()
+                )));
+            }
+            sub.stmt.function_body(function)?;
+            Ok(BoundStatement::CreateDefinition {
+                kind: DefinitionKind::Function,
+                name: name.clone(),
+                table: None,
+                sql: statement.to_string(),
+            })
+        }
+        Statement::CreateTrigger(trigger) => {
+            bind_trigger(trigger, schemas)?;
+            Ok(BoundStatement::CreateDefinition {
+                kind: DefinitionKind::Trigger,
+                name: trigger.name.clone(),
+                table: Some(table(schemas, &trigger.table)?.name.clone()),
+                sql: statement.to_string(),
+            })
+        }
+        Statement::DropDefinition { what, name } => Ok(BoundStatement::DropDefinition {
+            kind: kind_of(*what),
+            name: name.clone(),
+        }),
         Statement::CreateUser { .. }
         | Statement::SetPassword { .. }
         | Statement::DropUser { .. }
@@ -358,6 +481,7 @@ pub fn bind(statement: &Statement, schemas: &dyn Schemas) -> Result<BoundStateme
         | Statement::ShowTables
         | Statement::ShowColumns { .. }
         | Statement::ShowIndexes { .. }
+        | Statement::ShowDefinitions { .. }
         | Statement::Backup { .. }
         | Statement::ShowStatus
         | Statement::ShowSessions
@@ -383,9 +507,9 @@ pub fn bind(statement: &Statement, schemas: &dyn Schemas) -> Result<BoundStateme
             Statement::Select(_)
             | Statement::Insert { .. }
             | Statement::Update { .. }
-            | Statement::Delete { .. } => {
-                Ok(BoundStatement::Explain(Box::new(bind(inner, schemas)?)))
-            }
+            | Statement::Delete { .. } => Ok(BoundStatement::Explain(Box::new(bind_statement(
+                inner, sub,
+            )?))),
             _ => Err(Error::InvalidInput(
                 "EXPLAIN shows the plan of SELECT, INSERT, UPDATE or DELETE".into(),
             )),
@@ -434,9 +558,282 @@ pub fn bind(statement: &Statement, schemas: &dyn Schemas) -> Result<BoundStateme
 }
 
 fn table<'a>(schemas: &'a dyn Schemas, name: &str) -> Result<&'a TableSchema> {
-    schemas
-        .table(name)
-        .ok_or_else(|| Error::InvalidInput(format!("no table named {name}")))
+    schemas.table(name).ok_or_else(|| {
+        Error::InvalidInput(match schemas.definition(DefinitionKind::View, name) {
+            Some(_) => format!("{name} is a view: it can only be read"),
+            None => format!("no table named {name}"),
+        })
+    })
+}
+
+/// The kind of definition a statement speaks of.
+pub(crate) fn kind_of(what: ast::Defined) -> DefinitionKind {
+    match what {
+        ast::Defined::View => DefinitionKind::View,
+        ast::Defined::Trigger => DefinitionKind::Trigger,
+        ast::Defined::Function => DefinitionKind::Function,
+    }
+}
+
+/// The CREATE statement a definition was made with.
+pub(crate) fn parse_definition(definition: &Definition) -> Result<Statement> {
+    let mut statements = rustdb_sql::parse(&definition.sql).map_err(|e| {
+        Error::Corrupt(format!(
+            "the text of {} {}: {e}",
+            definition.kind.as_str(),
+            definition.name
+        ))
+    })?;
+    match (statements.pop(), statements.is_empty()) {
+        (Some(statement), true) => Ok(statement),
+        _ => Err(wrong_text(definition)),
+    }
+}
+
+fn wrong_text(definition: &Definition) -> Error {
+    Error::Corrupt(format!(
+        "the text of {} {} says something else",
+        definition.kind.as_str(),
+        definition.name
+    ))
+}
+
+// ----- Views, functions and triggers (Phase 13) -----
+
+/// The names of a view's columns: each a proper name, and all different. `None` for `*`,
+/// whose columns are not known yet.
+fn view_columns(view: &str, select: &ast::Select) -> Result<()> {
+    for (i, item) in select.items.iter().enumerate() {
+        if let SelectItem::Expr { expr, alias: None } = item {
+            if !matches!(expr, ast::Expr::Column(_)) {
+                return Err(Error::InvalidInput(format!(
+                    "column {} of view {view} needs a name: {expr} AS name",
+                    i + 1
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A bound body of a function, and what a call must look like.
+#[derive(Debug)]
+struct BoundFunction {
+    parameters: Vec<DataType>,
+    returns: DataType,
+    body: Arc<BoundExpr>,
+    /// Its own height and that of the functions it calls.
+    height: usize,
+}
+
+/// What one statement and the views in it share.
+#[derive(Default)]
+struct Shared {
+    /// How many numbers subqueries have (`$1`, `$2`, ...).
+    subqueries: Cell<usize>,
+    views: Cell<usize>,
+    functions: RefCell<HashMap<String, Rc<BoundFunction>>>,
+}
+
+impl Stmt<'_> {
+    /// The room that is left inside a view or function whose own height is `height`.
+    fn enter(&self, what: &str, name: &str, height: usize) -> Result<usize> {
+        let nested = self.nested + height;
+        if nested > MAX_NESTED {
+            return Err(Error::InvalidInput(format!(
+                "{what} {name} is nested too deeply: its expression, with those of the views \
+                 and functions around it, may have {MAX_NESTED} levels together"
+            )));
+        }
+        Ok(nested)
+    }
+
+    fn within(&self, nested: usize) -> Stmt<'_> {
+        Stmt {
+            schemas: self.schemas.inside(),
+            shared: Rc::clone(&self.shared),
+            correlated: RefCell::new(Vec::new()),
+            nested,
+            tallest: Cell::new(0),
+        }
+    }
+
+    /// Binds a view's query. Returns the table it looks like, too.
+    fn view(&self, name: &str, select: &ast::Select) -> Result<(TableSchema, BoundSelect)> {
+        self.shared.views.set(self.shared.views.get() + 1);
+        if self.shared.views.get() > MAX_VIEWS {
+            return Err(Error::InvalidInput(format!(
+                "more than {MAX_VIEWS} views in one statement"
+            )));
+        }
+        // Each view also takes the stack of a query.
+        let stmt =
+            self.within(self.enter("view", name, 4 + crate::names::select_height(select))?);
+        let bound = bind_select(select, Sub::top(&stmt))?;
+        let mut columns: Vec<Column> = Vec::with_capacity(bound.columns.len());
+        for column in &bound.columns {
+            let Some(data_type) = column.data_type else {
+                return Err(Error::InvalidInput(format!(
+                    "column {} of view {name} is always NULL: give it a type, as in \
+                     CAST(NULL AS TEXT)",
+                    column.name
+                )));
+            };
+            if columns.iter().any(|c| c.name == column.name) {
+                return Err(Error::InvalidInput(format!(
+                    "view {name} has two columns named {}: give one another name with AS",
+                    column.name
+                )));
+            }
+            columns.push(Column::new(column.name.clone(), data_type));
+        }
+        let schema = TableSchema {
+            id: 0,
+            name: name.into(),
+            columns,
+        };
+        Ok((schema, bound))
+    }
+
+    /// Binds what a function gives, for a row of its arguments.
+    fn function_body(&self, function: &ast::Function) -> Result<BoundFunction> {
+        let name = &function.name;
+        let mut parameters: Vec<Column> = Vec::with_capacity(function.parameters.len());
+        for (parameter, ty) in &function.parameters {
+            if parameters.iter().any(|c| c.name == *parameter) {
+                return Err(Error::InvalidInput(format!(
+                    "function {name} has two parameters named {parameter}"
+                )));
+            }
+            parameters.push(Column::new(parameter.clone(), data_type(*ty)));
+        }
+        let own = 1 + height(&function.body);
+        let stmt = self.within(self.enter("function", name, own)?);
+        let schema = TableSchema {
+            id: 0,
+            name: name.clone(),
+            columns: parameters,
+        };
+        let scope = Scope::single(&schema);
+        let mut ctx = Ctx::Row {
+            scope: &scope,
+            clause: "a function",
+            sub: Sub::top(&stmt).refuse("a function"),
+        };
+        let (body, ty) = bind_in(&function.body, &mut ctx)?;
+        let returns = data_type(function.returns);
+        let Some(body) = convert(body, ty, returns) else {
+            return Err(Error::InvalidInput(format!(
+                "type error: function {name} returns {returns}, but {} is {}",
+                function.body,
+                ty.map_or("NULL".into(), |t| t.to_string())
+            )));
+        };
+        Ok(BoundFunction {
+            parameters: schema.column_types(),
+            returns,
+            body: Arc::new(body),
+            height: own + stmt.tallest.get(),
+        })
+    }
+
+    /// The function called `name`, made with CREATE FUNCTION; `None` if there is none.
+    fn function(&self, name: &str) -> Result<Option<Rc<BoundFunction>>> {
+        let known = self.shared.functions.borrow().get(name).cloned();
+        let function = match known {
+            Some(function) => function,
+            None => {
+                let kind = DefinitionKind::Function;
+                let Some(definition) = self.schemas.definition(kind, name) else {
+                    return Ok(None);
+                };
+                let Statement::CreateFunction(function) = parse_definition(&definition)? else {
+                    return Err(wrong_text(&definition));
+                };
+                let function = Rc::new(self.function_body(&function)?);
+                let mut all = self.shared.functions.borrow_mut();
+                all.insert(name.into(), Rc::clone(&function));
+                function
+            }
+        };
+        self.enter("function", name, function.height)?;
+        self.tallest.set(self.tallest.get().max(function.height));
+        Ok(Some(function))
+    }
+}
+
+/// A trigger, ready to run for a row that is its table's new row, its old row, or for
+/// UPDATE the new one and then the old one.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BoundTrigger {
+    pub name: String,
+    pub when: Option<BoundExpr>,
+    pub action: BoundAction,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum BoundAction {
+    /// The trigger's row is the row around the statement: `Outer { level: 1, .. }`.
+    Statement(Box<BoundStatement>),
+    Raise(String),
+}
+
+/// Binds a trigger. It sees everything, whoever makes it run.
+pub(crate) fn bind_trigger(trigger: &ast::Trigger, schemas: &dyn Schemas) -> Result<BoundTrigger> {
+    let schema = table(schemas, &trigger.table)?;
+    let mut scope = Scope {
+        tables: Vec::new(),
+        visible: 0,
+    };
+    let (new, old) = match trigger.event {
+        ast::TriggerEvent::Insert => (true, false),
+        ast::TriggerEvent::Update => (true, true),
+        ast::TriggerEvent::Delete => (false, true),
+    };
+    for (name, there) in [("new", new), ("old", old)] {
+        if there {
+            scope.push(Cow::Borrowed(schema), Some(&name.to_string()))?;
+        }
+    }
+    let stmt = Stmt::new(schemas.inside());
+    let sub = Sub::top(&stmt);
+    let when = match &trigger.when {
+        None => None,
+        Some(when) => {
+            let mut ctx = Ctx::Row {
+                scope: &scope,
+                clause: "WHEN",
+                sub,
+            };
+            let (expr, ty) = bind_in(when, &mut ctx)?;
+            if let Some(t) = ty.filter(|t| *t != DataType::Boolean) {
+                return Err(Error::InvalidInput(format!(
+                    "type error: WHEN needs a BOOLEAN, but {when} is {t}"
+                )));
+            }
+            Some(expr)
+        }
+    };
+    let action = match &trigger.action {
+        ast::TriggerAction::Raise(message) => BoundAction::Raise(message.clone()),
+        ast::TriggerAction::Statement(statement) => {
+            let frame = Frame {
+                scope: &scope,
+                keys: None,
+                parent: None,
+            };
+            let sub = Sub {
+                outer: Some(&frame),
+                ..sub
+            };
+            BoundAction::Statement(Box::new(bind_statement(statement, sub)?))
+        }
+    };
+    Ok(BoundTrigger {
+        name: trigger.name.clone(),
+        when,
+        action,
+    })
 }
 
 fn column_index(schema: &TableSchema, name: &str) -> Result<usize> {
@@ -445,14 +842,20 @@ fn column_index(schema: &TableSchema, name: &str) -> Result<usize> {
     })
 }
 
-/// A CREATE TABLE column. PRIMARY KEY implies NOT NULL.
-fn column(def: &ast::ColumnDef) -> Column {
-    let data_type = match def.data_type {
+fn data_type(name: TypeName) -> DataType {
+    match name {
         TypeName::Integer => DataType::Integer,
         TypeName::Text => DataType::Text,
         TypeName::Boolean => DataType::Boolean,
-    };
-    let column = Column::new(def.name.clone(), data_type);
+        TypeName::Real => DataType::Real,
+        TypeName::Json => DataType::Json,
+        TypeName::Vector(n) => DataType::Vector(n),
+    }
+}
+
+/// A CREATE TABLE column. PRIMARY KEY implies NOT NULL.
+fn column(def: &ast::ColumnDef) -> Column {
+    let column = Column::new(def.name.clone(), data_type(def.data_type));
     match (def.primary_key, def.not_null) {
         (true, _) => column.primary_key(),
         (false, true) => column.not_null(),
@@ -499,7 +902,7 @@ fn bind_insert_select(
     sub: Sub,
 ) -> Result<BoundStatement> {
     let targets = insert_targets(schema, columns)?;
-    let select = bind_select(select, sub)?;
+    let mut select = bind_select(select, sub)?;
     if select.columns.len() != targets.len() {
         return Err(Error::InvalidInput(format!(
             "the SELECT gives {} columns, but {} columns are being filled",
@@ -507,14 +910,23 @@ fn bind_insert_select(
             targets.len()
         )));
     }
-    for (out, &i) in select.columns.iter().zip(&targets) {
+    for (out, &i) in select.columns.iter_mut().zip(&targets) {
         let column = &schema.columns[i];
-        if let Some(t) = out.data_type.filter(|t| *t != column.data_type) {
-            return Err(Error::InvalidInput(format!(
-                "type error: column {}.{} is {}, but the SELECT's column {} is {t}",
-                schema.name, column.name, column.data_type, out.name
-            )));
-        }
+        let mut given = (out.expr.clone(), out.data_type);
+        given.0 = match (convert(given.0, given.1, column.data_type), given.1) {
+            (Some(expr), _) => expr,
+            (None, t) => {
+                return Err(Error::InvalidInput(format!(
+                    "type error: column {}.{} is {}, but the SELECT's column {} is {}",
+                    schema.name,
+                    column.name,
+                    column.data_type,
+                    out.name,
+                    t.map_or("NULL".into(), |t| t.to_string())
+                )))
+            }
+        };
+        out.expr = given.0;
     }
     Ok(BoundStatement::InsertSelect {
         table: schema.name.clone(),
@@ -527,6 +939,7 @@ fn bind_insert(
     schema: &TableSchema,
     columns: Option<&[String]>,
     rows: &[Vec<ast::Expr>],
+    sub: Sub,
 ) -> Result<BoundStatement> {
     // Which table column each VALUES position fills.
     let targets = insert_targets(schema, columns)?;
@@ -543,7 +956,7 @@ fn bind_insert(
         let mut full = vec![BoundExpr::Literal(Value::Null); schema.columns.len()];
         for (value, &i) in row.iter().zip(&targets) {
             // VALUES cannot refer to columns: there is no row yet.
-            full[i] = bind_value(&schema.columns[i], schema, value, &mut Ctx::Values)?;
+            full[i] = bind_value(&schema.columns[i], schema, value, &mut Ctx::Values { sub })?;
         }
         bound.push(full);
     }
@@ -561,15 +974,15 @@ fn bind_value(
     ctx: &mut Ctx,
 ) -> Result<BoundExpr> {
     let (expr, ty) = bind_in(value, ctx)?;
-    if let Some(t) = ty {
-        if t != column.data_type {
-            return Err(Error::InvalidInput(format!(
-                "type error: column {}.{} is {}, but {value} is {t}",
-                schema.name, column.name, column.data_type
-            )));
-        }
-    }
-    Ok(expr)
+    convert(expr, ty, column.data_type).ok_or_else(|| {
+        Error::InvalidInput(format!(
+            "type error: column {}.{} is {}, but {value} is {}",
+            schema.name,
+            column.name,
+            column.data_type,
+            ty.map_or("NULL".into(), |t| t.to_string())
+        ))
+    })
 }
 
 fn bind_filter(scope: &Scope, filter: Option<&ast::Expr>, sub: Sub) -> Result<Option<BoundExpr>> {
@@ -602,7 +1015,7 @@ struct Scope<'a> {
 struct ScopeTable<'a> {
     /// The alias, if the table has one, else the table's name (decision D4).
     name: String,
-    schema: &'a TableSchema,
+    schema: Cow<'a, TableSchema>,
     /// Where its columns start in the joined row.
     offset: usize,
 }
@@ -612,7 +1025,7 @@ impl<'a> Scope<'a> {
         Scope {
             tables: vec![ScopeTable {
                 name: schema.name.clone(),
-                schema,
+                schema: Cow::Borrowed(schema),
                 offset: 0,
             }],
             visible: 1,
@@ -620,7 +1033,7 @@ impl<'a> Scope<'a> {
     }
 
     /// Adds a table on the right; it becomes visible. Two tables may not share a name.
-    fn push(&mut self, schema: &'a TableSchema, alias: Option<&String>) -> Result<()> {
+    fn push(&mut self, schema: Cow<'a, TableSchema>, alias: Option<&String>) -> Result<()> {
         let name = alias.cloned().unwrap_or_else(|| schema.name.clone());
         if let Some(other) = self.tables.iter().find(|t| t.name == name) {
             return Err(Error::InvalidInput(
@@ -723,26 +1136,130 @@ impl<'a> Scope<'a> {
     }
 }
 
+/// A table or view of FROM.
+struct Relation<'a> {
+    schema: Cow<'a, TableSchema>,
+    view: Option<Arc<BoundSelect>>,
+    facts: TableFacts,
+}
+
+fn relation<'a>(stmt: &'a Stmt, name: &str) -> Result<Relation<'a>> {
+    let schemas = stmt.schemas;
+    let view = match schemas.table(name) {
+        Some(_) => None,
+        None => schemas.definition(DefinitionKind::View, name),
+    };
+    let Some(definition) = view else {
+        let schema = table(schemas, name)?;
+        return Ok(Relation {
+            schema: Cow::Borrowed(schema),
+            view: None,
+            facts: facts(schemas, schema),
+        });
+    };
+    let Statement::CreateView { select, .. } = parse_definition(&definition)? else {
+        return Err(wrong_text(&definition));
+    };
+    let (schema, select) = stmt.view(&definition.name, &select)?;
+    Ok(Relation {
+        facts: TableFacts {
+            width: schema.columns.len(),
+            ..TableFacts::default()
+        },
+        schema: Cow::Owned(schema),
+        view: Some(Arc::new(select)),
+    })
+}
+
+/// The columns of a view, as if it were a table.
+pub(crate) fn relation_columns(schemas: &dyn Schemas, name: &str) -> Result<TableSchema> {
+    let stmt = Stmt::new(schemas);
+    let found = relation(&stmt, name)?;
+    Ok(found.schema.into_owned())
+}
+
+/// `select`, a query on nothing but a view, as a query on the view's own tables, so that
+/// it is planned as if the view had been written out. `None` if that is not the same: the
+/// view groups or has a LIMIT, or a subquery reads the view's row.
+fn unfolded(select: &BoundSelect) -> Option<BoundSelect> {
+    let view = select.from.view.as_deref()?;
+    let plain = |e: &BoundExpr| e.subqueries().is_empty();
+    let simple = select.from.joins.is_empty()
+        && view.grouping.is_none()
+        && view.limit.is_none()
+        && view.columns.iter().all(|c| plain(&c.expr));
+    if !simple {
+        return None;
+    }
+    let own = |e: &BoundExpr| {
+        let reads_row = e.subqueries().iter().any(|s| s.correlated);
+        (!reads_row).then(|| replaced(e, &|c| view.columns[c].expr.clone()))
+    };
+    let mut out = select.clone();
+    out.from = view.from.clone();
+    out.filter = match (&view.filter, &select.filter) {
+        (first, None) => first.clone(),
+        (None, Some(filter)) => Some(own(filter)?),
+        (Some(first), Some(filter)) => Some(BoundExpr::Binary {
+            op: BinaryOp::And,
+            left: Box::new(first.clone()),
+            right: Box::new(own(filter)?),
+        }),
+    };
+    match &mut out.grouping {
+        Some(grouping) => {
+            for key in &mut grouping.keys {
+                let BoundExpr::Column(c) = view.columns[*key].expr else {
+                    return None;
+                };
+                *key = c;
+            }
+            for aggregate in &mut grouping.aggregates {
+                if let Some(arg) = &mut aggregate.arg {
+                    *arg = own(arg)?;
+                }
+            }
+            // The rest reads group rows; but a subquery in it could read the view.
+            let rest = out.columns.iter().map(|c| &c.expr).chain(&grouping.having);
+            if !rest.chain(out.order_by.iter().map(|k| &k.expr)).all(plain) {
+                return None;
+            }
+        }
+        None => {
+            for column in &mut out.columns {
+                column.expr = own(&column.expr)?;
+            }
+            for key in &mut out.order_by {
+                key.expr = own(&key.expr)?;
+            }
+            if out.order_by.is_empty() {
+                out.order_by.clone_from(&view.order_by);
+            }
+        }
+    }
+    Some(out)
+}
+
 /// The FROM clause: its scope, and the bound tables and ON conditions.
-fn bind_from<'a>(
-    schemas: &'a dyn Schemas,
-    from: &ast::FromClause,
-    sub: Sub,
-) -> Result<(Scope<'a>, BoundFrom)> {
+fn bind_from<'a>(from: &ast::FromClause, sub: Sub<'a>) -> Result<(Scope<'a>, BoundFrom)> {
     let mut scope = Scope {
         tables: Vec::new(),
         visible: 0,
     };
     // Every table first, so that an ON naming a later table is told so (rule §4.4),
     // rather than that no such table exists.
-    let first = table(schemas, &from.table.name)?;
-    scope.push(first, from.table.alias.as_ref())?;
+    let first = relation(sub.stmt, &from.table.name)?;
+    let first_name = first.schema.name.clone();
+    scope.push(first.schema, from.table.alias.as_ref())?;
+    let mut joined = Vec::with_capacity(from.joins.len());
     for join in &from.joins {
-        scope.push(table(schemas, &join.table.name)?, join.table.alias.as_ref())?;
+        let relation = relation(sub.stmt, &join.table.name)?;
+        joined.push((relation.view, relation.facts));
+        scope.push(relation.schema, join.table.alias.as_ref())?;
     }
     let mut joins = Vec::with_capacity(from.joins.len());
-    for (k, join) in from.joins.iter().enumerate() {
-        let (schema, offset) = (scope.tables[k + 1].schema, scope.tables[k + 1].offset);
+    for (k, (join, (view, facts))) in from.joins.iter().zip(joined).enumerate() {
+        let offset = scope.tables[k + 1].offset;
         // ON sees the tables so far and this one, not those joined later.
         scope.visible = k + 2;
         let (kind, on) = match &join.kind {
@@ -770,8 +1287,9 @@ fn bind_from<'a>(
         };
         joins.push(BoundJoin {
             kind,
-            table: schema.name.clone(),
-            facts: facts(schemas, schema),
+            table: scope.tables[k + 1].schema.name.clone(),
+            view,
+            facts,
             on,
             offset,
         });
@@ -780,42 +1298,54 @@ fn bind_from<'a>(
     Ok((
         scope,
         BoundFrom {
-            table: first.name.clone(),
+            table: first_name,
+            view: first.view,
             joins,
-            facts: facts(schemas, first),
+            facts: first.facts,
         },
     ))
 }
 
-/// Whether `expr` contains a function call. Every function is an aggregate for now,
-/// so this decides whether a SELECT is grouped.
-fn has_call(expr: &ast::Expr) -> bool {
+/// Whether `expr` contains an aggregate. This decides whether a SELECT is grouped.
+fn has_aggregate(expr: &ast::Expr) -> bool {
     match expr {
-        ast::Expr::Call { .. } => true,
+        ast::Expr::Call { name, args } => {
+            AggregateFunction::named(name).is_some()
+                || match args {
+                    ast::CallArgs::Star => false,
+                    ast::CallArgs::List(args) => args.iter().any(has_aggregate),
+                }
+        }
+        ast::Expr::Cast { expr, .. } => has_aggregate(expr),
         ast::Expr::Literal(_) | ast::Expr::Column(_) => false,
-        ast::Expr::Unary { expr, .. } | ast::Expr::IsNull { expr, .. } => has_call(expr),
-        ast::Expr::Binary { left, right, .. } => has_call(left) || has_call(right),
+        ast::Expr::Unary { expr, .. } | ast::Expr::IsNull { expr, .. } => has_aggregate(expr),
+        ast::Expr::Binary { left, right, .. } => has_aggregate(left) || has_aggregate(right),
         // Aggregates inside a subquery are the subquery's own (Phase 4b part 3 §4.8).
         ast::Expr::Subquery(_) | ast::Expr::Exists(_) => false,
         ast::Expr::In { expr, set, .. } => {
-            has_call(expr)
+            has_aggregate(expr)
                 || match set {
                     InSet::Subquery(_) => false,
-                    InSet::List(values) => values.iter().any(has_call),
+                    InSet::List(values) => values.iter().any(has_aggregate),
                 }
         }
     }
 }
 
 fn bind_select(select: &ast::Select, sub: Sub) -> Result<BoundSelect> {
-    let (scope, from) = bind_from(sub.stmt.schemas, &select.from, sub)?;
+    let bound = bind_whole_select(select, sub)?;
+    Ok(unfolded(&bound).unwrap_or(bound))
+}
+
+fn bind_whole_select(select: &ast::Select, sub: Sub) -> Result<BoundSelect> {
+    let (scope, from) = bind_from(&select.from, sub)?;
     // Grouped: GROUP BY, or an aggregate in the select list or HAVING (rule §4.2).
     let grouped = !select.group_by.is_empty()
         || select.items.iter().any(|item| match item {
             SelectItem::Wildcard | SelectItem::TableWildcard(_) => false,
-            SelectItem::Expr { expr, .. } => has_call(expr),
+            SelectItem::Expr { expr, .. } => has_aggregate(expr),
         })
-        || select.having.as_ref().is_some_and(has_call);
+        || select.having.as_ref().is_some_and(has_aggregate);
     if select.having.is_some() && !grouped {
         return Err(Error::InvalidInput(
             "HAVING needs GROUP BY or an aggregate (use WHERE to filter rows)".into(),
@@ -825,7 +1355,8 @@ fn bind_select(select: &ast::Select, sub: Sub) -> Result<BoundSelect> {
 
     let mut keys = Vec::new();
     for column in &select.group_by {
-        let (i, _) = scope.resolve(column)?;
+        let (i, ty) = scope.resolve(column)?;
+        comparable(Some(ty), &format!("GROUP BY {column}"))?;
         if keys.contains(&i) {
             return Err(Error::InvalidInput(format!(
                 "column {column} is listed twice in GROUP BY"
@@ -968,7 +1499,10 @@ fn sort_key(
             }
         }
         match aliased.as_slice() {
-            [i] => return Ok(columns[*i].expr.clone()),
+            [i] => {
+                comparable(columns[*i].data_type, &format!("ORDER BY {name}"))?;
+                return Ok(columns[*i].expr.clone());
+            }
             [_, _, ..] => {
                 return Err(Error::InvalidInput(format!(
                     "ORDER BY {name} is ambiguous: more than one select-list column is \
@@ -978,7 +1512,8 @@ fn sort_key(
             [] => {}
         }
     }
-    let (i, _) = scope.resolve(column)?;
+    let (i, ty) = scope.resolve(column)?;
+    comparable(Some(ty), &format!("ORDER BY {column}"))?;
     match keys {
         None => Ok(BoundExpr::Column(i)),
         Some(keys) => match keys.iter().position(|&k| k == i) {
@@ -991,11 +1526,25 @@ fn sort_key(
     }
 }
 
+/// JSON values and VECTORs have no order, and cannot be compared.
+fn comparable(ty: Option<DataType>, place: &str) -> Result<()> {
+    let Some(t) = ty.filter(|t| !t.is_comparable()) else {
+        return Ok(());
+    };
+    let instead = match t {
+        DataType::Json => "take a value out of it with JSON_TEXT",
+        _ => "compare distances, such as L2_DISTANCE",
+    };
+    Err(Error::InvalidInput(format!(
+        "type error: values of type {t} cannot be compared ({instead}), in {place}"
+    )))
+}
+
 /// Where an expression is being bound: what it may name, and whether aggregates are
 /// allowed (Phase 4b design note §4).
 enum Ctx<'a> {
-    /// No row to read: INSERT VALUES.
-    Values,
+    /// No row to read, but a trigger's: INSERT VALUES.
+    Values { sub: Sub<'a> },
     /// One (joined) row. `clause` names the place, for the error about aggregates.
     Row {
         scope: &'a Scope<'a>,
@@ -1012,11 +1561,22 @@ enum Ctx<'a> {
     },
 }
 
-/// The statement being bound: what all its subqueries share.
+impl<'a> Ctx<'a> {
+    fn stmt(&self) -> &'a Stmt<'a> {
+        match self {
+            Ctx::Values { sub } | Ctx::Row { sub, .. } | Ctx::Group { sub, .. } => sub.stmt,
+        }
+    }
+}
+
+/// The statement being bound, or a view or function in it: what all its subqueries share.
 struct Stmt<'s> {
     schemas: &'s dyn Schemas,
-    /// The number the next subquery gets (`$1`, `$2`, ...).
-    next_id: Cell<usize>,
+    shared: Rc<Shared>,
+    /// The heights of the views and functions around this one, itself included.
+    nested: usize,
+    /// The greatest height of a function called here.
+    tallest: Cell<usize>,
     /// For each nesting depth (0: the statement itself), whether the query being
     /// bound there uses a column of a query around it.
     correlated: RefCell<Vec<bool>>,
@@ -1026,7 +1586,9 @@ impl<'s> Stmt<'s> {
     fn new(schemas: &'s dyn Schemas) -> Stmt<'s> {
         Stmt {
             schemas,
-            next_id: Cell::new(1),
+            shared: Rc::default(),
+            nested: 0,
+            tallest: Cell::new(0),
             correlated: RefCell::new(Vec::new()),
         }
     }
@@ -1073,6 +1635,15 @@ struct Sub<'a> {
 }
 
 impl<'a> Sub<'a> {
+    /// For a statement of its own.
+    fn top(stmt: &'a Stmt<'a>) -> Sub<'a> {
+        Sub {
+            stmt,
+            outer: None,
+            refused: None,
+        }
+    }
+
     fn refuse(self, place: &'static str) -> Sub<'a> {
         Sub {
             refused: Some(place),
@@ -1139,48 +1710,99 @@ pub fn bind_expression(
     let single = scope.map(Scope::single);
     let no_tables: Vec<TableSchema> = Vec::new();
     let stmt = Stmt::new(&no_tables);
+    let sub = Sub::top(&stmt).refuse("a single expression");
     let mut ctx = match &single {
-        None => Ctx::Values,
+        None => Ctx::Values { sub },
         Some(scope) => Ctx::Row {
             scope,
             clause: "this expression",
-            sub: Sub {
-                stmt: &stmt,
-                outer: None,
-                refused: Some("a single expression"),
-            },
+            sub,
         },
     };
     bind_in(expr, &mut ctx)
 }
 
-/// The aggregate a call names. Every function is an aggregate for now.
-fn aggregate_function(name: &str) -> Result<AggregateFunction> {
-    match name {
-        "count" => Ok(AggregateFunction::Count),
-        "sum" => Ok(AggregateFunction::Sum),
-        "min" => Ok(AggregateFunction::Min),
-        "max" => Ok(AggregateFunction::Max),
-        // Decision D1: an average of INTEGERs is often not a whole number.
-        "avg" => Err(Error::InvalidInput(
-            "AVG is not supported yet: RustDB has no decimal type for a fractional \
-             average (use SUM(x) and COUNT(x))"
-                .into(),
-        )),
-        _ => Err(Error::InvalidInput(format!(
-            "unknown function {}",
-            name.to_ascii_uppercase()
-        ))),
+impl AggregateFunction {
+    /// The aggregate called `name`, in lower case.
+    fn named(name: &str) -> Option<AggregateFunction> {
+        Some(match name {
+            "count" => AggregateFunction::Count,
+            "sum" => AggregateFunction::Sum,
+            "avg" => AggregateFunction::Avg,
+            "min" => AggregateFunction::Min,
+            "max" => AggregateFunction::Max,
+            _ => return None,
+        })
     }
 }
 
+/// Binds a call of a function: an aggregate, one that comes with RustDB, or one made with
+/// CREATE FUNCTION.
+#[inline(never)]
 fn bind_call(
     expr: &ast::Expr,
     name: &str,
     args: &ast::CallArgs,
     ctx: &mut Ctx,
 ) -> Result<(BoundExpr, Option<DataType>)> {
-    let function = aggregate_function(name)?;
+    if let Some(function) = AggregateFunction::named(name) {
+        return bind_aggregate(expr, function, args, ctx);
+    }
+    let args = match args {
+        ast::CallArgs::List(args) => args.as_slice(),
+        ast::CallArgs::Star => {
+            return Err(Error::InvalidInput(format!(
+                "{}(*) is not allowed: only COUNT takes *",
+                name.to_ascii_uppercase()
+            )))
+        }
+    };
+    let mut bound = Vec::with_capacity(args.len());
+    if let Some(function) = Builtin::named(name) {
+        for arg in args {
+            bound.push(bind_in(arg, ctx)?);
+        }
+        return function.bind(bound, expr);
+    }
+    let Some(function) = ctx.stmt().function(name)? else {
+        return Err(Error::InvalidInput(format!(
+            "unknown function {}",
+            name.to_ascii_uppercase()
+        )));
+    };
+    if args.len() != function.parameters.len() {
+        return Err(Error::InvalidInput(format!(
+            "function {name} has {} parameters, but {expr} gives {} arguments",
+            function.parameters.len(),
+            args.len()
+        )));
+    }
+    let mut values = Vec::with_capacity(args.len());
+    for (i, (arg, want)) in args.iter().zip(&function.parameters).enumerate() {
+        let (value, ty) = bind_in(arg, ctx)?;
+        let Some(value) = convert(value, ty, *want) else {
+            return Err(Error::InvalidInput(format!(
+                "type error: argument {} of {name} must be {want}, but {arg} is {}, in {expr}",
+                i + 1,
+                ty.map_or("NULL".into(), |t| t.to_string())
+            )));
+        };
+        values.push(value);
+    }
+    let apply = Apply {
+        name: name.into(),
+        args: values,
+        body: Arc::clone(&function.body),
+    };
+    Ok((BoundExpr::Apply(Box::new(apply)), Some(function.returns)))
+}
+
+fn bind_aggregate(
+    expr: &ast::Expr,
+    function: AggregateFunction,
+    args: &ast::CallArgs,
+    ctx: &mut Ctx,
+) -> Result<(BoundExpr, Option<DataType>)> {
     let (scope, keys, aggregates, sub) = match ctx {
         Ctx::Group {
             scope,
@@ -1188,7 +1810,7 @@ fn bind_call(
             aggregates,
             sub,
         } => (*scope, *keys, &mut **aggregates, *sub),
-        Ctx::Values => {
+        Ctx::Values { .. } => {
             return Err(Error::InvalidInput(format!(
                 "aggregates are not allowed in VALUES: {expr}"
             )))
@@ -1226,15 +1848,21 @@ fn bind_call(
     };
     let result_type = match function {
         AggregateFunction::Count => Some(DataType::Integer),
-        AggregateFunction::Sum => {
-            if let Some(t) = arg_type.filter(|t| *t != DataType::Integer) {
+        AggregateFunction::Sum | AggregateFunction::Avg => {
+            if let Some(t) = arg_type.filter(|t| !is_number(*t)) {
                 return Err(Error::InvalidInput(format!(
-                    "type error: SUM needs INTEGER, but its argument is {t}, in {expr}"
+                    "type error: {f} needs numbers, but its argument is {t}, in {expr}"
                 )));
             }
-            Some(DataType::Integer)
+            match function {
+                AggregateFunction::Sum => arg_type.or(Some(DataType::Integer)),
+                _ => Some(DataType::Real),
+            }
         }
-        AggregateFunction::Min | AggregateFunction::Max => arg_type,
+        AggregateFunction::Min | AggregateFunction::Max => {
+            comparable(arg_type, &expr.to_string())?;
+            arg_type
+        }
     };
     // The same call written twice is computed once.
     let index = match aggregates
@@ -1259,7 +1887,7 @@ fn bind_call(
 /// it is correlated.
 fn bind_subquery(select: &ast::Select, ctx: &mut Ctx) -> Result<(usize, BoundSelect, bool)> {
     let (scope, keys, sub) = match ctx {
-        Ctx::Values => {
+        Ctx::Values { .. } => {
             return Err(Error::InvalidInput(
                 "subqueries are not allowed in VALUES (INSERT ... SELECT copies rows from a \
                  query)"
@@ -1287,8 +1915,8 @@ fn bind_subquery(select: &ast::Select, ctx: &mut Ctx) -> Result<(usize, BoundSel
         refused: None,
     };
     let depth = inner.depth();
-    let id = sub.stmt.next_id.get();
-    sub.stmt.next_id.set(id + 1);
+    let id = sub.stmt.shared.subqueries.get() + 1;
+    sub.stmt.shared.subqueries.set(id);
     sub.stmt.take_correlated(depth); // A fresh mark for this subquery.
     let bound = bind_select(select, inner)?;
     Ok((id, bound, sub.stmt.take_correlated(depth)))
@@ -1304,6 +1932,10 @@ fn one_column(select: &BoundSelect, used: &str) -> Result<Option<DataType>> {
             columns.len()
         ))),
     }
+}
+
+fn is_number(t: DataType) -> bool {
+    matches!(t, DataType::Integer | DataType::Real)
 }
 
 /// Subqueries and IN, bound apart from [`bind_in`] so that its stack frame, used once
@@ -1346,36 +1978,53 @@ fn bind_set_expr(expr: &ast::Expr, ctx: &mut Ctx) -> Result<(BoundExpr, Option<D
             set,
             negated,
         } => {
-            let (x, xt) = bind_in(operand, ctx)?;
+            let mut x = bind_in(operand, ctx)?;
+            comparable(x.1, &expr.to_string())?;
             let bound = match set {
                 InSet::List(values) => {
-                    // Every value has x's type; NULL fits any (rule §4.5).
-                    let mut ty = xt;
                     let mut list = Vec::with_capacity(values.len());
                     for value in values {
-                        let (v, vt) = bind_in(value, ctx)?;
-                        match (ty, vt) {
+                        list.push(bind_in(value, ctx)?);
+                    }
+                    // One REAL makes every INTEGER a REAL.
+                    if x.1 == Some(DataType::Real)
+                        || list.iter().any(|v| v.1 == Some(DataType::Real))
+                    {
+                        std::iter::once(&mut x).chain(&mut list).for_each(widen);
+                    }
+                    // Every value has x's type; NULL fits any (rule §4.5).
+                    let mut ty = x.1;
+                    for (value, (_, vt)) in values.iter().zip(&list) {
+                        match (ty, *vt) {
                             (Some(a), Some(b)) if a != b => {
                                 return type_error(format!(
                                     "IN compares {operand} with values of one type, but \
                                      {value} is {b}, not {a}"
                                 ))
                             }
-                            (None, Some(b)) => ty = Some(b),
+                            (None, Some(b)) => {
+                                comparable(Some(b), &expr.to_string())?;
+                                ty = Some(b);
+                            }
                             _ => {}
                         }
-                        list.push(v);
                     }
                     BoundExpr::InList {
-                        expr: Box::new(x),
-                        list,
+                        expr: Box::new(x.0),
+                        list: list.into_iter().map(|v| v.0).collect(),
                         negated: *negated,
                     }
                 }
                 InSet::Subquery(select) => {
-                    let (id, select, correlated) = bind_subquery(select, ctx)?;
+                    let (id, mut select, correlated) = bind_subquery(select, ctx)?;
                     let ct = one_column(&select, "after IN")?;
-                    if let (Some(a), Some(b)) = (xt, ct) {
+                    comparable(ct, &expr.to_string())?;
+                    let column = &mut select.columns[0];
+                    let mut value = (column.expr.clone(), ct);
+                    same_number(&mut x, &mut value);
+                    let (x, xt) = x;
+                    (column.expr, column.data_type) = value;
+                    if let (Some(a), Some(b)) = (xt, column.data_type) {
                         if a != b {
                             return type_error(format!(
                                 "cannot compare {a} with {b}: {operand} is {a}, and the \
@@ -1402,6 +2051,55 @@ fn bind_set_expr(expr: &ast::Expr, ctx: &mut Ctx) -> Result<(BoundExpr, Option<D
     }
 }
 
+/// The type of `left op right`, whose sides become the same type if both are numbers.
+#[inline(never)]
+fn binary_type(
+    expr: &ast::Expr,
+    op: BinaryOp,
+    (left, l): (&ast::Expr, &mut Typed),
+    (right, r): (&ast::Expr, &mut Typed),
+) -> Result<DataType> {
+    let type_error = |what: String| {
+        Err(Error::InvalidInput(format!(
+            "type error: {what}, in {expr}"
+        )))
+    };
+    let sides = [(left, l.1), (right, r.1)];
+    match op {
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
+            for (side, t) in sides {
+                if let Some(t) = t.filter(|t| !is_number(*t)) {
+                    return type_error(format!("{} needs numbers, but {side} is {t}", op.as_str()));
+                }
+            }
+            same_number(l, r);
+            Ok(l.1.or(r.1).unwrap_or(DataType::Integer))
+        }
+        BinaryOp::And | BinaryOp::Or => {
+            for (side, t) in sides {
+                if let Some(t) = t.filter(|t| *t != DataType::Boolean) {
+                    return type_error(format!("{} needs BOOLEAN, but {side} is {t}", op.as_str()));
+                }
+            }
+            Ok(DataType::Boolean)
+        }
+        _ => {
+            same_number(l, r);
+            if let (Some(a), Some(b)) = (l.1, r.1) {
+                if a != b {
+                    return type_error(format!(
+                        "cannot compare {a} with {b} ({left} {} {right})",
+                        op.as_str()
+                    ));
+                }
+            }
+            comparable(l.1, &expr.to_string())?;
+            comparable(r.1, &expr.to_string())?;
+            Ok(DataType::Boolean)
+        }
+    }
+}
+
 fn bind_in(expr: &ast::Expr, ctx: &mut Ctx) -> Result<(BoundExpr, Option<DataType>)> {
     let type_error = |what: String| {
         Err(Error::InvalidInput(format!(
@@ -1423,11 +2121,23 @@ fn bind_in(expr: &ast::Expr, ctx: &mut Ctx) -> Result<(BoundExpr, Option<DataTyp
                 Some(DataType::Boolean),
             ),
             Literal::Null => (BoundExpr::Literal(Value::Null), None),
+            Literal::Real(r) => (
+                BoundExpr::Literal(Value::real(r.get())?),
+                Some(DataType::Real),
+            ),
         }),
         ast::Expr::Column(column) => match ctx {
-            Ctx::Values => Err(Error::InvalidInput(format!(
-                "column {column} cannot be used here: VALUES has no row to read it from"
-            ))),
+            Ctx::Values { sub } => {
+                let nothing = Scope {
+                    tables: Vec::new(),
+                    visible: 0,
+                };
+                sub.outer_column(&nothing, column)?.ok_or_else(|| {
+                    Error::InvalidInput(format!(
+                        "column {column} cannot be used here: VALUES has no row to read it from"
+                    ))
+                })
+            }
             Ctx::Row { scope, sub, .. } => {
                 if let Some(outer) = sub.outer_column(scope, column)? {
                     return Ok(outer);
@@ -1452,16 +2162,31 @@ fn bind_in(expr: &ast::Expr, ctx: &mut Ctx) -> Result<(BoundExpr, Option<DataTyp
         },
         ast::Expr::Unary { op, expr: operand } => {
             let (inner, ty) = bind_in(operand, ctx)?;
-            let (want, bound) = match op {
-                UnaryOp::Not => (DataType::Boolean, BoundExpr::Not(Box::new(inner))),
-                UnaryOp::Neg => (DataType::Integer, BoundExpr::Neg(Box::new(inner))),
-            };
-            if let Some(t) = ty.filter(|t| *t != want) {
-                let name = if *op == UnaryOp::Not { "NOT" } else { "minus" };
-                return type_error(format!("{name} needs {want}, but {operand} is {t}"));
-            }
             // `NOT NULL` and `-NULL` are still typed: they are a BOOLEAN / INTEGER NULL.
-            Ok((bound, Some(want)))
+            Ok(match (op, ty) {
+                (UnaryOp::Not, None | Some(DataType::Boolean)) => {
+                    (BoundExpr::Not(Box::new(inner)), Some(DataType::Boolean))
+                }
+                (UnaryOp::Neg, None) => (BoundExpr::Neg(Box::new(inner)), Some(DataType::Integer)),
+                (UnaryOp::Neg, Some(t)) if is_number(t) => {
+                    (BoundExpr::Neg(Box::new(inner)), Some(t))
+                }
+                (UnaryOp::Not, Some(t)) => {
+                    return type_error(format!("NOT needs BOOLEAN, but {operand} is {t}"))
+                }
+                (UnaryOp::Neg, Some(t)) => {
+                    return type_error(format!("minus needs a number, but {operand} is {t}"))
+                }
+            })
+        }
+        ast::Expr::Cast { expr: operand, to } => {
+            let (inner, ty) = bind_in(operand, ctx)?;
+            let to = data_type(*to);
+            if let Some(from) = ty.filter(|from| !can_cast(*from, to)) {
+                return type_error(format!("a {from} cannot be CAST to {to}"));
+            }
+            let same = ty == Some(to);
+            Ok((if same { inner } else { cast(inner, to) }, Some(to)))
         }
         ast::Expr::Call { name, args } => bind_call(expr, name, args, ctx),
         ast::Expr::Subquery(_) | ast::Expr::Exists(_) | ast::Expr::In { .. } => {
@@ -1481,48 +2206,14 @@ fn bind_in(expr: &ast::Expr, ctx: &mut Ctx) -> Result<(BoundExpr, Option<DataTyp
             ))
         }
         ast::Expr::Binary { op, left, right } => {
-            let (l, lt) = bind_in(left, ctx)?;
-            let (r, rt) = bind_in(right, ctx)?;
-            let result = match op {
-                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
-                    for (side, t) in [(left, lt), (right, rt)] {
-                        if let Some(t) = t.filter(|t| *t != DataType::Integer) {
-                            return type_error(format!(
-                                "{} needs INTEGER, but {side} is {t}",
-                                op.as_str()
-                            ));
-                        }
-                    }
-                    DataType::Integer
-                }
-                BinaryOp::And | BinaryOp::Or => {
-                    for (side, t) in [(left, lt), (right, rt)] {
-                        if let Some(t) = t.filter(|t| *t != DataType::Boolean) {
-                            return type_error(format!(
-                                "{} needs BOOLEAN, but {side} is {t}",
-                                op.as_str()
-                            ));
-                        }
-                    }
-                    DataType::Boolean
-                }
-                _ => {
-                    if let (Some(a), Some(b)) = (lt, rt) {
-                        if a != b {
-                            return type_error(format!(
-                                "cannot compare {a} with {b} ({left} {} {right})",
-                                op.as_str()
-                            ));
-                        }
-                    }
-                    DataType::Boolean
-                }
-            };
+            let mut l = bind_in(left, ctx)?;
+            let mut r = bind_in(right, ctx)?;
+            let result = binary_type(expr, *op, (left, &mut l), (right, &mut r))?;
             Ok((
                 BoundExpr::Binary {
                     op: *op,
-                    left: Box::new(l),
-                    right: Box::new(r),
+                    left: Box::new(l.0),
+                    right: Box::new(r.0),
                 },
                 Some(result),
             ))
@@ -1691,12 +2382,12 @@ mod tests {
             ("SELECT age FROM users GROUP BY age, age", "column age is listed twice in GROUP BY"),
             ("SELECT age FROM users GROUP BY nope", "table users has no column named nope"),
             // Rule 6: functions, arguments and types.
-            ("SELECT SUM(name) FROM users", "type error: SUM needs INTEGER, but its argument is TEXT, in SUM(name)"),
+            ("SELECT SUM(name) FROM users", "type error: SUM needs numbers, but its argument is TEXT, in SUM(name)"),
             ("SELECT SUM(*) FROM users", "SUM(*) is not allowed: only COUNT takes *"),
             ("SELECT COUNT(age, id) FROM users", "COUNT takes one argument, but COUNT(age, id) gives 2"),
             ("SELECT MIN() FROM users", "MIN takes one argument, but MIN() gives 0"),
-            ("SELECT AVG(age) FROM users", "AVG is not supported yet"),
-            ("SELECT LOWER(name) FROM users", "unknown function LOWER"),
+            ("SELECT AVG(name) FROM users", "AVG needs numbers"),
+            ("SELECT LOWER(age) FROM users", "argument 1 of LOWER must be TEXT"),
             ("SELECT age FROM users WHERE f(age)", "unknown function F"),
             ("SELECT MAX(age) > 'a' FROM users", "cannot compare INTEGER with TEXT"),
             ("SELECT COUNT(nope) FROM users", "table users has no column named nope"),
@@ -1856,12 +2547,12 @@ mod tests {
         // Errors, and what they say.
         assert_eq!(
             type_err("name + 1"),
-            "invalid input: type error: + needs INTEGER, but name is TEXT, in name + 1"
+            "invalid input: type error: + needs numbers, but name is TEXT, in name + 1"
         );
         type_err("1 - TRUE");
         type_err("age * 'x'");
         type_err("age / active");
-        assert!(type_err("-name").contains("minus needs INTEGER, but name is TEXT"));
+        assert!(type_err("-name").contains("minus needs a number, but name is TEXT"));
         assert!(type_err("NOT age").contains("NOT needs BOOLEAN, but age is INTEGER"));
         assert!(type_err("age AND active").contains("AND needs BOOLEAN, but age is INTEGER"));
         type_err("active OR 'x'");
@@ -1931,7 +2622,7 @@ mod tests {
             .contains("column users.active is BOOLEAN, but 1 is INTEGER"));
         assert!(
             invalid("INSERT INTO users (id, name) VALUES (1 + 'x', 'a')")
-                .contains("+ needs INTEGER")
+                .contains("+ needs numbers")
         );
         assert!(invalid("INSERT INTO users (id, name) VALUES (age, 'a')")
             .contains("column age cannot be used here: VALUES has no row"));

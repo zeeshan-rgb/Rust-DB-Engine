@@ -222,8 +222,7 @@ fn the_dot_token() {
         parse_expression("c . name").unwrap(),
         parse_expression("c.name").unwrap()
     );
-    // There is no fractional number type.
-    assert!(error("SELECT 1.5 FROM t").contains("1:8: numbers with a fraction are not supported"));
+    assert!(error("SELECT 1.x FROM t").contains("1:10: a digit must follow the '.'"));
 }
 
 #[test]

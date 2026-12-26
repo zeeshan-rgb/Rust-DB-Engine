@@ -12,6 +12,8 @@ use rustdb_storage::{wal_path, FileSystem, OsFs};
 use crate::backup::with_ending;
 use crate::catalog::{primary_key_index_name, IndexInfo, TableInfo};
 use crate::database::{Database, DEFAULT_CACHE_PAGES};
+use crate::definitions::DefinitionKind;
+use crate::index::IndexKind;
 use crate::users::{Rights, User};
 
 /// Rows copied in one transaction.
@@ -74,6 +76,7 @@ impl Database {
         for table in &tables {
             self.copy_table(table, &mut new)?;
         }
+        self.copy_definitions(&tables, &mut new)?;
         self.copy_users(&tables, &mut new)?;
         for table in &tables {
             if self.catalog.statistics(table.schema.id).is_some() {
@@ -124,8 +127,29 @@ impl Database {
                 index.name
             };
             new.atomic(|new| {
-                new.add_index(name, &info, index.columns, index.unique, index.primary)
+                let kind = IndexKind {
+                    unique: index.unique,
+                    primary: index.primary,
+                    fulltext: index.fulltext,
+                };
+                new.add_index(name, &info, index.columns, kind)
             })?;
+        }
+        Ok(())
+    }
+
+    fn copy_definitions(&self, tables: &[TableInfo], new: &mut Database) -> Result<()> {
+        for kind in [
+            DefinitionKind::View,
+            DefinitionKind::Trigger,
+            DefinitionKind::Function,
+        ] {
+            // Their new ids keep the order, which a dump goes by.
+            for d in self.definitions().in_order(kind) {
+                let table = tables.iter().find(|t| t.schema.id == d.table);
+                let table = table.map(|t| t.schema.name.as_str());
+                new.create_definition(kind, &d.name, table, &d.sql)?;
+            }
         }
         Ok(())
     }
@@ -135,10 +159,13 @@ impl Database {
         users.sort_by_key(|user| !user.admin); // The first one must be an administrator.
         for user in users {
             new.create_user(&user.name, &user.password_hash, user.admin)?;
-            for table in tables {
-                let rights = self.rights(user.id, table.schema.id);
+            let views = self.definitions().of_kind(DefinitionKind::View);
+            let views = views.map(|v| (v.id, &v.name));
+            let tables = tables.iter().map(|t| (t.schema.id, &t.schema.name));
+            for (id, name) in tables.chain(views) {
+                let rights = self.rights(user.id, id);
                 if rights != Rights::NONE {
-                    new.grant(rights, &table.schema.name, &user.name)?;
+                    new.grant(rights, name, &user.name)?;
                 }
             }
         }

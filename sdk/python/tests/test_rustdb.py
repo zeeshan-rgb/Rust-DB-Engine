@@ -75,6 +75,21 @@ class Plain(Served):
             got = db.execute("SELECT n FROM big ORDER BY n").fetchall()
             self.assertEqual(got, [(n,) for n in range(many)])
 
+    def test_real_json_and_vector(self):
+        with self.connect() as db:
+            db.execute("CREATE TABLE v (r REAL, j JSON, v VECTOR(2))")
+            fact = {"a": [1, 2.5, None, True], "é": "ü"}
+            db.execute("INSERT INTO v VALUES (?, ?, ?)", (0.1, fact, [1, -0.5]))
+            self.assertEqual(db.execute("SELECT * FROM v").fetchall(), [(0.1, fact, [1.0, -0.5])])
+            row = db.execute("SELECT L2_DISTANCE(v, ?) FROM v WHERE r = ?", ([1, 2.5], 0.1))
+            self.assertEqual(row.fetchone(), (3.0,))
+            for wrong in (float("nan"), float("inf"), {"a": {1, 2}}, [float("nan")]):
+                with self.assertRaises(rustdb.DataError):
+                    db.execute("INSERT INTO v (j) VALUES (?)", (wrong,))
+            db.rollback()
+            with self.assertRaises(rustdb.ProgrammingError):
+                db.execute("INSERT INTO v (v) VALUES (?)", ([1, 2, 3],))
+
     def test_transactions(self):
         db, other = self.connect(), self.connect(autocommit=True)
         count = lambda: other.execute("SELECT COUNT(*) FROM t").fetchone()[0]

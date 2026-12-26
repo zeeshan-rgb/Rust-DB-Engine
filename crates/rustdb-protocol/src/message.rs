@@ -11,7 +11,7 @@ use rustdb_common::{Error, Result};
 pub const MAGIC: &[u8; 6] = b"RUSTDB";
 
 /// Goes up with every change that an older client or server would not understand.
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// What a [`Message::Describe`] asks for.
 #[derive(Clone, Debug, PartialEq)]
@@ -146,6 +146,9 @@ const INTEGER: u8 = 1;
 const TEXT_VALUE: u8 = 2;
 const FALSE: u8 = 3;
 const TRUE: u8 = 4;
+const REAL: u8 = 5;
+const JSON: u8 = 6;
+const VECTOR: u8 = 7;
 
 fn put_text(out: &mut Vec<u8>, text: &str) {
     out.extend((text.len() as u32).to_le_bytes());
@@ -165,6 +168,19 @@ fn put_value(out: &mut Vec<u8>, value: &Value) {
         }
         Value::Boolean(false) => out.push(FALSE),
         Value::Boolean(true) => out.push(TRUE),
+        Value::Real(r) => {
+            out.push(REAL);
+            out.extend(r.to_le_bytes());
+        }
+        Value::Json(t) => {
+            out.push(JSON);
+            put_text(out, t);
+        }
+        Value::Vector(v) => {
+            out.push(VECTOR);
+            out.extend((v.len() as u32).to_le_bytes());
+            v.iter().for_each(|n| out.extend(n.to_le_bytes()));
+        }
     }
 }
 
@@ -425,6 +441,22 @@ impl<'a> Reader<'a> {
             TEXT_VALUE => Value::Text(self.text()?),
             FALSE => Value::Boolean(false),
             TRUE => Value::Boolean(true),
+            REAL => Value::real(f64::from_le_bytes(self.array()?))
+                .map_err(|_| malformed("a REAL is not a finite number"))?,
+            JSON => Value::json(&self.text()?).map_err(|_| malformed("a JSON text is wrong"))?,
+            VECTOR => {
+                let len = self.u32()? as usize;
+                let bytes = self.take(len.checked_mul(4).ok_or_else(|| malformed("too long"))?)?;
+                Value::vector(
+                    bytes
+                        .as_chunks()
+                        .0
+                        .iter()
+                        .map(|b| f32::from_le_bytes(*b))
+                        .collect(),
+                )
+                .map_err(|_| malformed("a VECTOR is wrong"))?
+            }
             other => return Err(malformed(&format!("unknown type of value {other}"))),
         })
     }
@@ -460,6 +492,8 @@ mod tests {
                 vec![Value::Integer(i64::MIN), Value::Null],
                 vec![Value::Boolean(true), Value::Boolean(false)],
                 vec![Value::Text("a\0b\n".into()), Value::Text(String::new())],
+                vec![Value::Real(-0.1), Value::Json("{\"a\":[1.5]}".into())],
+                vec![Value::Vector(vec![1.5, -0.1]), Value::Real(f64::MIN)],
             ]),
             Message::EndOfRows,
             Message::Affected(u64::MAX),
@@ -523,10 +557,15 @@ mod tests {
                     b[i] = next() as u8;
                 }
             }
-            // What decodes also encodes to the same bytes: nothing is read two ways.
+            // What decodes also encodes to the same bytes: nothing is read two ways. Only
+            // JSON and -0.0 are written in other ways than their own; once read they are not.
             if let Ok(m) = Message::decode(&b) {
-                if !matches!(m, Message::Hello { version, .. } if version != PROTOCOL_VERSION) {
-                    assert_eq!(bytes(&m), b);
+                let other =
+                    matches!(m, Message::Hello { version, .. } if version != PROTOCOL_VERSION);
+                if !other && bytes(&m) != b {
+                    let text = format!("{m:?}");
+                    assert!(text.contains("Json(") || text.contains("Real("), "{text}");
+                    assert_eq!(Message::decode(&bytes(&m)).unwrap(), m);
                 }
             }
         }

@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::ast::Literal;
+use crate::ast::{Literal, Real};
 
 /// A position in the SQL text: line and column, both counted from 1. Columns count
 /// characters, not bytes.
@@ -170,6 +170,8 @@ pub enum TokenKind {
     /// Digits only; the sign is a separate `Minus` token. Up to `u64::MAX`, so that
     /// `-9223372036854775808` can be parsed.
     Integer(u64),
+    /// A number with a fraction or an exponent (Phase 13).
+    Real(Real),
     /// A string literal, with `''` already turned into `'`.
     String(String),
     Eq,
@@ -202,6 +204,7 @@ impl fmt::Display for TokenKind {
             // Not its content: values may be private.
             TokenKind::Value(_) => f.write_str("a value given for '?'"),
             TokenKind::Integer(n) => write!(f, "number {n}"),
+            TokenKind::Real(r) => write!(f, "number {r}"),
             TokenKind::String(s) => write!(f, "string '{}'", s.replace('\'', "''")),
             TokenKind::Eq => f.write_str("'='"),
             TokenKind::NotEq => f.write_str("'<>'"),

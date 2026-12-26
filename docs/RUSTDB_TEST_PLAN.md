@@ -32,3 +32,8 @@
 | 6 | No committed transaction lost across simulated crashes. |
 | 7 | Concurrent transactions don't corrupt data; rollback restores state. |
 | 8 | Optimized plans give the same results as unoptimized ones. |
+| 9 | Many clients at once lose nothing, also when they vanish or the server is killed. |
+| 10 | Every statement needs exactly its rights; passwords and data never travel in the open. |
+| 11 | A backup made while clients write restores to one commit; `dump` makes the same database. |
+| 12 | Every way in gives the same results; values are never read as SQL; other web pages are refused. |
+| 13 | Search with an index equals search without; views equal the queries they stand for, and show no more. |

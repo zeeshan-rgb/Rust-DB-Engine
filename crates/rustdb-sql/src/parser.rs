@@ -14,7 +14,7 @@
 //! unary      := - unary | primary
 //! primary    := literal | column | call | ( or ) | ( select ) | EXISTS ( select )
 //! column     := name [. name]
-//! call       := name ( * ) | name ( [or (, or)*] )
+//! call       := name ( * ) | name ( [or (, or)*] ) | CAST ( or AS type )
 //! ```
 //!
 //! Subqueries (Phase 4b part 3) are whole SELECTs in brackets. Their brackets count
@@ -63,6 +63,18 @@
 //! show         := SHOW USERS | SHOW GRANTS
 //! ```
 //!
+//! Views, triggers, functions and full-text indexes (Phase 13):
+//!
+//! ```text
+//! fulltext  := CREATE FULLTEXT INDEX name ON name ( name )
+//! view      := CREATE VIEW name AS select
+//! trigger   := CREATE TRIGGER name AFTER (INSERT | UPDATE | DELETE) ON name [WHEN or]
+//!              DO (insert | update | delete | RAISE text)
+//! function  := CREATE FUNCTION name ( [name type (, name type)*] ) RETURNS type AS or
+//! drop      := DROP (VIEW | TRIGGER | FUNCTION) name
+//! show      := SHOW VIEWS | SHOW TRIGGERS | SHOW FUNCTIONS
+//! ```
+//!
 //! `UNIQUE`, `INDEX`, `REINDEX`, `ANALYZE`, `EXPLAIN`, the transaction words and those for
 //! users are not reserved
 //! words: like type names, they are recognised only where they stand above, so tables
@@ -74,9 +86,9 @@
 use rustdb_common::{Error, Result};
 
 use crate::ast::{
-    BinaryOp, CallArgs, ColumnDef, ColumnRef, Expr, FromClause, InSet, InsertSource, Join,
-    JoinKind, Literal, OrderBy, Password, Right, Select, SelectItem, Statement, TableRef, TypeName,
-    UnaryOp,
+    BinaryOp, CallArgs, ColumnDef, ColumnRef, Defined, Expr, FromClause, Function, InSet,
+    InsertSource, Join, JoinKind, Literal, OrderBy, Password, Real, Right, Select, SelectItem,
+    Statement, TableRef, Trigger, TriggerAction, TriggerEvent, TypeName, UnaryOp,
 };
 use crate::lexer::tokenize;
 use crate::token::{Keyword, Pos, Token, TokenKind};
@@ -361,13 +373,25 @@ impl Parser {
                     }));
                 }
             }
+            for (word, what) in [
+                ("views", Defined::View),
+                ("triggers", Defined::Trigger),
+                ("functions", Defined::Function),
+            ] {
+                if self.eat_word(word) {
+                    return Ok(Some(Statement::ShowDefinitions { what }));
+                }
+            }
             if self.eat_word("status") {
                 return Ok(Some(Statement::ShowStatus));
             }
             if self.eat_word("sessions") {
                 return Ok(Some(Statement::ShowSessions));
             }
-            return Err(self.unexpected("USERS, GRANTS, STATUS or SESSIONS"));
+            return Err(self.unexpected(
+                "TABLES, COLUMNS, INDEXES, VIEWS, TRIGGERS, FUNCTIONS, USERS, GRANTS, STATUS \
+                 or SESSIONS",
+            ));
         }
         if self.eat_word("backup") {
             if !self.eat_word("to") {
@@ -476,8 +500,29 @@ impl Parser {
         if self.eat_word("index") {
             return self.create_index(false);
         }
+        if self.eat_word("fulltext") {
+            return self.create_fulltext_index();
+        }
+        if self.eat_word("view") {
+            let name = self.name("view name")?;
+            self.expect_keyword(Keyword::As)?;
+            if !self.at_keyword(Keyword::Select) {
+                return Err(self.unexpected("SELECT"));
+            }
+            let select = Box::new(self.select()?);
+            return Ok(Statement::CreateView { name, select });
+        }
+        if self.eat_word("trigger") {
+            return self.create_trigger();
+        }
+        if self.eat_word("function") {
+            return self.create_function();
+        }
         if !self.eat_keyword(Keyword::Table) {
-            return Err(self.unexpected("TABLE, INDEX, UNIQUE INDEX, USER or DATABASE"));
+            return Err(self.unexpected(
+                "TABLE, INDEX, UNIQUE INDEX, FULLTEXT INDEX, VIEW, TRIGGER, FUNCTION, USER or \
+                 DATABASE",
+            ));
         }
         let name = self.name("table name")?;
         self.expect(&TokenKind::LParen, "'('")?;
@@ -519,13 +564,20 @@ impl Parser {
         })
     }
 
-    /// `INTEGER`, `TEXT` or `BOOLEAN`, in any case. They are names to the lexer.
+    /// `INTEGER`, `TEXT`, `BOOLEAN`, `REAL`, `JSON` or `VECTOR(n)`, in any case. They are
+    /// names to the lexer.
     fn type_name(&mut self) -> Result<TypeName> {
         let data_type = match &self.peek().kind {
             TokenKind::Ident(name) => match name.as_str() {
                 "integer" => Some(TypeName::Integer),
                 "text" => Some(TypeName::Text),
                 "boolean" => Some(TypeName::Boolean),
+                "real" => Some(TypeName::Real),
+                "json" => Some(TypeName::Json),
+                "vector" => {
+                    self.advance();
+                    return self.vector_type();
+                }
                 _ => None,
             },
             _ => None,
@@ -535,8 +587,119 @@ impl Parser {
                 self.advance();
                 Ok(t)
             }
-            None => Err(self.unexpected("a type (INTEGER, TEXT or BOOLEAN)")),
+            None => {
+                Err(self.unexpected("a type (INTEGER, REAL, TEXT, BOOLEAN, JSON or VECTOR(n))"))
+            }
         }
+    }
+
+    /// After `VECTOR`: `(n)`.
+    fn vector_type(&mut self) -> Result<TypeName> {
+        self.expect(&TokenKind::LParen, "'(' (as in VECTOR(3))")?;
+        let size = match self.peek().kind {
+            TokenKind::Integer(n) => u16::try_from(n).ok().filter(|n| *n > 0),
+            _ => return Err(self.unexpected("how many numbers a VECTOR has")),
+        };
+        let Some(size) = size else {
+            return Err(Error::Syntax(format!(
+                "{}: a VECTOR cannot have this many numbers",
+                self.pos()
+            )));
+        };
+        self.advance();
+        self.expect(&TokenKind::RParen, "')'")?;
+        Ok(TypeName::Vector(size))
+    }
+
+    /// After `CREATE FULLTEXT`.
+    fn create_fulltext_index(&mut self) -> Result<Statement> {
+        if !self.eat_word("index") {
+            return Err(self.unexpected("INDEX"));
+        }
+        let name = self.name("index name")?;
+        self.expect_keyword(Keyword::On)?;
+        let table = self.name("table name")?;
+        self.expect(&TokenKind::LParen, "'('")?;
+        let column = self.name("column name")?;
+        self.expect(&TokenKind::RParen, "')' (a FULLTEXT index has one column)")?;
+        Ok(Statement::CreateFulltextIndex {
+            name,
+            table,
+            column,
+        })
+    }
+
+    /// After `CREATE TRIGGER`.
+    fn create_trigger(&mut self) -> Result<Statement> {
+        let name = self.name("trigger name")?;
+        if !self.eat_word("after") {
+            return Err(self.unexpected("AFTER"));
+        }
+        let event = if self.eat_keyword(Keyword::Insert) {
+            TriggerEvent::Insert
+        } else if self.eat_keyword(Keyword::Update) {
+            TriggerEvent::Update
+        } else if self.eat_keyword(Keyword::Delete) {
+            TriggerEvent::Delete
+        } else {
+            return Err(self.unexpected("INSERT, UPDATE or DELETE"));
+        };
+        self.expect_keyword(Keyword::On)?;
+        let table = self.name("table name")?;
+        let when = match self.eat_word("when") {
+            true => Some(self.expr()?),
+            false => None,
+        };
+        if !self.eat_word("do") {
+            return Err(self.unexpected(if when.is_some() { "DO" } else { "WHEN or DO" }));
+        }
+        let action = if self.eat_word("raise") {
+            let TokenKind::String(text) = &self.peek().kind else {
+                return Err(self.unexpected("a message in quotes"));
+            };
+            let text = text.clone();
+            self.advance();
+            TriggerAction::Raise(text)
+        } else {
+            let statement = match self.peek().kind {
+                TokenKind::Keyword(Keyword::Insert) => self.insert()?,
+                TokenKind::Keyword(Keyword::Update) => self.update()?,
+                TokenKind::Keyword(Keyword::Delete) => self.delete()?,
+                _ => return Err(self.unexpected("INSERT, UPDATE, DELETE or RAISE")),
+            };
+            TriggerAction::Statement(Box::new(statement))
+        };
+        Ok(Statement::CreateTrigger(Trigger {
+            name,
+            event,
+            table,
+            when,
+            action,
+        }))
+    }
+
+    /// After `CREATE FUNCTION`.
+    fn create_function(&mut self) -> Result<Statement> {
+        let name = self.name("function name")?;
+        self.expect(&TokenKind::LParen, "'('")?;
+        let mut parameters = Vec::new();
+        if !self.at(&TokenKind::RParen) {
+            parameters =
+                self.comma_list(|p| Ok((p.name("the name of a parameter")?, p.type_name()?)))?;
+        }
+        self.expect(&TokenKind::RParen, "',' or ')'")?;
+        if !self.eat_word("returns") {
+            return Err(self.unexpected("RETURNS"));
+        }
+        let returns = self.type_name()?;
+        self.expect_keyword(Keyword::As)?;
+        let body = self.expr()?;
+        Ok(Statement::CreateFunction(Function {
+            name,
+            parameters,
+            returns,
+            body,
+        }))
     }
 
     /// After `CREATE [UNIQUE] INDEX`.
@@ -565,8 +728,18 @@ impl Parser {
             let name = self.name("user name")?;
             return Ok(Statement::DropUser { name });
         }
+        for (word, what) in [
+            ("view", Defined::View),
+            ("trigger", Defined::Trigger),
+            ("function", Defined::Function),
+        ] {
+            if self.eat_word(word) {
+                let name = self.name(&format!("{word} name"))?;
+                return Ok(Statement::DropDefinition { what, name });
+            }
+        }
         if !self.eat_keyword(Keyword::Table) {
-            return Err(self.unexpected("TABLE, INDEX or USER"));
+            return Err(self.unexpected("TABLE, INDEX, VIEW, TRIGGER, FUNCTION or USER"));
         }
         let name = self.name("table name")?;
         Ok(Statement::DropTable { name })
@@ -1091,6 +1264,11 @@ impl Parser {
                 ))),
             };
         }
+        if let TokenKind::Real(r) = self.peek().kind {
+            self.advance();
+            let negative = Real::new(-r.get()).expect("as finite as before");
+            return Ok(Node::leaf(Expr::Literal(Literal::Real(negative))));
+        }
         self.enter_unary(pos)?;
         let operand = self.unary()?;
         self.unary_nesting -= 1;
@@ -1109,6 +1287,7 @@ impl Parser {
                     )))
                 }
             },
+            TokenKind::Real(r) => Expr::Literal(Literal::Real(r)),
             TokenKind::Value(value) => Expr::Literal(value),
             TokenKind::String(s) => Expr::Literal(Literal::Text(s)),
             TokenKind::Keyword(Keyword::True) => Expr::Literal(Literal::Boolean(true)),
@@ -1188,6 +1367,15 @@ impl Parser {
         self.advance(); // name
         self.advance(); // (
         self.enter_bracket(pos)?;
+        if name == "cast" {
+            let inner = self.or()?;
+            self.expect_keyword(Keyword::As)?;
+            let to = self.type_name()?;
+            self.brackets -= 1;
+            self.expect(&TokenKind::RParen, "')'")?;
+            let expr = Box::new(inner.expr);
+            return node(pos, 1 + inner.depth, Expr::Cast { expr, to });
+        }
         let (args, depth) = if self.eat(&TokenKind::Star) {
             if !self.at(&TokenKind::RParen) {
                 return Err(self.unexpected("')' (* stands alone, as in COUNT(*))"));
@@ -1237,7 +1425,9 @@ impl Node {
 fn expr_depth(expr: &Expr) -> usize {
     match expr {
         Expr::Literal(_) | Expr::Column(_) => 1,
-        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } => 1 + expr_depth(expr),
+        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
+            1 + expr_depth(expr)
+        }
         Expr::Binary { left, right, .. } => 1 + expr_depth(left).max(expr_depth(right)),
         Expr::Call { args, .. } => match args {
             CallArgs::Star => 1,
@@ -1465,8 +1655,7 @@ mod tests {
             error("CREATE TABLE t (a INTEGER").contains("expected ',' or ')', found end of input")
         );
         assert!(error("CREATE TABLE select (a INTEGER)").contains("SELECT is a reserved word"));
-        assert!(error("CREATE VIEW v")
-            .contains("expected TABLE, INDEX, UNIQUE INDEX, USER or DATABASE"));
+        assert!(error("CREATE THING v").contains("FULLTEXT INDEX, VIEW, TRIGGER, FUNCTION, USER"));
     }
 
     #[test]
@@ -1868,9 +2057,9 @@ mod tests {
             ("create index i on t", "expected '('"),
             ("create index i on t ()", "expected column name, found ')'"),
             ("create index i on t (a b)", "expected ',' or ')'"),
-            ("create view v", "expected TABLE, INDEX, UNIQUE INDEX, USER or DATABASE"),
+            ("create view v", "expected AS, found end of input"),
             ("drop index", "expected index name, found end of input"),
-            ("drop view v", "expected TABLE, INDEX or USER"),
+            ("drop thing v", "expected TABLE, INDEX, VIEW, TRIGGER, FUNCTION or USER"),
             ("reindex", "expected table name"),
             ("reindex select", "SELECT is a reserved word"),
             ("explain", "expected a statement"),

@@ -121,7 +121,7 @@ $("leave").addEventListener("click", async () => {
 // ----- tables
 
 async function loadTables() {
-  const answer = await query("SHOW TABLES");
+  const answer = await query("SHOW TABLES; SHOW VIEWS");
   if (await ended(answer)) return;
   showTransaction(answer);
   const list = $("tables");
@@ -129,15 +129,15 @@ async function loadTables() {
     list.replaceChildren(element("li", "error", answer.error.message));
     return;
   }
-  const names = answer.results[0].rows.map((row) => row[0]);
-  if (names.length === 0) {
+  const [tables, views] = answer.results.map((result) => result.rows.map((row) => row[0]));
+  if (tables.length + views.length === 0) {
     list.replaceChildren(element("li", "empty", "No tables yet. Make one with CREATE TABLE."));
     return;
   }
-  list.replaceChildren(...names.map(tableItem));
+  list.replaceChildren(...tables.map((name) => tableItem(name)), ...views.map((name) => tableItem(name, true)));
 }
 
-function tableItem(name) {
+function tableItem(name, isView) {
   const open = button("+", async () => {
     const shown = open.getAttribute("aria-expanded") === "true";
     if (shown) item.lastChild.remove();
@@ -163,6 +163,7 @@ function tableItem(name) {
   show.className = "name";
   show.title = "Show the first rows";
   const item = element("li", "", element("div", "table", open, show));
+  if (isView) item.firstChild.append(element("span", "kind", "view"));
   return item;
 }
 

@@ -10,6 +10,8 @@
 //!   gives NULL.
 //! - **AND / OR stop early, left to right:** `FALSE AND x` is FALSE and `TRUE OR x` is
 //!   TRUE without evaluating `x`. So `b <> 0 AND a / b > 1` never divides by zero.
+//! - **REAL** (Phase 13): 64-bit floating point. A result that is infinite or not a number
+//!   is an error. An INTEGER next to a REAL was converted by the binder.
 //! - **INTEGER:** 64-bit; overflow is an error, never a silent wrap. `/` truncates
 //!   toward zero; division by zero is an error.
 //! - **TEXT** compares byte by byte (case-sensitive); **BOOLEAN**: FALSE < TRUE.
@@ -25,13 +27,15 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
-use rustdb_catalog::{Database, Row, Value};
+use rustdb_catalog::{DataType, Database, Row, Value};
 use rustdb_common::{Error, Result};
 use rustdb_sql::BinaryOp;
 
 use crate::binder::BoundSelect;
-use crate::executor::SubqueryState;
+use crate::executor::{SubqueryState, Triggers};
+use crate::functions::{self, Builtin};
 use crate::planner::{Actuals, Optimizer};
 
 /// An expression whose names are resolved and whose types are checked.
@@ -67,6 +71,28 @@ pub enum BoundExpr {
     },
     /// A subquery, used as a value, with EXISTS or with IN.
     Subquery(Box<BoundSubquery>),
+    /// A conversion: written as CAST, or put in by the binder.
+    Cast {
+        expr: Box<BoundExpr>,
+        to: DataType,
+    },
+    /// A function that comes with RustDB.
+    Call {
+        function: Builtin,
+        args: Vec<BoundExpr>,
+    },
+    /// A function made with CREATE FUNCTION.
+    Apply(Box<Apply>),
+}
+
+/// A call of a function made with CREATE FUNCTION: each argument is worked out once, and
+/// the body reads them as its row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Apply {
+    pub name: String,
+    pub args: Vec<BoundExpr>,
+    /// Shared by all calls in a statement.
+    pub body: Arc<BoundExpr>,
 }
 
 /// A subquery and how its result is used (Phase 4b part 3 design note §5, §6).
@@ -104,8 +130,16 @@ impl BoundExpr {
     fn collect_subqueries<'e>(&'e self, out: &mut Vec<&'e BoundSubquery>) {
         match self {
             BoundExpr::Literal(_) | BoundExpr::Column(_) | BoundExpr::Outer { .. } => {}
-            BoundExpr::Not(e) | BoundExpr::Neg(e) | BoundExpr::IsNull { expr: e, .. } => {
-                e.collect_subqueries(out)
+            BoundExpr::Not(e)
+            | BoundExpr::Neg(e)
+            | BoundExpr::IsNull { expr: e, .. }
+            | BoundExpr::Cast { expr: e, .. } => e.collect_subqueries(out),
+            // A function's body holds none.
+            BoundExpr::Call { args, .. } => {
+                args.iter().for_each(|e| e.collect_subqueries(out));
+            }
+            BoundExpr::Apply(apply) => {
+                apply.args.iter().for_each(|e| e.collect_subqueries(out));
             }
             BoundExpr::Binary { left, right, .. } => {
                 left.collect_subqueries(out);
@@ -151,6 +185,10 @@ pub struct Env<'a> {
     pub(crate) meter: Option<Rc<RefCell<Actuals>>>,
     /// How many bytes of rows the statement may still keep in memory.
     pub memory: Option<usize>,
+    /// How many triggers are running, each because of the one before.
+    pub(crate) trigger_depth: usize,
+    /// The triggers looked up so far.
+    pub(crate) triggers: Triggers,
 }
 
 impl<'a> Env<'a> {
@@ -158,12 +196,7 @@ impl<'a> Env<'a> {
     pub fn new(db: &'a mut Database) -> Env<'a> {
         Env {
             db: Some(db),
-            outer: Vec::new(),
-            subqueries: HashMap::new(),
-            runs: HashMap::new(),
-            optimizer: Optimizer::Auto,
-            meter: None,
-            memory: None,
+            ..Env::detached()
         }
     }
 
@@ -177,6 +210,8 @@ impl<'a> Env<'a> {
             optimizer: Optimizer::Auto,
             meter: None,
             memory: None,
+            trigger_depth: 0,
+            triggers: Triggers::new(),
         }
     }
 
@@ -187,7 +222,8 @@ impl<'a> Env<'a> {
             return Ok(0);
         };
         let texts = row.iter().map(|v| match v {
-            Value::Text(t) => t.len(),
+            Value::Text(t) | Value::Json(t) => t.len(),
+            Value::Vector(v) => std::mem::size_of_val(v.as_slice()),
             _ => 0,
         });
         let size = std::mem::size_of::<Row>() + std::mem::size_of_val(row) + texts.sum::<usize>();
@@ -255,6 +291,7 @@ impl BoundExpr {
                     .checked_neg()
                     .map(Value::Integer)
                     .ok_or_else(|| overflow(format!("-({n})"))),
+                Value::Real(r) => Value::real(-r),
                 other => Err(internal(format!("minus applied to {other}"))),
             },
             BoundExpr::IsNull { expr, negated } => {
@@ -272,7 +309,23 @@ impl BoundExpr {
             } => in_list(expr, list, *negated, row, env),
             BoundExpr::Outer { level, column } => env.outer_value(*level, *column),
             BoundExpr::Subquery(sub) => crate::executor::subquery(sub, row, env),
+            BoundExpr::Cast { expr, to } => functions::cast_value(expr.eval(row, env)?, *to),
+            BoundExpr::Call { function, args } => functions::call(*function, args, row, env),
+            BoundExpr::Apply(apply) => apply.eval(row, env),
         }
+    }
+}
+
+impl Apply {
+    #[inline(never)]
+    fn eval(&self, row: &[Value], env: &mut Env) -> Result<Value> {
+        // Functions that call functions can take long for a single row.
+        if let Some(db) = &mut env.db {
+            db.check_stop()?;
+        }
+        let args = self.args.iter().map(|e| e.eval(row, env));
+        let args = args.collect::<Result<Row>>()?;
+        self.body.eval(&args, env)
     }
 }
 
@@ -366,6 +419,9 @@ impl std::fmt::Display for BoundExpr {
             // `outer #0`: column 0 of the row around; `outer(2) #0`: two levels out.
             BoundExpr::Outer { level: 1, column } => write!(f, "outer #{column}"),
             BoundExpr::Outer { level, column } => write!(f, "outer({level}) #{column}"),
+            BoundExpr::Cast { expr, to } => write!(f, "CAST({expr} AS {to})"),
+            BoundExpr::Call { function, args } => write_call(f, function.as_str(), args),
+            BoundExpr::Apply(apply) => write_call(f, &apply.name, &apply.args),
             BoundExpr::Subquery(sub) => match &sub.kind {
                 SubqueryKind::Scalar => write!(f, "${}", sub.id),
                 SubqueryKind::Exists => write!(f, "(EXISTS ${})", sub.id),
@@ -376,6 +432,15 @@ impl std::fmt::Display for BoundExpr {
             },
         }
     }
+}
+
+fn write_call(f: &mut std::fmt::Formatter<'_>, name: &str, args: &[BoundExpr]) -> std::fmt::Result {
+    write!(f, "{name}(")?;
+    for (i, e) in args.iter().enumerate() {
+        let sep = if i == 0 { "" } else { ", " };
+        write!(f, "{sep}{e}")?;
+    }
+    f.write_str(")")
 }
 
 /// A BOOLEAN or NULL value as `Some(bool)` / `None`.
@@ -422,6 +487,24 @@ fn or(left: &BoundExpr, right: &BoundExpr, row: &[Value], env: &mut Env) -> Resu
 fn apply(op: BinaryOp, l: Value, r: Value) -> Result<Value> {
     if l.is_null() || r.is_null() {
         return Ok(Value::Null);
+    }
+    if let (Value::Real(a), Value::Real(b)) = (&l, &r) {
+        let (a, b) = (*a, *b);
+        let result = match op {
+            BinaryOp::Add => Some(a + b),
+            BinaryOp::Sub => Some(a - b),
+            BinaryOp::Mul => Some(a * b),
+            BinaryOp::Div if b == 0.0 => {
+                return Err(Error::InvalidInput(format!("division by zero: {l} / 0.0")))
+            }
+            BinaryOp::Div => Some(a / b),
+            _ => None,
+        };
+        if let Some(result) = result {
+            return Value::real(result).map_err(|_| {
+                Error::InvalidInput(format!("REAL overflow: {l} {} {r}", op.as_str()))
+            });
+        }
     }
     let ints = |l: &Value, r: &Value| match (l, r) {
         (Value::Integer(a), Value::Integer(b)) => Ok((*a, *b)),
@@ -476,7 +559,7 @@ fn apply(op: BinaryOp, l: Value, r: Value) -> Result<Value> {
     }
 }
 
-/// Orders two non-NULL values of the same type: integers by value, TEXT byte by byte
+/// Orders two non-NULL values of the same type: numbers by value, TEXT byte by byte
 /// (so `'B' < 'a'`, and `'z' < 'é'`), FALSE before TRUE. Used by comparisons, and by
 /// ORDER BY in step 4. Values of different types, or NULL, are an internal error: the
 /// binder never lets them meet.
@@ -485,6 +568,8 @@ pub fn compare(a: &Value, b: &Value) -> Result<Ordering> {
         (Value::Integer(x), Value::Integer(y)) => Ok(x.cmp(y)),
         (Value::Text(x), Value::Text(y)) => Ok(x.as_bytes().cmp(y.as_bytes())),
         (Value::Boolean(x), Value::Boolean(y)) => Ok(x.cmp(y)),
+        // Neither is ever NaN, nor -0.0.
+        (Value::Real(x), Value::Real(y)) => Ok(x.total_cmp(y)),
         _ => Err(internal(format!("cannot compare {a} with {b}"))),
     }
 }

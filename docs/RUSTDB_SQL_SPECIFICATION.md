@@ -12,7 +12,9 @@ Phase 5 design ([phase5/INDEX_DESIGN.md](phase5/INDEX_DESIGN.md)), decisions app
 2026-12-06; Phase 5 was approved 2026-12-22. ANALYZE, EXPLAIN ANALYZE and the choice of
 plans follow the Phase 8 design ([phase8/OPTIMIZER_DESIGN.md](phase8/OPTIMIZER_DESIGN.md)),
 decisions approved 2026-12-23. Users and rights follow the Phase 10 design
-([phase10/SECURITY_DESIGN.md](phase10/SECURITY_DESIGN.md)), approved 2026-12-26.
+([phase10/SECURITY_DESIGN.md](phase10/SECURITY_DESIGN.md)), approved 2026-12-26. Types, functions,
+search, views and triggers follow the Phase 13 design
+([phase13/ADVANCED_DESIGN.md](phase13/ADVANCED_DESIGN.md)).
 
 ## Lexical rules
 
@@ -20,13 +22,23 @@ decisions approved 2026-12-23. Users and rights follow the Phase 10 design
   An identifier is letters, digits and `_`, not starting with a digit, 1 to 63 bytes.
   Quoted identifiers are not supported yet.
 - Strings use single quotes; `''` is an escaped quote. Any UTF-8 is allowed.
-- Integer literals are decimal digits; `-9223372036854775808` is accepted.
+- Integer literals are decimal digits; `-9223372036854775808` is accepted. A literal with a
+  point or an exponent is a REAL: `1.5`, `2e-3`.
 - Statements end with `;` (optional after the last one). Comments start with `--`.
 
 ## Types
 
-`INTEGER` (64-bit signed), `TEXT` (UTF-8), `BOOLEAN` (`TRUE`, `FALSE`), and `NULL`.
-No implicit conversions: `'5' = 5` is a type error.
+`INTEGER` (64-bit signed), `TEXT` (UTF-8), `BOOLEAN` (`TRUE`, `FALSE`), and `NULL`. Since
+Phase 13 also:
+
+- `REAL`: a 64-bit floating-point number. Never NaN or infinite: too large a result is an
+  error.
+- `JSON`: a JSON value, checked when stored. Kept without blanks, names in order.
+- `VECTOR(n)`: n numbers of 32 bits, n from 1 to 1000, written as the text `'[1, 2.5]'`.
+
+Three conversions happen by themselves: INTEGER to REAL, and TEXT to JSON or VECTOR where one
+of them is needed. For all others there is `CAST`: `'5' = 5` is a type error. JSON and VECTOR
+values cannot be compared, sorted, grouped or indexed.
 
 ## Statements
 
@@ -48,8 +60,14 @@ No implicit conversions: `'5' = 5` is a type error.
     UPDATE name SET col = expr, ... [WHERE expr];
     DELETE FROM name [WHERE expr];
     CREATE [UNIQUE] INDEX name ON table (col, ...);
+    CREATE FULLTEXT INDEX name ON table (col);
     DROP INDEX name;
     REINDEX table;
+    CREATE VIEW name AS SELECT ...;
+    CREATE TRIGGER name AFTER INSERT | UPDATE | DELETE ON table [WHEN expr] DO action;
+        action: INSERT ... | UPDATE ... | DELETE ... | RAISE 'message'
+    CREATE FUNCTION name ([param type, ...]) RETURNS type AS expr;
+    DROP VIEW name;   DROP TRIGGER name;   DROP FUNCTION name;
     EXPLAIN statement;
     BEGIN [TRANSACTION];   START TRANSACTION;
     COMMIT [TRANSACTION];  END;
@@ -86,7 +104,7 @@ No implicit conversions: `'5' = 5` is a type error.
 - **UNIQUE:** a second row with the same key is refused. A key with a NULL in any of
   its columns never clashes, so many rows may have one.
 - **Key size:** a row's key in an index is at most 990 bytes encoded. A TEXT value
-  takes its length + 3 bytes (`\0` bytes count twice), INTEGER 9, BOOLEAN 2, NULL 1.
+  takes its length + 3 bytes (`\0` bytes count twice), INTEGER and REAL 9, BOOLEAN 2, NULL 1.
   A row with a longer key is refused (so a TEXT PRIMARY KEY holds at most 987 bytes).
 - INSERT and UPDATE check unique keys through the indexes.
 - **When a query can use one:** if WHERE has, joined by AND, conditions `column =
@@ -173,9 +191,9 @@ The plan text is for people, not programs, and may change.
 
 ## GROUP BY and aggregates
 
-Aggregates: `COUNT(*)`, `COUNT(x)`, `SUM(x)`, `MIN(x)`, `MAX(x)`. `SUM` needs
-INTEGER; `MIN` and `MAX` take any type and return it; `COUNT` returns INTEGER. `AVG`
-is not supported yet: RustDB has no fractional type (use `SUM(x)` and `COUNT(x)`).
+Aggregates: `COUNT(*)`, `COUNT(x)`, `SUM(x)`, `AVG(x)`, `MIN(x)`, `MAX(x)`. `SUM` takes
+INTEGER or REAL and returns the same; `AVG` takes either and returns REAL; `MIN` and `MAX`
+take any type that has an order and return it; `COUNT` returns INTEGER.
 Function names are not reserved words.
 
 - **Grouping:** GROUP BY takes column names only. Rows with equal values in them form a
@@ -192,7 +210,7 @@ Function names are not reserved words.
   grouped SELECT, ORDER BY may name a GROUP BY column or a select-list alias (which may
   stand for an aggregate).
 - **NULLs:** every aggregate except `COUNT(*)` skips NULL values. Over no values,
-  `SUM`, `MIN` and `MAX` give NULL, and `COUNT` gives 0.
+  `SUM`, `AVG`, `MIN` and `MAX` give NULL, and `COUNT` gives 0.
 - **Overflow:** a `SUM` past the INTEGER range is an error ("integer overflow in
   SUM(x)"), never a silent wrap.
 - **Order of groups:** without ORDER BY the order of result rows is unspecified, as for
@@ -277,7 +295,7 @@ Function names are not reserved words.
 ## Expressions
 
 Literals, column names (`name` or `t.name`), `= <> != < <= > >=`, `AND OR NOT`, `IS NULL`, `IS NOT NULL`,
-`[NOT] IN`, `EXISTS`, subqueries, `+ - * /` on integers, unary `-`, parentheses.
+`[NOT] IN`, `EXISTS`, subqueries, function calls, `CAST(x AS type)`, `+ - * /` on numbers, unary `-`, parentheses.
 
 Precedence, lowest first: `OR`; `AND`; `NOT`; comparisons, `IS [NOT] NULL` and `[NOT]
 IN` (not chained); `+ -`; `* /`; unary `-`.
@@ -291,8 +309,8 @@ IN` (not chained); `+ -`; `* /`; unary `-`.
   input is a syntax error, never a crash.
 
 Types are checked before a statement runs:
-- arithmetic needs INTEGER;
-- comparisons need equal types;
+- arithmetic needs INTEGER or REAL; with one REAL the result is REAL;
+- comparisons need equal types, or numbers;
 - `AND OR NOT` need BOOLEAN;
 - WHERE, HAVING and ON must be BOOLEAN;
 - `IN` needs one type on both sides;
@@ -304,7 +322,7 @@ Types are checked before a statement runs:
 - `AND` and `OR` are evaluated left to right and stop early: `FALSE AND x` and
   `TRUE OR x` do not evaluate `x`, so `b <> 0 AND a / b > 1` is safe. At the top of
   WHERE and ON the order is the one under "Choosing a plan", which is safe too.
-- Integer overflow and division by zero are errors. `/` truncates toward zero. NULL
+- Overflow and division by zero are errors. `/` between two INTEGERs truncates toward zero. NULL
   wins first: `NULL / 0` is NULL.
 - TEXT compares byte by byte (case-sensitive). FALSE < TRUE.
 
@@ -313,7 +331,7 @@ Types are checked before a statement runs:
 | Kind | When |
 |------|------|
 | Syntax | The text is not valid SQL (with line:column) |
-| Constraint | NOT NULL violated, duplicate PRIMARY KEY, duplicate key in a unique index |
+| Constraint | NOT NULL violated, duplicate PRIMARY KEY, duplicate key in a unique index, `RAISE` in a trigger |
 | InvalidInput | Unknown table or column, type error, overflow, division by zero, other misuse |
 | Corrupt | Damaged database file |
 | Denied | The user has no right to do this, or login failed (through a server only) |
@@ -430,7 +448,63 @@ STOP SESSION 12;
   API). It can stand wherever a literal can, and after LIMIT; never for a name. The number of
   values must match.
 - `SHOW TABLES`; `SHOW COLUMNS FROM table` (column, type, not_null, primary_key); `SHOW
-  INDEXES FROM table` (index, columns, unique, primary_key). Only tables the user may see.
+  INDEXES FROM table` (index, columns, unique, primary_key, fulltext). Only tables the user may see.
+
+## Functions (Phase 13)
+
+Any argument that is NULL makes the result NULL, except in `COALESCE`.
+
+| Function | Result |
+|---|---|
+| `ABS(n)`, `ROUND(n)`, `FLOOR(n)`, `CEIL(n)` | the type of n; half is rounded away from zero |
+| `ROUND(n, digits)` | REAL, with 0 to 15 digits after the point |
+| `SQRT(n)` | REAL; an error below zero |
+| `LENGTH(text)` | INTEGER: characters |
+| `LOWER(text)`, `UPPER(text)`, `TRIM(text)` | TEXT |
+| `SUBSTR(text, start [, length])` | TEXT; the first character is 1 |
+| `REPLACE(text, from, to)` | TEXT |
+| `CONCAT(x, ...)` | TEXT, from values of any type |
+| `COALESCE(x, y, ...)` | the first value that is not NULL; the rest is not worked out |
+| `JSON_GET(json, path)` | JSON: the part at the path, or NULL if there is none |
+| `JSON_TEXT(json, path)` | the same as TEXT: a text without its quotes, JSON's null as NULL |
+| `JSON_TYPE(json [, path])` | `'object'`, `'array'`, `'string'`, `'number'`, `'boolean'` or `'null'` |
+| `JSON_LENGTH(json [, path])` | INTEGER: entries of an array or object, else NULL |
+| `L2_DISTANCE(a, b)`, `COSINE_DISTANCE(a, b)`, `INNER_PRODUCT(a, b)` | REAL, for two VECTORs of one length |
+| `MATCH(text, words)` | BOOLEAN: whether every word is there; `word*` finds words that start so |
+| `MATCH_SCORE(text, words)` | REAL: 0 without a match, more the more often the words are there |
+
+A path starts with `$`, then `.name`, `."any name"` or `[index]` from 0: `$.sizes[0]`.
+
+`CAST(x AS type)` converts between INTEGER, REAL, BOOLEAN (not with REAL), and TEXT; TEXT to
+JSON and VECTOR; and JSON to any of them. What does not fit is an error, never a guess;
+REAL to INTEGER cuts the fraction off.
+
+    SELECT name FROM items WHERE JSON_TEXT(facts, '$.colour') = 'red';
+    SELECT id, MATCH_SCORE(body, 'fast engine') AS score FROM docs
+        WHERE MATCH(body, 'fast engine') ORDER BY score DESC LIMIT 10;
+    SELECT id, L2_DISTANCE(place, ?) AS distance FROM docs
+        WHERE place IS NOT NULL ORDER BY distance LIMIT 10;
+
+A `CREATE FULLTEXT INDEX` on the column makes the second one fast when few texts have the
+words. The third reads the whole table; without its WHERE, rows that have no vector would come
+first, because NULL sorts first.
+
+## Views, triggers and functions of your own (Phase 13)
+
+Administrators make and drop them; `CREATE` checks them at once.
+
+- **Views** can be read wherever a table can, and not changed. Their columns need names and
+  types: `price * 2 AS twice`, `CAST(NULL AS TEXT) AS note`. A user needs SELECT on the
+  view, not on its tables. `GRANT SELECT ON view TO user` gives it.
+- **Triggers** run after each row that a statement inserted, updated or deleted, in the order
+  of their names. `new.column` is the row after, `old.column` before (`new` not in DELETE,
+  `old` not in INSERT). `RAISE` refuses: the whole statement is undone, as with any error in
+  a trigger. Triggers that set off each other may go 16 deep. A table's triggers are dropped with it.
+- **Functions** are one expression over their parameters, without subqueries or aggregates.
+  They cannot call themselves or take a name of the table above.
+- `SHOW VIEWS`, `SHOW TRIGGERS` (administrators only), `SHOW FUNCTIONS`.
+- What another view, trigger or function uses cannot be dropped before it.
+- Their words are not reserved.
 
 ## CREATE DATABASE
 
@@ -445,4 +519,5 @@ Phase 4b, each designed and approved separately: GROUP BY and aggregates (above)
 joins (above), and subqueries (above). Phase 5: indexes and EXPLAIN (above). Phase 7:
 transactions (above). Phase 8: ANALYZE, EXPLAIN ANALYZE and choosing plans by cost
 (above). Phase 10: users and rights (above). Phase 11:
-administration (above).
+administration (above). Phase 12: values for `?` (above). Phase 13: types, functions, search,
+views and triggers (above).

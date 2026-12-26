@@ -42,6 +42,30 @@ pub enum Statement {
         columns: Vec<String>,
         unique: bool,
     },
+    /// `CREATE FULLTEXT INDEX name ON table (col)` (this and the next six: Phase 13).
+    CreateFulltextIndex {
+        name: String,
+        table: String,
+        column: String,
+    },
+    /// `CREATE VIEW name AS SELECT ...`.
+    CreateView {
+        name: String,
+        select: Box<Select>,
+    },
+    /// `CREATE TRIGGER name AFTER event ON table [WHEN expr] DO action`.
+    CreateTrigger(Trigger),
+    /// `CREATE FUNCTION name(a type, ...) RETURNS type AS expr`.
+    CreateFunction(Function),
+    /// `DROP VIEW name`, `DROP TRIGGER name` or `DROP FUNCTION name`.
+    DropDefinition {
+        what: Defined,
+        name: String,
+    },
+    /// `SHOW VIEWS`, `SHOW TRIGGERS` or `SHOW FUNCTIONS`.
+    ShowDefinitions {
+        what: Defined,
+    },
     /// `DROP INDEX name` (Phase 5).
     DropIndex {
         name: String,
@@ -117,6 +141,56 @@ pub enum Statement {
     StopSession {
         id: u64,
     },
+}
+
+/// What is kept as a definition: `CREATE`, `DROP` and `SHOW` say which.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Defined {
+    View,
+    Trigger,
+    Function,
+}
+
+impl fmt::Display for Defined {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Defined::View => "VIEW",
+            Defined::Trigger => "TRIGGER",
+            Defined::Function => "FUNCTION",
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trigger {
+    pub name: String,
+    pub event: TriggerEvent,
+    pub table: String,
+    pub when: Option<Expr>,
+    pub action: TriggerAction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TriggerEvent {
+    Insert,
+    Update,
+    Delete,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TriggerAction {
+    /// One INSERT, UPDATE or DELETE.
+    Statement(Box<Statement>),
+    /// `RAISE 'text'`: the statement fails with this message.
+    Raise(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Function {
+    pub name: String,
+    pub parameters: Vec<(String, TypeName)>,
+    pub returns: TypeName,
+    pub body: Expr,
 }
 
 /// A password in a statement. It never prints itself, so that no message or log shows it.
@@ -201,6 +275,10 @@ pub enum TypeName {
     Integer,
     Text,
     Boolean,
+    Real,
+    Json,
+    /// `VECTOR(n)`.
+    Vector(u16),
 }
 
 /// `SELECT items FROM from [WHERE filter] [GROUP BY ...] [HAVING having]
@@ -324,6 +402,11 @@ pub enum Expr {
         name: String,
         args: CallArgs,
     },
+    /// `CAST(expr AS type)` (Phase 13).
+    Cast {
+        expr: Box<Expr>,
+        to: TypeName,
+    },
     /// `(SELECT ...)` used as a value (Phase 4b part 3).
     Subquery(Box<Select>),
     /// `EXISTS (SELECT ...)`.
@@ -359,7 +442,47 @@ pub enum Literal {
     Integer(i64),
     Text(String),
     Boolean(bool),
+    Real(Real),
     Null,
+}
+
+/// A finite 64-bit floating point number.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Real(f64);
+
+/// Holds, because it is never NaN.
+impl Eq for Real {}
+
+impl Real {
+    /// `None` for infinity and NaN. There is one zero: `-0.0` becomes `0.0`.
+    pub fn new(r: f64) -> Option<Real> {
+        r.is_finite().then_some(Real(r + 0.0))
+    }
+
+    pub fn get(self) -> f64 {
+        self.0
+    }
+}
+
+impl fmt::Display for Real {
+    /// The shortest text that reads back as the same REAL: `1.5`, `2.0`, `1e300`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self.0)
+    }
+}
+
+impl Literal {
+    fn is_negative_number(&self) -> bool {
+        match self {
+            Literal::Integer(n) => *n < 0,
+            Literal::Real(r) => r.0 < 0.0,
+            _ => false,
+        }
+    }
+
+    fn is_number(&self) -> bool {
+        matches!(self, Literal::Integer(_) | Literal::Real(_))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -436,6 +559,7 @@ impl Expr {
             Expr::Literal(_)
             | Expr::Column(_)
             | Expr::Call { .. }
+            | Expr::Cast { .. }
             | Expr::Subquery(_)
             | Expr::Exists(_) => ATOM,
             Expr::Unary {
@@ -482,11 +606,12 @@ impl fmt::Display for Expr {
                 // - around anything weaker than minus: `-(a + 1)`.
                 // A space before an operand that starts with `-` itself (`- -a`,
                 // `- -5`), because `--` starts a comment.
-                let parens = matches!(**expr, Expr::Literal(Literal::Integer(n)) if n >= 0)
+                let parens = matches!(&**expr, Expr::Literal(l) if l.is_number()
+                    && !l.is_negative_number())
                     || expr.precedence() < NEG;
                 let starts_with_minus = matches!(
-                    **expr,
-                    Expr::Literal(Literal::Integer(n)) if n < 0
+                    &**expr,
+                    Expr::Literal(l) if l.is_negative_number()
                 ) || matches!(
                     **expr,
                     Expr::Unary {
@@ -521,6 +646,7 @@ impl fmt::Display for Expr {
                 }
                 f.write_str(")")
             }
+            Expr::Cast { expr, to } => write!(f, "CAST({expr} AS {to})"),
             Expr::Subquery(select) => write!(f, "({select})"),
             Expr::Exists(select) => write!(f, "EXISTS ({select})"),
             Expr::In { expr, set, negated } => {
@@ -542,6 +668,7 @@ impl fmt::Display for Literal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Literal::Integer(n) => write!(f, "{n}"),
+            Literal::Real(r) => write!(f, "{r}"),
             Literal::Text(s) => write!(f, "'{}'", s.replace('\'', "''")),
             Literal::Boolean(true) => f.write_str("TRUE"),
             Literal::Boolean(false) => f.write_str("FALSE"),
@@ -556,6 +683,9 @@ impl fmt::Display for TypeName {
             TypeName::Integer => "INTEGER",
             TypeName::Text => "TEXT",
             TypeName::Boolean => "BOOLEAN",
+            TypeName::Real => "REAL",
+            TypeName::Json => "JSON",
+            TypeName::Vector(n) => return write!(f, "VECTOR({n})"),
         })
     }
 }
@@ -746,6 +876,39 @@ impl fmt::Display for Statement {
                 list(f, columns)?;
                 f.write_str(")")
             }
+            Statement::CreateFulltextIndex {
+                name,
+                table,
+                column,
+            } => write!(f, "CREATE FULLTEXT INDEX {name} ON {table} ({column})"),
+            Statement::CreateView { name, select } => write!(f, "CREATE VIEW {name} AS {select}"),
+            Statement::CreateTrigger(t) => {
+                let event = match t.event {
+                    TriggerEvent::Insert => "INSERT",
+                    TriggerEvent::Update => "UPDATE",
+                    TriggerEvent::Delete => "DELETE",
+                };
+                write!(f, "CREATE TRIGGER {} AFTER {event} ON {}", t.name, t.table)?;
+                if let Some(when) = &t.when {
+                    write!(f, " WHEN {when}")?;
+                }
+                match &t.action {
+                    TriggerAction::Statement(statement) => write!(f, " DO {statement}"),
+                    TriggerAction::Raise(text) => {
+                        write!(f, " DO RAISE {}", Literal::Text(text.clone()))
+                    }
+                }
+            }
+            Statement::CreateFunction(function) => {
+                write!(f, "CREATE FUNCTION {} (", function.name)?;
+                for (i, (name, data_type)) in function.parameters.iter().enumerate() {
+                    let comma = if i > 0 { ", " } else { "" };
+                    write!(f, "{comma}{name} {data_type}")?;
+                }
+                write!(f, ") RETURNS {} AS {}", function.returns, function.body)
+            }
+            Statement::DropDefinition { what, name } => write!(f, "DROP {what} {name}"),
+            Statement::ShowDefinitions { what } => write!(f, "SHOW {what}S"),
             Statement::DropIndex { name } => write!(f, "DROP INDEX {name}"),
             Statement::Reindex { table } => write!(f, "REINDEX {table}"),
             Statement::Analyze { table: None } => write!(f, "ANALYZE"),

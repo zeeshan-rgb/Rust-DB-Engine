@@ -179,6 +179,22 @@ fn results_values_and_errors() {
         ask(r#"{"sql":"SELECT id FROM t ORDER BY id DESC","max_rows":2,"big_integers_as_text":true}"#),
         (200, r#"{"in_transaction":false,"results":[{"columns":["id"],"rows":[["9007199254740993"],[2]],"rows_left_out":1}]}"#.into())
     );
+    // REAL, JSON and VECTOR.
+    let made = ask(
+        r#"{"sql":"CREATE TABLE v (r REAL, j JSON, v VECTOR(2)); INSERT INTO v VALUES (?, ?, ?), (1, 'null', NULL)","values":[2.50,{"a":[1,9007199254740993]},[1,-0.5]]}"#,
+    );
+    assert_eq!(made.0, 200, "{}", made.1);
+    let rows = |rest: &str| ask(&format!(r#"{{"sql":"SELECT * FROM v"{rest}}}"#)).1;
+    let text = rows("");
+    assert!(
+        text.contains(r#"[[2.5,{"a":[1,9007199254740993]},[1,-0.5]],[1.0,null,null]]"#),
+        "{text}"
+    );
+    let text = rows(r#","big_integers_as_text":true"#);
+    assert!(
+        text.contains(r#"[[2.5,"{\"a\":[1,9007199254740993]}",[1,-0.5]],[1.0,"null",null]]"#),
+        "{text}"
+    );
     // What ran before an error stays, and is told.
     let (status, text) = ask(
         r#"{"sql":"INSERT INTO t VALUES (5, 'x'); INSERT INTO t VALUES (5, 'y'); DELETE FROM t"}"#,

@@ -21,6 +21,8 @@ with rustdb.connect() as db:                      # 127.0.0.1:4747
   every statement at once instead.
 - **Users:** `connect("db.example", user="ann", password="...", ca="server.pem")`. A password
   is never sent to another computer unencrypted.
+- **Types:** `int`, `float`, `str`, `bool` and `None`; a `dict` or `list` goes into a JSON
+  column, and a list of numbers into a VECTOR. They come back the same way.
 - **From another thread,** `db.cancel()` stops the running statement.
 
 It is not on PyPI yet. Install it from a copy of the repository:

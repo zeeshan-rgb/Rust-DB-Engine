@@ -4,7 +4,7 @@ use std::io::{BufWriter, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use rustdb_catalog::{copy_file, BackupReport, Database};
+use rustdb_catalog::{copy_file, BackupReport, Database, DefinitionKind};
 use rustdb_cli::serve::{
     options, run_command, run_shell, Connect, Serve, CONNECT_HELP, SERVE_HELP, STUDIO_HELP,
 };
@@ -298,9 +298,19 @@ fn run(action: Action) -> rustdb_common::Result<()> {
                     let kind = match (index.primary, index.unique) {
                         (true, _) => "PRIMARY KEY index",
                         (false, true) => "unique index",
+                        (false, false) if index.fulltext => "full-text index",
                         (false, false) => "index",
                     };
                     println!("    {kind} {} ({})", index.name, columns.join(", "));
+                }
+            }
+            for kind in [
+                DefinitionKind::View,
+                DefinitionKind::Trigger,
+                DefinitionKind::Function,
+            ] {
+                for definition in db.definitions().of_kind(kind) {
+                    println!("{} {}", kind.as_str(), definition.name);
                 }
             }
         }
@@ -512,6 +522,6 @@ mod tests {
 
     #[test]
     fn version_line_mentions_format() {
-        assert!(version_line().contains("file format v5"));
+        assert!(version_line().contains("file format v6"));
     }
 }

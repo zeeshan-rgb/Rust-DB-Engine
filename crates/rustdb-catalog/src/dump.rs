@@ -6,6 +6,7 @@ use rustdb_common::Result;
 
 use crate::catalog::IndexInfo;
 use crate::database::Database;
+use crate::definitions::DefinitionKind;
 use crate::types::{TableSchema, Value};
 
 /// Rows of one INSERT statement, at most.
@@ -21,8 +22,9 @@ pub fn create_index_sql(table: &TableSchema, index: &IndexInfo) -> String {
         .map(|&c| table.columns[c].name.as_str())
         .collect();
     let unique = if index.unique { "UNIQUE " } else { "" };
+    let kind = if index.fulltext { "FULLTEXT " } else { unique };
     format!(
-        "CREATE {unique}INDEX {} ON {} ({})",
+        "CREATE {kind}INDEX {} ON {} ({})",
         index.name,
         table.name,
         columns.join(", ")
@@ -30,13 +32,14 @@ pub fn create_index_sql(table: &TableSchema, index: &IndexInfo) -> String {
 }
 
 impl Database {
-    /// Writes statements that make the same tables, rows and indexes again. Users and
-    /// rights are left out.
+    /// Writes statements that make the same tables, rows, indexes, views, triggers and
+    /// functions again. Users and rights are left out.
     pub fn dump(&mut self, out: &mut dyn Write) -> Result<()> {
         writeln!(
             out,
             "-- A RustDB database as SQL, without users and rights."
         )?;
+        self.dump_definitions(DefinitionKind::Function, out)?;
         let mut tables: Vec<TableSchema> = self.tables().into_iter().cloned().collect();
         tables.sort_by(|a, b| a.name.cmp(&b.name));
         for table in tables {
@@ -58,6 +61,16 @@ impl Database {
             .collect();
         for table in analyzed {
             writeln!(out, "ANALYZE {table};")?;
+        }
+        self.dump_definitions(DefinitionKind::View, out)?;
+        // Last, so that the rows above do not set them off.
+        self.dump_definitions(DefinitionKind::Trigger, out)?;
+        Ok(())
+    }
+
+    fn dump_definitions(&self, kind: DefinitionKind, out: &mut dyn Write) -> Result<()> {
+        for definition in self.definitions().in_order(kind) {
+            writeln!(out, "\n{};", definition.sql)?;
         }
         Ok(())
     }

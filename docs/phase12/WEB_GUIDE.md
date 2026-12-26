@@ -44,10 +44,11 @@ DELETE /api/v1/sessions Authorization: Bearer TOKEN
 `BEGIN ... COMMIT` over several requests needs a session. One not used for 15 minutes ends,
 and a transaction in which nothing happens for a minute is rolled back.
 
-- `values` are for the question marks: never build SQL out of texts from outside.
+- `values` are for the question marks: never build SQL out of texts from outside. A list or an
+  object goes into a JSON column, a list of numbers into a VECTOR.
 - `"max_rows": 100` leaves out the rest and says how many (`rows_left_out`).
 - JavaScript rounds whole numbers beyond 2^53. `"big_integers_as_text": true` sends those as
-  texts.
+  texts, and JSON values too.
 - Statements run one at a time in a session; a second one meanwhile gets 409.
 - All answers and errors: [design, §3](TOOLS_DESIGN.md).
 

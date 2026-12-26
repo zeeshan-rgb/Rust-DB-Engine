@@ -587,7 +587,7 @@ fn malformed_statements_report_where_and_what() {
         ("CREATE TABLE t", "1:15: expected '(', found end of input"),
         (
             "CREATE TABLE t (a)",
-            "1:18: expected a type (INTEGER, TEXT or BOOLEAN), found ')'",
+            "1:18: expected a type (INTEGER, REAL, TEXT, BOOLEAN, JSON or VECTOR(n)), found ')'",
         ),
         (
             "CREATE TABLE t (a INTEGER,)",
@@ -607,11 +607,11 @@ fn malformed_statements_report_where_and_what() {
         ),
         (
             "CREATE",
-            "1:7: expected TABLE, INDEX, UNIQUE INDEX, USER or DATABASE, found end of input",
+            "1:7: expected TABLE, INDEX, UNIQUE INDEX, FULLTEXT INDEX, VIEW, TRIGGER, FUNCTION, USER or DATABASE, found end of input",
         ),
         (
             "DROP",
-            "1:5: expected TABLE, INDEX or USER, found end of input",
+            "1:5: expected TABLE, INDEX, VIEW, TRIGGER, FUNCTION or USER, found end of input",
         ),
         (
             "DROP TABLE",
@@ -693,9 +693,23 @@ fn random_table(rng: &mut Rng, name: &str) -> rustdb_sql::TableRef {
     }
 }
 
+fn random_type(rng: &mut Rng) -> rustdb_sql::TypeName {
+    use rustdb_sql::TypeName::*;
+    [Integer, Text, Boolean, Real, Json, Vector(1), Vector(768)][rng.below(7)]
+}
+
 fn random_expr(rng: &mut Rng, depth: u32) -> Expr {
-    let pick = rng.below(if depth <= 1 { 5 } else { 14 });
+    let pick = rng.below(if depth <= 1 { 6 } else { 17 });
     match pick {
+        // Phase 13: numbers with a fraction, and CAST.
+        5 => {
+            let r = [0.0, 1.5, -1.5, 5e-324, 1e300, -2.0, 1e16, 0.1][rng.below(8)];
+            Expr::Literal(Literal::Real(rustdb_sql::Real::new(r).unwrap()))
+        }
+        14 => Expr::Cast {
+            expr: Box::new(random_expr(rng, depth - 1)),
+            to: random_type(rng),
+        },
         0 => int(match rng.below(6) {
             0 => i64::MIN,
             1 => i64::MAX,
@@ -715,7 +729,7 @@ fn random_expr(rng: &mut Rng, depth: u32) -> Expr {
         ),
         3 => col(["a", "b", "c"][rng.below(3)]),
         4 => Expr::Column(random_column(rng)),
-        5 => {
+        15 => {
             let inner = random_expr(rng, depth - 1);
             if rng.below(2) == 0 {
                 not(inner)
@@ -892,6 +906,38 @@ fn random_statements_round_trip() {
                 filter: maybe_expr(&mut rng, 5),
             },
         };
+        // Phase 13: a statement in a trigger, a SELECT in a view, an expression in a
+        // function.
+        let statement = match (rng.below(3), statement) {
+            (0, statement @ Statement::Select(_)) => statement,
+            (_, Statement::Select(select)) => Statement::CreateView {
+                name: "v".into(),
+                select: Box::new(select),
+            },
+            (0, statement) => Statement::CreateTrigger(rustdb_sql::Trigger {
+                name: "g".into(),
+                event: [
+                    rustdb_sql::TriggerEvent::Insert,
+                    rustdb_sql::TriggerEvent::Update,
+                    rustdb_sql::TriggerEvent::Delete,
+                ][rng.below(3)],
+                table: "t".into(),
+                when: maybe_expr(&mut rng, 4),
+                action: match rng.below(4) {
+                    0 => rustdb_sql::TriggerAction::Raise("it's; wrong".into()),
+                    _ => rustdb_sql::TriggerAction::Statement(Box::new(statement)),
+                },
+            }),
+            (1, _) => Statement::CreateFunction(rustdb_sql::Function {
+                name: "f".into(),
+                parameters: (0..rng.below(3))
+                    .map(|i| (NAMES[i].into(), random_type(&mut rng)))
+                    .collect(),
+                returns: random_type(&mut rng),
+                body: some_expr(&mut rng, 5),
+            }),
+            (_, statement) => statement,
+        };
         let printed = statement.to_string();
         let back = parse(&printed).unwrap_or_else(|err| panic!("{printed}: {err}"));
         assert_eq!(back, vec![statement], "{printed}");
@@ -978,7 +1024,7 @@ fn statement_separators() {
     assert!(error("DROP TABLE a DROP TABLE b")
         .contains("1:14: expected ';' or end of input, found DROP"));
     assert!(error("DROP TABLE a;\nDROP TABLE b;\nDROP TABL c")
-        .contains("3:6: expected TABLE, INDEX or USER, found name tabl"));
+        .contains("3:6: expected TABLE, INDEX, VIEW, TRIGGER, FUNCTION or USER, found name tabl"));
     assert!(error("DROP TABLE a; hello").contains("1:15: expected a statement"));
     // An error in a later statement means no statements at all are returned.
     assert!(parse("DROP TABLE a; DROP").is_err());

@@ -22,6 +22,7 @@ use rustdb_catalog::{
 use rustdb_sql::BinaryOp;
 
 use crate::expr::BoundExpr;
+use crate::functions::Builtin;
 use crate::planner::IndexRange;
 
 /// Reading one page of a table scan from the file, on top of its rows. A table that fits
@@ -56,6 +57,9 @@ const PROJECT: f64 = 0.3;
 
 /// The share of rows kept by a condition nothing is known about.
 const UNKNOWN: f64 = 1.0 / 3.0;
+
+/// The share of rows taken to have a word that is searched for: no statistics are kept.
+const WORD: f64 = 0.02;
 
 /// What a step is expected to do.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -336,6 +340,10 @@ fn share_of(expr: &BoundExpr, cols: &[Col]) -> f64 {
                 None => UNKNOWN,
             },
         },
+        BoundExpr::Call {
+            function: Builtin::Match,
+            ..
+        } => WORD,
         _ => UNKNOWN,
     };
     share.clamp(0.0, 1.0)
@@ -457,6 +465,17 @@ pub fn scan(table: &TableStatistics) -> Estimate {
     Estimate {
         rows: table.rows as f64,
         cost: f64::from(table.pages) * page + table.rows as f64 * SCAN_ROW,
+        startup: 0.0,
+    }
+}
+
+/// Reading the rows that have a word, through a full-text index.
+pub fn text_search(table: &TableStatistics) -> Estimate {
+    let rows = at_least_one(table.rows as f64 * WORD);
+    let from_file = (1.0 - DEFAULT_CACHE_PAGES as f64 / f64::from(table.pages.max(1))).max(0.0);
+    Estimate {
+        rows,
+        cost: LOOKUP + rows * (INDEX_ROW + PAGE_IN_MEMORY + from_file * PAGE_FROM_FILE),
         startup: 0.0,
     }
 }

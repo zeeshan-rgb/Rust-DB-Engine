@@ -14,6 +14,10 @@
 //! A failure while writing (a disk error) undoes the whole statement: it runs inside a
 //! transaction (Phase 6), or inside a statement mark when `BEGIN` is open (Phase 7).
 //!
+//! **Triggers (Phase 13).** When all rows of an INSERT, UPDATE or DELETE are written, the
+//! table's triggers run: row by row, for each row in the order of their names. What they
+//! do belongs to the statement: if a trigger fails, all of it is undone.
+//!
 //! **Subqueries (Phase 4b part 3, design note §6).** An expression that holds a
 //! subquery runs the subquery's plan from inside the operator evaluating it, with the
 //! row being evaluated pushed on the environment's stack of outer rows. A subquery
@@ -29,14 +33,20 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::time::Instant;
 
+use rustdb_catalog::words::terms;
 use rustdb_catalog::{
-    encode_key, Database, IndexInfo, IndexScan, KeyBound, Row, RowId, TableScan, Value,
+    encode_key, Database, DefinitionKind, IndexInfo, IndexScan, KeyBound, Row, RowId, TableScan,
+    Value,
 };
 use rustdb_common::{Error, Result};
-use rustdb_sql::BinaryOp;
+use rustdb_sql::{BinaryOp, Statement, TriggerEvent};
 
-use crate::binder::{Aggregate, AggregateFunction, BoundStatement, JoinKind, SortKey};
+use crate::binder::{
+    bind_trigger, parse_definition, Aggregate, AggregateFunction, BoundAction, BoundStatement,
+    BoundTrigger, JoinKind, SortKey,
+};
 use crate::expr::{compare, in_result, BoundExpr, BoundSubquery, Env, SubqueryKind};
+use crate::names::Names;
 use crate::planner::{
     explain_rows, explain_select, plan_select_with, rows, Actuals, IndexEnd, IndexRange,
     JoinMethod, Optimizer, Plan,
@@ -104,6 +114,12 @@ fn build(
             backwards: *backwards,
             state: ReaderState::New,
         }),
+        Plan::TextSearch { index, query, .. } => Box::new(WordReader {
+            index: index.clone(),
+            query: query.clone(),
+            scan: None,
+        }),
+        Plan::View { plan, .. } => Box::new(ViewReader(input(plan)?)),
         Plan::IndexEnds { ends, .. } => Box::new(EndsReader(Some(ends.clone()))),
         Plan::Filter {
             input: from,
@@ -310,6 +326,46 @@ impl Operator for IndexReader {
             }
         };
         Ok(found.map(|(rid, row)| (Some(rid), row)))
+    }
+}
+
+/// The TextSearch step. Of the words to look for it reads the longest one: most likely the
+/// rarest. One written `word*` stands for many, so it is the last choice.
+struct WordReader {
+    index: String,
+    query: BoundExpr,
+    /// `Some(None)`: there is nothing to look for, so nothing is found.
+    scan: Option<Option<IndexScan>>,
+}
+
+impl Operator for WordReader {
+    fn next(&mut self, env: &mut Env) -> Result<Option<Tuple>> {
+        if self.scan.is_none() {
+            let term = match self.query.eval(&[], env)? {
+                Value::Text(query) => terms(&query)
+                    .into_iter()
+                    .max_by_key(|t| (!t.prefix, t.word.len())),
+                _ => None,
+            };
+            self.scan = Some(match term {
+                Some(term) => Some(env.db()?.word_scan(&self.index, &term)?),
+                None => None,
+            });
+        }
+        let Some(Some(scan)) = &mut self.scan else {
+            return Ok(None);
+        };
+        let found = scan.next(env.db()?)?;
+        Ok(found.map(|(rid, row)| (Some(rid), row)))
+    }
+}
+
+/// The View step. Its rows are not stored rows.
+struct ViewReader(Box<dyn Operator>);
+
+impl Operator for ViewReader {
+    fn next(&mut self, env: &mut Env) -> Result<Option<Tuple>> {
+        Ok(self.0.next(env)?.map(|(_, row)| (None, row)))
     }
 }
 
@@ -684,13 +740,13 @@ impl Grouper {
         if self.keys.is_empty() && groups.is_empty() {
             groups.push((Vec::new(), fresh(&self.aggregates)));
         }
-        Ok(groups
-            .into_iter()
-            .map(|(mut row, running)| {
-                row.extend(running.into_iter().map(Running::finish));
-                row
-            })
-            .collect())
+        let whole = |(mut row, running): (Row, Vec<Running>)| {
+            for running in running {
+                row.push(running.finish()?);
+            }
+            Ok(row)
+        };
+        groups.into_iter().map(whole).collect()
     }
 }
 
@@ -711,8 +767,10 @@ impl Operator for Grouper {
 /// all of them; only `COUNT(*)` (no argument) counts every row.
 enum Running {
     Count(i64),
-    /// `None` until the first non-NULL value.
-    Sum(Option<i64>),
+    /// `None` until the first non-NULL value; INTEGER or REAL.
+    Sum(Option<Value>),
+    /// The sum of the INTEGERs, which is exact, that of the REALs, and how many values.
+    Avg(i128, f64, u64),
     Min(Option<Value>),
     Max(Option<Value>),
 }
@@ -722,6 +780,7 @@ impl Running {
         match aggregate.function {
             AggregateFunction::Count => Running::Count(0),
             AggregateFunction::Sum => Running::Sum(None),
+            AggregateFunction::Avg => Running::Avg(0, 0.0, 0),
             AggregateFunction::Min => Running::Min(None),
             AggregateFunction::Max => Running::Max(None),
         }
@@ -742,16 +801,26 @@ impl Running {
         match self {
             Running::Count(n) => *n += 1,
             Running::Sum(sum) => {
-                let Value::Integer(v) = value else {
-                    return Err(Error::InvalidInput(format!(
-                        "type error: SUM needs INTEGER, got {value}, in {}",
-                        aggregate.text
-                    )));
-                };
-                let total = sum.unwrap_or(0).checked_add(v).ok_or_else(|| {
-                    Error::InvalidInput(format!("integer overflow in {}", aggregate.text))
-                })?;
-                *sum = Some(total);
+                *sum = Some(match (sum.take(), value) {
+                    (None, value @ (Value::Integer(_) | Value::Real(_))) => value,
+                    (Some(Value::Integer(a)), Value::Integer(b)) => {
+                        Value::Integer(a.checked_add(b).ok_or_else(|| {
+                            Error::InvalidInput(format!("integer overflow in {}", aggregate.text))
+                        })?)
+                    }
+                    (Some(Value::Real(a)), Value::Real(b)) => Value::real(a + b).map_err(|_| {
+                        Error::InvalidInput(format!("REAL overflow in {}", aggregate.text))
+                    })?,
+                    (_, value) => return Err(not_a_number(&value, aggregate)),
+                });
+            }
+            Running::Avg(whole, real, n) => {
+                match value {
+                    Value::Integer(v) => *whole += i128::from(v),
+                    Value::Real(v) => *real += v,
+                    value => return Err(not_a_number(&value, aggregate)),
+                }
+                *n += 1;
             }
             Running::Min(best) | Running::Max(best) => {
                 let want = if matches!(aggregate.function, AggregateFunction::Min) {
@@ -771,14 +840,22 @@ impl Running {
         Ok(())
     }
 
-    /// The aggregate's value: SUM, MIN and MAX of no values are NULL, COUNT is 0.
-    fn finish(self) -> Value {
-        match self {
+    /// The aggregate's value: that of no values is NULL, but COUNT is 0.
+    fn finish(self) -> Result<Value> {
+        Ok(match self {
             Running::Count(n) => Value::Integer(n),
-            Running::Sum(sum) => sum.map_or(Value::Null, Value::Integer),
-            Running::Min(v) | Running::Max(v) => v.unwrap_or(Value::Null),
-        }
+            Running::Avg(_, _, 0) => Value::Null,
+            Running::Avg(whole, real, n) => {
+                return Value::real((whole as f64 + real) / n as f64)
+                    .map_err(|_| Error::InvalidInput("REAL overflow in AVG".into()))
+            }
+            Running::Sum(v) | Running::Min(v) | Running::Max(v) => v.unwrap_or(Value::Null),
+        })
     }
+}
+
+fn not_a_number(value: &Value, aggregate: &Aggregate) -> Error {
+    Error::InvalidInput(format!("internal error: {} got {value}", aggregate.text))
 }
 
 /// The Sort step; with `limit`, the TopN step, which gives the first `limit` rows of the
@@ -1165,6 +1242,11 @@ fn run_statement(
     let env = &mut Env::new(db);
     env.optimizer = limits.optimizer.clone();
     env.memory = limits.max_memory;
+    run(statement, env)
+}
+
+/// Runs a statement; in a trigger, `env.outer` holds the trigger's row.
+fn run(statement: &BoundStatement, env: &mut Env) -> Result<StatementResult> {
     match statement {
         BoundStatement::CreateDatabase { .. } => Err(Error::InvalidInput(
             "CREATE DATABASE is run by the session, not the executor".into(),
@@ -1181,7 +1263,12 @@ fn run_statement(
             })
         }
         BoundStatement::DropTable { name } => {
-            env.db()?.drop_table(name)?;
+            let db = env.db()?;
+            let own = Some(db.table(name)?.id);
+            refuse_if_used(db, "table", name, own, |names| {
+                names.tables.contains_key(name)
+            })?;
+            db.drop_table(name)?;
             Ok(StatementResult::Done {
                 message: format!("dropped table {name}"),
             })
@@ -1251,6 +1338,46 @@ fn run_statement(
                 message: format!("created {unique}index {}", name.to_ascii_lowercase()),
             })
         }
+        BoundStatement::CreateFulltextIndex {
+            name,
+            table,
+            column,
+        } => {
+            env.db()?.create_fulltext_index(name, table, column)?;
+            Ok(StatementResult::Done {
+                message: format!("created full-text index {}", name.to_ascii_lowercase()),
+            })
+        }
+        BoundStatement::CreateDefinition {
+            kind,
+            name,
+            table,
+            sql,
+        } => {
+            env.db()?
+                .create_definition(*kind, name, table.as_deref(), sql)?;
+            Ok(StatementResult::Done {
+                message: format!("created {} {name}", kind.as_str()),
+            })
+        }
+        BoundStatement::DropDefinition { kind, name } => {
+            let db = env.db()?;
+            let what = kind.as_str();
+            match kind {
+                _ if db.definitions().get(*kind, name).is_none() => {} // The drop says so.
+                DefinitionKind::View => refuse_if_used(db, what, name, None, |names| {
+                    names.tables.contains_key(name)
+                })?,
+                DefinitionKind::Function => {
+                    refuse_if_used(db, what, name, None, |names| names.functions.contains(name))?
+                }
+                DefinitionKind::Trigger => {}
+            }
+            db.drop_definition(*kind, name)?;
+            Ok(StatementResult::Done {
+                message: format!("dropped {what} {name}"),
+            })
+        }
         BoundStatement::DropIndex { name } => {
             env.db()?.drop_index(name)?;
             Ok(StatementResult::Done {
@@ -1301,11 +1428,143 @@ fn run_statement(
             for (rid, _) in &doomed {
                 env.db()?.delete(table, *rid)?;
             }
-            Ok(StatementResult::Affected {
-                count: doomed.len() as u64,
-            })
+            let count = doomed.len() as u64;
+            let triggers = triggers(env, table, TriggerEvent::Delete)?;
+            fire(env, &triggers, doomed.into_iter().map(|(_, old)| old))?;
+            Ok(StatementResult::Affected { count })
         }
     }
+}
+
+// ----- Triggers and other definitions (Phase 13) -----
+
+/// How deep triggers may run each other.
+const MAX_TRIGGER_DEPTH: usize = 16;
+
+/// The bound triggers of a table for an event, as far as a statement needed them. No
+/// statement that runs triggers changes a definition, so they stay as they are.
+pub(crate) type Triggers = HashMap<(String, TriggerEvent), Rc<Vec<BoundTrigger>>>;
+
+fn triggers(env: &mut Env, table: &str, event: TriggerEvent) -> Result<Rc<Vec<BoundTrigger>>> {
+    let db = env.db()?;
+    if db.definitions().is_empty() {
+        return Ok(Rc::default());
+    }
+    let key = (table.to_string(), event);
+    if let Some(known) = env.triggers.get(&key) {
+        return Ok(Rc::clone(known));
+    }
+    let db = env.db()?;
+    let id = db.table(table)?.id;
+    let mut found = Vec::new();
+    for definition in db.definitions().of_kind(DefinitionKind::Trigger) {
+        if definition.table != id {
+            continue;
+        }
+        let Statement::CreateTrigger(trigger) = parse_definition(definition)? else {
+            return Err(Error::Corrupt(format!(
+                "the text of trigger {} says something else",
+                definition.name
+            )));
+        };
+        if trigger.event == event {
+            found.push(bind_trigger(&trigger, &*db)?);
+        }
+    }
+    let found = Rc::new(found);
+    env.triggers.insert(key, Rc::clone(&found));
+    Ok(found)
+}
+
+/// Runs `triggers` for each of `rows`: the new row, the old one, or both side by side.
+fn fire(
+    env: &mut Env,
+    triggers: &[BoundTrigger],
+    rows: impl IntoIterator<Item = Row>,
+) -> Result<()> {
+    if triggers.is_empty() {
+        return Ok(());
+    }
+    env.trigger_depth += 1;
+    // What the statement around was doing comes back afterwards.
+    let outer = std::mem::take(&mut env.outer);
+    let subqueries = std::mem::take(&mut env.subqueries);
+    let mut result = Ok(());
+    'rows: for row in rows {
+        for trigger in triggers {
+            result = run_trigger(env, trigger, &row);
+            if result.is_err() {
+                break 'rows;
+            }
+        }
+    }
+    env.outer = outer;
+    env.subqueries = subqueries;
+    env.trigger_depth -= 1;
+    result
+}
+
+fn run_trigger(env: &mut Env, trigger: &BoundTrigger, row: &Row) -> Result<()> {
+    env.db()?.check_stop()?;
+    let memory = env.memory;
+    env.outer.clear();
+    env.subqueries.clear();
+    let result = match is_true(trigger.when.as_ref(), row, env) {
+        Ok(false) => Ok(()),
+        Err(e) => Err(e),
+        Ok(true) => match &trigger.action {
+            _ if env.trigger_depth > MAX_TRIGGER_DEPTH => Err(Error::InvalidInput(format!(
+                "triggers run each other more than {MAX_TRIGGER_DEPTH} times deep"
+            ))),
+            BoundAction::Raise(message) => Err(Error::Constraint(message.clone())),
+            BoundAction::Statement(statement) => {
+                env.outer.push(row.clone());
+                run(statement, env).map(|_| ())
+            }
+        },
+    };
+    env.memory = memory;
+    // Of triggers that ran each other, the one that failed is named.
+    let inside = |why: String| match why.contains("(in trigger ") {
+        true => why,
+        false => format!("{why} (in trigger {})", trigger.name),
+    };
+    result.map_err(|e| match e {
+        Error::Constraint(why) => Error::Constraint(inside(why)),
+        Error::InvalidInput(why) => Error::InvalidInput(inside(why)),
+        e => e,
+    })
+}
+
+/// Refuses to drop what a view, trigger or function needs. The triggers `of` a table are
+/// dropped with it, so they do not count.
+fn refuse_if_used(
+    db: &Database,
+    what: &str,
+    name: &str,
+    of: Option<u32>,
+    uses: impl Fn(&Names) -> bool,
+) -> Result<()> {
+    let kinds = [
+        DefinitionKind::View,
+        DefinitionKind::Trigger,
+        DefinitionKind::Function,
+    ];
+    for definition in kinds.into_iter().flat_map(|k| db.definitions().of_kind(k)) {
+        if definition.kind == DefinitionKind::Trigger && Some(definition.table) == of {
+            continue;
+        }
+        let mut names = Names::default();
+        names.add(&parse_definition(definition)?);
+        if uses(&names) {
+            return Err(Error::InvalidInput(format!(
+                "{} {} uses {what} {name}: drop it first",
+                definition.kind.as_str(),
+                definition.name
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// A value as a map key (joins, IN). Values compared there have one type, and
@@ -1356,8 +1615,16 @@ fn insert(env: &mut Env, table: &str, new_rows: Vec<Row>) -> Result<StatementRes
         }
     }
     // 3. Write.
-    for row in new_rows {
-        env.db()?.insert(table, row)?;
+    let triggers = triggers(env, table, TriggerEvent::Insert)?;
+    if triggers.is_empty() {
+        for row in new_rows {
+            env.db()?.insert(table, row)?;
+        }
+    } else {
+        for row in &new_rows {
+            env.db()?.insert(table, row.clone())?;
+        }
+        fire(env, &triggers, new_rows)?;
     }
     Ok(StatementResult::Affected { count })
 }
@@ -1412,6 +1679,12 @@ fn update(
     }
     // 4. Write, all rows at once: keys may move between them.
     let count = changes.len() as u64;
+    let triggers = triggers(env, table, TriggerEvent::Update)?;
+    let mut changed: Vec<Row> = Vec::new();
+    if !triggers.is_empty() {
+        let both = |(_, old, new): &(RowId, &Row, Row)| [new.as_slice(), old.as_slice()].concat();
+        changed = changes.iter().map(both).collect();
+    }
     let rows: Vec<(RowId, Row)> = changes
         .into_iter()
         .map(|(rid, _, new)| (rid, new))
@@ -1424,6 +1697,7 @@ fn update(
             ids[at]
         )));
     }
+    fire(env, &triggers, changed)?;
     Ok(StatementResult::Affected { count })
 }
 
