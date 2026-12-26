@@ -13,7 +13,7 @@ use rustdb_common::{debug, warn, Error, Result, FORMAT_VERSION, PAGE_SIZE};
 
 use crate::bytes::get_u32;
 use crate::fs::{FileIo, FileSystem, OpenMode, OsFs};
-use crate::header::DatabaseHeader;
+use crate::header::{DatabaseHeader, FileKind};
 use crate::page::{Lsn, Page, PageId, PageType};
 
 /// Content offset of the "next free page" pointer in a free page.
@@ -80,6 +80,9 @@ impl DiskManager {
                 catalog_root: None,
                 database_id: 0,
                 checkpoint_lsn: 0,
+                history_id: 0,
+                kind: FileKind::Main,
+                backup_time: 0,
             },
             header_lsn: 0,
         }
@@ -474,6 +477,7 @@ mod tests {
         let mut disk = disk_with_pages(fs, pages);
         let mut header = *disk.header();
         header.format_version = 2;
+        header.history_id = 0;
         header.database_id = 0;
         disk.set_header(header);
         disk.write_header(0).unwrap();

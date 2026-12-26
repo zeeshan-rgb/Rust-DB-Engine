@@ -11,5 +11,6 @@ repository.workspace = true
 rustdb-common.workspace = true
 rustdb-catalog.workspace = true
 rustdb-execution.workspace = true
+rustdb-storage.workspace = true
 rustls.workspace = true
 rustls-graviola.workspace = true

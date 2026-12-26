@@ -50,7 +50,7 @@ supported is in
     cargo run -p rustdb-cli -- create company.rdb
     cargo run -p rustdb-cli -- info company.rdb
     cargo run -p rustdb-cli -- check company.rdb
-    # files made before Phase 13 (format 1 to 5): back up, then convert once
+    # files made before version 2.0 (format 1 to 6): back up, then convert once
     cargo run -p rustdb-cli -- upgrade old.rdb
 
     # a database with two tables, made through the Rust API

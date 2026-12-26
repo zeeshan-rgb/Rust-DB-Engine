@@ -15,6 +15,7 @@ use rustdb_protocol::{
     MAX_REQUEST, PROTOCOL_VERSION,
 };
 
+use crate::copies;
 use crate::{lock, Activity, HostFor, Place, SessionHandle, Shared};
 
 /// Rows are sent in messages of about this many bytes.
@@ -41,6 +42,7 @@ pub(crate) enum Event {
 pub(crate) enum Request {
     Execute(String, Row),
     Describe(Describe),
+    Follow { history: u64, after: u64 },
 }
 
 /// Tells a client why it is not served.
@@ -230,6 +232,7 @@ impl Client {
                 in_transaction: false,
                 running: None,
             })),
+            follower: Arc::default(),
         };
         if !shared.let_in(place.id, handle.clone()) {
             let _ = events.send(Event::ServerStops);
@@ -255,7 +258,7 @@ impl Client {
             place.id,
             &inbox,
             &answering,
-            &handle.activity,
+            &handle,
             &mut session,
             &mut writer,
         );
@@ -286,6 +289,13 @@ fn listen(mut reader: Box<dyn Read + Send>, session: &SessionHandle, answering: 
             Ok(Message::Execute(sql)) => Request::Execute(sql, Row::new()),
             Ok(Message::ExecuteWith { sql, values }) => Request::Execute(sql, values),
             Ok(Message::Describe(what)) => Request::Describe(what),
+            Ok(Message::Follow { history, after }) => Request::Follow { history, after },
+            Ok(Message::Applied(lsn)) => {
+                if let Some(follower) = lock(&session.follower).as_mut() {
+                    follower.applied = lsn;
+                }
+                continue;
+            }
             Ok(Message::Cancel) => {
                 lock(&session.running).stop();
                 continue;
@@ -358,12 +368,15 @@ fn answer(
     id: u64,
     inbox: &Receiver<Event>,
     answering: &AtomicBool,
-    activity: &Mutex<Activity>,
+    handle: &SessionHandle,
     session: &mut Session,
     writer: &mut Box<dyn Write + Send>,
 ) -> Ending {
+    let activity = &handle.activity;
+    let mut next = None;
     loop {
         let event = match shared.config.idle_transaction_timeout {
+            _ if next.is_some() => next.take(),
             Some(limit) if session.in_transaction() => match inbox.recv_timeout(limit) {
                 Err(RecvTimeoutError::Timeout) => {
                     return Ending::told(format!(
@@ -384,7 +397,7 @@ fn answer(
             Some(Event::Ended) => return Ending::told("an administrator ended the session"),
             None => return Ending::untold("its reader ended"),
         };
-        session.set_stop_signal(signal);
+        session.set_stop_signal(signal.clone());
         lock(activity).running = Some(Instant::now());
         let sent = match request {
             Request::Execute(sql, values) => execute(shared, id, session, (&sql, &values), writer),
@@ -399,7 +412,30 @@ fn answer(
                 };
                 write_message(writer, &message)
             }
+            Request::Follow { history: 0, .. } => match copies::send_copy(session, writer) {
+                Ok(()) => Ok(()),
+                Err(e) => write_message(writer, &Message::Failed((&e).into())),
+            },
+            Request::Follow { history, after } => {
+                let place = (history, after);
+                let follower = &handle.follower;
+                let sent = copies::send_commits(session, place, &signal, inbox, follower, writer);
+                *lock(follower) = None;
+                match sent {
+                    Ok(event) => {
+                        next = Some(event);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        shared.log(&format!("connection {id}: a copy cannot follow: {e}"));
+                        write_message(writer, &Message::Failed((&e).into()))
+                    }
+                }
+            }
         };
+        if next.is_some() {
+            continue; // Nothing more to answer.
+        }
         if session.engine().is_some_and(|engine| engine.is_stopped()) {
             shared.broken();
             return Ending::told("the server stopped after an internal error");

@@ -44,7 +44,15 @@ pub trait FileSystem: fmt::Debug + Send + Sync {
     /// Opens `path` and takes its exclusive lock: a second handle on the same file, in
     /// this process or another, is refused with [`Error::Locked`].
     fn open(&self, path: &Path, mode: OpenMode) -> Result<Box<dyn FileIo>>;
+    /// Opens a file, or creates it, without a lock: others may read it meanwhile.
+    fn open_shared(&self, path: &Path, create: bool) -> Result<Box<dyn FileIo>>;
     fn exists(&self, path: &Path) -> bool;
+    /// The files in a folder, in no order. An error if there is no such folder.
+    fn list(&self, dir: &Path) -> Result<Vec<PathBuf>>;
+    /// Makes a folder, and those above it, unless it exists.
+    fn create_dir(&self, dir: &Path) -> Result<()>;
+    /// Another handle on the same files.
+    fn share(&self) -> Arc<dyn FileSystem>;
     /// Gives a file a new name in one step, replacing a file of that name. After a crash
     /// the names are the old ones or the new ones; once this returns, the new ones.
     /// Neither file may be open.
@@ -117,8 +125,36 @@ impl FileSystem for OsFs {
         Ok(Box::new(OsFile { file }))
     }
 
+    fn open_shared(&self, path: &Path, create: bool) -> Result<Box<dyn FileIo>> {
+        let mut options = OpenOptions::new();
+        let file = options.read(true).write(true).create(create).open(path)?;
+        if create {
+            sync_parent(path)?;
+        }
+        Ok(Box::new(OsFile { file }))
+    }
+
     fn exists(&self, path: &Path) -> bool {
         path.exists()
+    }
+
+    fn list(&self, dir: &Path) -> Result<Vec<PathBuf>> {
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                files.push(entry.path());
+            }
+        }
+        Ok(files)
+    }
+
+    fn create_dir(&self, dir: &Path) -> Result<()> {
+        Ok(std::fs::create_dir_all(dir)?)
+    }
+
+    fn share(&self) -> Arc<dyn FileSystem> {
+        Arc::new(OsFs)
     }
 
     fn rename(&self, from: &Path, to: &Path) -> Result<()> {
@@ -181,6 +217,8 @@ struct MemState {
     /// After this many more steps every write and sync fails, as if the process had
     /// stopped there.
     fail_after: Option<u64>,
+    /// Writes to files whose names end like this fail (a full disk of their own).
+    full: Option<String>,
 }
 
 /// A simulated disk for tests. Cloning gives another handle on the same disk.
@@ -225,6 +263,11 @@ impl MemFs {
     /// After `steps` more writes, length changes or syncs, all of them fail.
     pub fn fail_after(&self, steps: u64) {
         self.state().fail_after = Some(steps);
+    }
+
+    /// Lets writes to files whose names end with `ending` fail, or none any more.
+    pub fn fill_disk_of(&self, ending: Option<&str>) {
+        self.state().full = ending.map(str::to_string);
     }
 
     /// Ends the failures set by [`MemFs::fail_after`].
@@ -324,6 +367,7 @@ fn apply(bytes: &mut Vec<u8>, op: &Pending, tear: Option<u64>) {
 struct MemHandle {
     fs: MemFs,
     path: PathBuf,
+    locks: bool,
 }
 
 impl MemHandle {
@@ -342,6 +386,10 @@ impl MemHandle {
     fn change(&mut self, op: Pending) -> io::Result<()> {
         let mut state = self.fs.state();
         MemHandle::step(&mut state)?;
+        let name = self.path.to_string_lossy();
+        if state.full.as_ref().is_some_and(|end| name.ends_with(end)) {
+            return Err(io::Error::other("simulated full disk"));
+        }
         let file = state.files.get_mut(&self.path).expect("open file exists");
         apply(&mut file.current, &op, None);
         file.pending.push(op);
@@ -392,7 +440,9 @@ impl FileIo for MemHandle {
 
 impl Drop for MemHandle {
     fn drop(&mut self) {
-        self.fs.state().open.remove(&self.path);
+        if self.locks {
+            self.fs.state().open.remove(&self.path);
+        }
     }
 }
 
@@ -430,11 +480,42 @@ impl FileSystem for MemFs {
         Ok(Box::new(MemHandle {
             fs: self.clone(),
             path: path.to_path_buf(),
+            locks: true,
+        }))
+    }
+
+    fn open_shared(&self, path: &Path, create: bool) -> Result<Box<dyn FileIo>> {
+        let mut state = self.state();
+        if !state.files.contains_key(path) {
+            if !create {
+                return Err(Error::Io(io::Error::from(ErrorKind::NotFound)));
+            }
+            MemHandle::step(&mut state)?;
+            state.files.insert(path.to_path_buf(), MemFile::default());
+        }
+        Ok(Box::new(MemHandle {
+            fs: self.clone(),
+            path: path.to_path_buf(),
+            locks: false,
         }))
     }
 
     fn exists(&self, path: &Path) -> bool {
         self.state().files.contains_key(path)
+    }
+
+    fn list(&self, dir: &Path) -> Result<Vec<PathBuf>> {
+        let state = self.state();
+        let inside = state.files.keys().filter(|p| p.parent() == Some(dir));
+        Ok(inside.cloned().collect())
+    }
+
+    fn create_dir(&self, _: &Path) -> Result<()> {
+        Ok(())
+    }
+
+    fn share(&self) -> Arc<dyn FileSystem> {
+        Arc::new(self.clone())
     }
 
     fn rename(&self, from: &Path, to: &Path) -> Result<()> {

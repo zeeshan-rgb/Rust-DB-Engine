@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use rustdb_catalog::{Row, Value};
 use rustdb_common::{Error, Result};
 use rustdb_execution::StatementResult;
+use rustdb_storage::{page_from, Commit, Page, PageId};
 
 use crate::frame::{read_message, write_message, FrameError};
 use crate::message::{Describe, Message, PROTOCOL_VERSION};
@@ -25,6 +26,12 @@ use crate::MAX_REPLY;
 
 /// How long connecting may take, the answer to the first message included.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long a server may be silent while it sends a copy.
+const COPY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a server that is followed may be silent.
+const SILENCE: Duration = Duration::from_secs(10);
 
 /// Who connects.
 #[derive(Clone, Default)]
@@ -240,6 +247,54 @@ impl Client {
         answer
     }
 
+    /// Closes the connection from another thread, whatever this one waits for.
+    pub fn control(&self) -> Control {
+        self.control.clone()
+    }
+
+    /// Has the server send a copy of its database, page by page. A page can come again;
+    /// the last one counts. Page 0 comes last.
+    pub fn fetch_copy(&mut self, mut put: impl FnMut(Page) -> Result<()>) -> Result<()> {
+        self.send(&Message::Follow {
+            history: 0,
+            after: 0,
+        })?;
+        loop {
+            match self.receive_within(COPY_TIMEOUT)? {
+                Message::Pages(pages) => {
+                    for (id, bytes) in pages {
+                        put(page_from(PageId(id), &bytes)?)?;
+                    }
+                }
+                Message::Copied => break,
+                Message::Failed(failure) => return Err(failure.into()),
+                other => return Err(self.unexpected(&other)),
+            }
+        }
+        match self.receive_within(COPY_TIMEOUT)? {
+            Message::Ready { .. } => Ok(()),
+            other => Err(self.unexpected(&other)),
+        }
+    }
+
+    /// Has the server send all commits after `after` of history `history`, from now on.
+    /// The connection is for nothing else then.
+    pub fn follow(mut self, history: u64, after: u64) -> Result<Following> {
+        self.send(&Message::Follow { history, after })?;
+        Ok(Following {
+            client: self,
+            unread: Vec::new(),
+        })
+    }
+
+    /// [`Client::receive`], but the server must say something within `time`.
+    fn receive_within(&mut self, time: Duration) -> Result<Message> {
+        self.control.read_until(Instant::now().checked_add(time));
+        let message = self.receive();
+        self.control.read_until(None);
+        message
+    }
+
     fn send(&mut self, message: &Message) -> Result<()> {
         if let Some(why) = &self.gone {
             return Err(Error::Disconnected(why.clone()));
@@ -302,6 +357,54 @@ impl Client {
         self.in_transaction = false;
         self.control.close();
         Error::Disconnected(why)
+    }
+}
+
+/// What a server sends to whoever follows it.
+#[derive(Debug)]
+pub enum News {
+    Commits(Vec<Commit>),
+    /// See [`Message::Position`].
+    Position {
+        lsn: u64,
+        time: u64,
+    },
+}
+
+/// A connection from [`Client::follow`].
+pub struct Following {
+    client: Client,
+    /// The beginning of a commit.
+    unread: Vec<u8>,
+}
+
+impl Following {
+    /// Waits for news. A server that lives says something every second.
+    pub fn wait(&mut self) -> Result<News> {
+        loop {
+            match self.client.receive_within(SILENCE)? {
+                Message::Commits(bytes) => {
+                    self.unread.extend(bytes);
+                    let (mut commits, mut at) = (Vec::new(), 0);
+                    while let Some((commit, len)) = Commit::decode(&self.unread[at..])? {
+                        commits.push(commit);
+                        at += len;
+                    }
+                    self.unread.drain(..at);
+                    if !commits.is_empty() {
+                        return Ok(News::Commits(commits));
+                    }
+                }
+                Message::Position { lsn, time } => return Ok(News::Position { lsn, time }),
+                Message::Failed(failure) => return Err(failure.into()),
+                other => return Err(self.client.unexpected(&other)),
+            }
+        }
+    }
+
+    /// Tells the server what is safely here.
+    pub fn applied(&mut self, lsn: u64) -> Result<()> {
+        self.client.send(&Message::Applied(lsn))
     }
 }
 

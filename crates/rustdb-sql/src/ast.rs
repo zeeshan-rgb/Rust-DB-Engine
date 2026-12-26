@@ -141,6 +141,8 @@ pub enum Statement {
     StopSession {
         id: u64,
     },
+    /// `PROMOTE`: a copy becomes a database of its own (Phase 14).
+    Promote,
 }
 
 /// What is kept as a definition: `CREATE`, `DROP` and `SHOW` say which.
@@ -960,6 +962,7 @@ impl fmt::Display for Statement {
             Statement::ShowStatus => write!(f, "SHOW STATUS"),
             Statement::ShowSessions => write!(f, "SHOW SESSIONS"),
             Statement::StopSession { id } => write!(f, "STOP SESSION {id}"),
+            Statement::Promote => write!(f, "PROMOTE"),
         }
     }
 }

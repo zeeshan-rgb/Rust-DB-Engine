@@ -7,11 +7,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rustdb_common::time::utc_now;
+use rustdb_common::time::{interval, utc_now};
 use rustdb_common::{Error, Result};
 use rustdb_execution::{Audit, Engine};
 use rustdb_protocol::{Client, Login, TlsClient, TlsServer, DEFAULT_PORT};
-use rustdb_server::{Backups, Config, Server};
+use rustdb_server::{fetch_copy, Backups, Config, Follow, Server};
+use rustdb_storage::{FileKind, HistoryOptions};
 use rustdb_web::{Web, WebConfig, DEFAULT_WEB_PORT};
 
 use crate::shell::{Interrupt, Options, Output, Shell, StdOutput, Target};
@@ -45,6 +46,10 @@ Backups, while clients go on:
                                 backups named <database>-<date>-<time>.rdb (default: keep
                                 all)
 
+History, for restoring to any moment and for copies (docs/phase14/OPERATIONS_GUIDE.md):
+  --history <DIR>               Keep every change in files in this folder
+  --keep-history <TIME>         Delete them when they are older (default 7d)
+
 Other computers can connect if the database has users and there is a certificate:
   --listen <IP>                 Address to listen on (0.0.0.0: all of this computer's)
   --tls-cert <FILE>             Certificate (PEM). Then every connection is encrypted
@@ -64,6 +69,23 @@ Options:
   --ca <FILE>             Encrypt, and trust the certificates in FILE (PEM) only
   -c, --command <SQL>     Run SQL and leave, instead of reading statements";
 
+pub const FOLLOW_HELP: &str = "\
+Usage: rustdb follow <FILE> --from <ADDRESS> [OPTIONS]
+
+Serves FILE as a copy of the database of another server (started with --history), and keeps
+it up to date. If FILE does not exist, the copy is fetched first. Clients can read it.
+When the other server is lost for good, PROMOTE (in `rustdb connect`) makes the copy a main
+database that can be changed.
+
+Options:
+  --from <ADDRESS>        The server to follow: HOST:PORT, HOST or :PORT
+  --user <NAME>           An administrator there. The password is asked for, unless it is in
+                          the environment variable RUSTDB_PASSWORD
+  --password-file <FILE>  Read the password from the first line of FILE
+  --ca <FILE>             Encrypt, and trust the certificates in FILE (PEM) only
+
+and those of `rustdb serve` (rustdb serve --help), but not --history.";
+
 pub const STUDIO_HELP: &str = "\
 Usage: rustdb studio <FILE> [OPTIONS]
 
@@ -79,6 +101,7 @@ pub struct Serve {
     pub key: Option<PathBuf>,
     pub audit_log: Option<PathBuf>,
     pub web_port: Option<u16>,
+    pub history: Option<HistoryOptions>,
 }
 
 fn wrong(what: impl std::fmt::Display) -> Error {
@@ -93,6 +116,7 @@ impl Serve {
         let (mut certificate, mut key, mut audit_log) = (None, None, None);
         let mut web_port = None;
         let (mut folder, mut every, mut keep) = (None, None, None);
+        let (mut history, mut history_keep) = (None, None);
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             if !arg.starts_with("--") {
@@ -130,13 +154,22 @@ impl Serve {
                     folder = Some(PathBuf::from(value("a folder")?));
                     continue;
                 }
-                "--backup-every" => {
+                "--history" => {
+                    history = Some(PathBuf::from(value("a folder")?));
+                    continue;
+                }
+                "--backup-every" | "--keep-history" => {
                     let time = value("a time")?;
-                    every = Some(interval(time).ok_or_else(|| {
+                    let time = interval(time).ok_or_else(|| {
                         wrong(format!(
                             "{arg} needs a time like 30m, 24h or 7d, not {time}"
                         ))
-                    })?);
+                    })?;
+                    if arg == "--backup-every" {
+                        every = Some(time);
+                    } else {
+                        history_keep = Some(time);
+                    }
                     continue;
                 }
                 _ => {}
@@ -175,6 +208,15 @@ impl Serve {
         if every.is_some() && folder.is_none() {
             return Err(wrong("--backup-every needs --backup-dir"));
         }
+        if history_keep.is_some() && history.is_none() {
+            return Err(wrong("--keep-history goes with --history"));
+        }
+        let history = history.map(|dir| {
+            HistoryOptions::new(
+                dir,
+                history_keep.unwrap_or(Duration::from_secs(7 * 24 * 60 * 60)),
+            )
+        });
         config.backups = folder.map(|folder| Backups {
             folder,
             every,
@@ -190,7 +232,76 @@ impl Serve {
             key,
             audit_log,
             web_port,
+            history,
         })
+    }
+
+    /// The arguments after `follow`: those of a server, and which one it follows.
+    pub fn parse_follow(args: &[String]) -> Result<Serve> {
+        let (mut own, mut from, mut serve) = (Vec::new(), None, Vec::new());
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            let needs = || wrong(format!("{arg} needs a value"));
+            match arg.as_str() {
+                "--from" => from = Some(args.next().ok_or_else(needs)?.clone()),
+                "--user" | "--password-file" | "--ca" => {
+                    own.push(arg.clone());
+                    own.push(args.next().ok_or_else(needs)?.clone());
+                }
+                _ => serve.push(arg.clone()),
+            }
+        }
+        own.push(from.ok_or_else(|| wrong("follow needs --from ADDRESS"))?);
+        let connect = Connect::parse(&own)?;
+        let mut serve = Serve::parse(&serve)?;
+        if serve.history.is_some() {
+            return Err(wrong(
+                "the server that is followed keeps the history, not the copy",
+            ));
+        }
+        serve.config.follow = Some(Follow {
+            login: connect.login()?,
+            address: connect.address,
+        });
+        Ok(serve)
+    }
+
+    /// Opens the file, or gets it first if it is to be a copy.
+    fn open(&self) -> Result<Engine> {
+        let path = Path::new(&self.file);
+        let say = |line: std::fmt::Arguments| {
+            let _ = writeln!(std::io::stderr().lock(), "{line}");
+        };
+        if let (Some(follow), false) = (&self.config.follow, path.exists()) {
+            say(format_args!("fetching a copy from {}", follow.address));
+            say(format_args!("{}", fetch_copy(path, follow)?));
+        }
+        if !path.exists() {
+            return Err(wrong(format!(
+                "{} does not exist: create it with `rustdb create {}`",
+                self.file, self.file
+            )));
+        }
+        let engine = match &self.history {
+            Some(history) => Engine::open_with_history(path, history.clone())?,
+            None => Engine::open(path)?,
+        };
+        let copy = engine.facts().kind == FileKind::Copy;
+        match (&self.config.follow, copy) {
+            (Some(_), false) => {
+                return Err(wrong(format!(
+                    "{} is not a copy: to make one, give the name of a file that does not exist",
+                    self.file
+                )))
+            }
+            (None, true) => say(format_args!(
+                "{} is a copy. It is served, but follows no server (rustdb follow), and can only \
+                 be read until PROMOTE",
+                self.file
+            )),
+            _ => {}
+        }
+        Ok(engine)
     }
 
     /// The arguments after `studio`: a server only the browser needs to find.
@@ -214,13 +325,7 @@ impl Serve {
                 std::process::exit(130);
             }
         })?;
-        if !Path::new(&self.file).exists() {
-            return Err(wrong(format!(
-                "{} does not exist: create it with `rustdb create {}`",
-                self.file, self.file
-            )));
-        }
-        let engine = Engine::open(&self.file)?;
+        let engine = self.open()?;
         let mut config = self.config;
         if let (Some(certificate), Some(key)) = (&self.certificate, &self.key) {
             config.tls = Some(TlsServer::from_files(certificate, key)?);
@@ -284,21 +389,6 @@ impl Serve {
         }
         stopped
     }
-}
-
-/// `30m`, `24h` or `7d`: at least a minute, at most ten years.
-fn interval(text: &str) -> Option<Duration> {
-    let (number, unit) = text.split_at_checked(text.len().checked_sub(1)?)?;
-    let unit = match unit {
-        "m" => 60,
-        "h" => 60 * 60,
-        "d" => 24 * 60 * 60,
-        _ => return None,
-    };
-    let seconds = number.parse::<u64>().ok()?.checked_mul(unit)?;
-    (60..=3650 * 24 * 60 * 60)
-        .contains(&seconds)
-        .then(|| Duration::from_secs(seconds))
 }
 
 /// Shows security events on stderr, and appends them to a file.
@@ -387,13 +477,17 @@ impl Connect {
         Ok(Some(password))
     }
 
-    /// Runs the shell. Returns whether every statement succeeded.
-    pub fn run(self) -> Result<bool> {
-        let login = Login {
+    fn login(&self) -> Result<Login> {
+        Ok(Login {
             user: self.user.clone(),
             password: self.password()?,
             trust: self.ca.as_deref().map(TlsClient::trusting).transpose()?,
-        };
+        })
+    }
+
+    /// Runs the shell. Returns whether every statement succeeded.
+    pub fn run(self) -> Result<bool> {
+        let login = self.login()?;
         let client = Client::connect(&self.address, &login)?;
         let mut out = StdOutput;
         if let Some(sql) = self.command {

@@ -12,7 +12,7 @@ pub mod message;
 pub mod tls;
 mod transport;
 
-pub use client::{Canceller, Client, Login};
+pub use client::{Canceller, Client, Following, Login, News};
 pub use frame::{read_message, write_message, FrameError};
 pub use message::{Describe, Failure, Message, MAGIC, PROTOCOL_VERSION};
 pub use tls::{TlsClient, TlsServer};

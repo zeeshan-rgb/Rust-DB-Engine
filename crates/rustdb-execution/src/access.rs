@@ -230,6 +230,7 @@ fn needs(statement: &Statement) -> Needs {
         Statement::Backup { .. }
         | Statement::ShowStatus
         | Statement::ShowSessions
+        | Statement::Promote
         | Statement::StopSession { .. } => return Needs::Admin("manage the server"),
     }
     Needs::Tables(names.tables)

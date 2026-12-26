@@ -39,9 +39,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
-use rustdb_catalog::{copy_database, BackupReport, Database, Facts, Pause, Users};
+use rustdb_catalog::{copy_database, send_copy, BackupReport, Database, Facts, Pause, Users};
 use rustdb_common::{Error, Result, StopSignal, Watch};
-use rustdb_storage::OsFs;
+use rustdb_storage::{Commit, History, HistoryOptions, OsFs, Page};
 
 /// How long a connection waits for the writer token by default (decision D5).
 pub const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -69,6 +69,8 @@ struct Shared {
     users: Mutex<Arc<Users>>,
     /// As the last statement left them, for the same reason.
     facts: Mutex<Facts>,
+    /// Where the commits are kept, if they are (Phase 14).
+    history: Option<Arc<History>>,
 }
 
 /// Who may do what, and who waits for it.
@@ -118,6 +120,12 @@ impl Engine {
         Ok(Engine::new(Database::open(&path)?, path.as_ref()))
     }
 
+    /// [`Engine::open`], keeping a history of all commits from now on.
+    pub fn open_with_history(path: impl AsRef<Path>, options: HistoryOptions) -> Result<Engine> {
+        let db = Database::open_with_history(&OsFs, path.as_ref(), options)?;
+        Ok(Engine::new(db, path.as_ref()))
+    }
+
     /// Creates a new database file. Fails if it exists.
     pub fn create(path: impl AsRef<Path>) -> Result<Engine> {
         Ok(Engine::new(Database::create(&path)?, path.as_ref()))
@@ -132,6 +140,7 @@ impl Engine {
                 queues: Mutex::default(),
                 users: Mutex::new(Arc::clone(db.users_shared())),
                 facts: Mutex::new(db.facts()),
+                history: db.history().cloned(),
                 db: Mutex::new(Some(db)),
             }),
         }
@@ -140,6 +149,11 @@ impl Engine {
     /// The database file.
     pub fn path(&self) -> &Path {
         &self.shared.path
+    }
+
+    /// The history of changes, if one is kept.
+    pub fn history(&self) -> Option<&Arc<History>> {
+        self.shared.history.as_ref()
     }
 
     /// Sizes and counters, as the last statement left them. Does not wait for a turn.
@@ -339,6 +353,35 @@ impl Connection {
             let mut turn = self.shared.turn(Some(&stop))?;
             f(turn.database()?)
         })
+    }
+
+    /// Gives a copy of the database, as one commit leaves it, to `put`, page by page, while
+    /// the others go on. See [`send_copy`].
+    pub fn send_copy(&mut self, put: impl FnMut(&mut Page) -> Result<()>) -> Result<()> {
+        let stop = self.stop.clone().unwrap_or_default();
+        send_copy(&stop, put, |f| {
+            let mut turn = self.shared.turn(Some(&stop))?;
+            f(turn.database()?)
+        })?;
+        Ok(())
+    }
+
+    /// Repeats commits of the server this database is a copy of, each in a turn of its
+    /// own, and forces them to disk. Returns the last one that is there.
+    pub fn apply(&mut self, commits: &[Commit]) -> Result<u64> {
+        let _token = self.token()?;
+        for commit in commits {
+            self.shared.turn(None)?.database()?.apply(commit)?;
+        }
+        let mut turn = self.shared.turn(None)?;
+        let db = turn.database()?;
+        db.sync()?;
+        Ok(db.facts().last_lsn)
+    }
+
+    /// Makes a copy a database of its own (`PROMOTE`).
+    pub fn promote(&mut self) -> Result<()> {
+        self.exclusive(Database::promote)
     }
 
     /// Waits for this connection's turn, then runs `f`, which stops when the signal is

@@ -1,0 +1,39 @@
+# Looks for input that makes RustDB panic or hang (docs/phase14/PRODUCTION_DESIGN.md §7).
+name: Fuzz
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 3 * * 0" # Sundays, longer.
+  workflow_dispatch:
+
+jobs:
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [sql, protocol, web, json, database, log, history]
+    env:
+      SECONDS_EACH: ${{ github.event_name == 'push' && 60 || 1800 }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Seeds
+        run: cargo run -p rustdb-fuzz --bin fuzz-seeds -- fuzz/seeds
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Fuzz
+        run: |
+          mkdir -p fuzz/corpus/${{ matrix.target }}
+          cargo +nightly fuzz run ${{ matrix.target }} fuzz/corpus/${{ matrix.target }} \
+            fuzz/seeds/${{ matrix.target }} -- -max_total_time=$SECONDS_EACH -timeout=20 \
+            -rss_limit_mb=4096 -max_len=200000
+      - name: Keep the input that failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failed-${{ matrix.target }}
+          path: fuzz/artifacts

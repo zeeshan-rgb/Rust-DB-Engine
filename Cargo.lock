@@ -305,6 +305,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustdb-fuzz"
+version = "0.0.1"
+dependencies = [
+ "rustdb-catalog",
+ "rustdb-common",
+ "rustdb-execution",
+ "rustdb-protocol",
+ "rustdb-sql",
+ "rustdb-storage",
+ "rustdb-web",
+]
+
+[[package]]
 name = "rustdb-index"
 version = "0.0.1"
 dependencies = [
@@ -319,6 +332,7 @@ dependencies = [
  "rustdb-catalog",
  "rustdb-common",
  "rustdb-execution",
+ "rustdb-storage",
  "rustls",
  "rustls-graviola",
 ]

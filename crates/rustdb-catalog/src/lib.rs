@@ -13,6 +13,7 @@
 //! - [`definitions`]: views, triggers and functions (Phase 13)
 //! - [`words`]: words of a text, for full-text search (Phase 13)
 //! - [`backup`]: copying a database while it is used (Phase 11)
+//! - [`mod@restore`]: a backup brought forward with the history; copies (Phase 14)
 //! - [`compact`], [`dump`]: a smaller file, and an SQL script (Phase 11)
 //! - [`Database`]: one handle that ties it together (used by Phase 4)
 //!
@@ -30,6 +31,7 @@ pub mod dump;
 pub mod heap;
 pub mod index;
 pub mod key;
+pub mod restore;
 pub mod row;
 pub mod slotted;
 pub mod stats;
@@ -40,7 +42,7 @@ pub mod words;
 #[cfg(test)]
 pub(crate) mod testutil;
 
-pub use backup::{copy_database, copy_file, BackupReport};
+pub use backup::{copy_database, copy_file, send_copy, BackupReport};
 pub use catalog::{
     catalog_record_size, primary_key_index_name, IndexInfo, TableInfo, MAX_CATALOG_RECORD_SIZE,
     MAX_INDEX_COLUMNS,
@@ -55,6 +57,7 @@ pub use dump::create_index_sql;
 pub use heap::RowId;
 pub use index::{IndexScan, UpgradeReport};
 pub use key::{decode_key, encode_key, MAX_KEY_SIZE};
+pub use restore::{restore, IncomingCopy, RestoreReport};
 pub use rustdb_index::KeyBound;
 pub use stats::{
     histogram_key, AnalyzeReport, ColumnStatistics, IndexStatistics, TableStatistics,

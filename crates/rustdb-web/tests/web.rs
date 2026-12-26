@@ -247,7 +247,7 @@ fn results_values_and_errors() {
 #[test]
 fn sessions_keep_transactions_and_end() {
     let test = Test::new(true, |config| {
-        config.idle_session = Duration::from_millis(700)
+        config.idle_session = Duration::from_millis(2_000)
     });
     let (status, _, json) = test.send("GET", "/api/v1/status", &[], "");
     assert!(status == 200 && json.get("login") == Some(&Json::Boolean(true)));

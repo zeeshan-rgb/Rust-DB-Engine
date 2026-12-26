@@ -16,6 +16,7 @@
 mod backups;
 mod connection;
 mod connector;
+mod copies;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
@@ -26,15 +27,18 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rustdb_catalog::{BackupReport, Row, Value};
-use rustdb_common::time::utc_now;
+use rustdb_common::time::{utc, utc_now};
 use rustdb_common::{Error, Result, StopSignal};
 use rustdb_execution::{Audit, Connection, Engine, Host};
 use rustdb_protocol::{Control, TlsServer, Transport, DEFAULT_PORT};
+use rustdb_storage::FileKind;
 
 pub use backups::Backups;
 use backups::Keeper;
 use connection::Event;
 pub use connector::Connector;
+pub use copies::{fetch_copy, Follow};
+use copies::{Followed, Follower};
 
 /// How the server behaves. The defaults are those of `rustdb serve`.
 #[derive(Clone)]
@@ -67,6 +71,8 @@ pub struct Config {
     pub tls: Option<TlsServer>,
     /// Without it, BACKUP is refused.
     pub backups: Option<Backups>,
+    /// The server that the database is a copy of, to be followed.
+    pub follow: Option<Follow>,
 }
 
 impl Default for Config {
@@ -85,6 +91,7 @@ impl Default for Config {
             audit: Arc::new(|_| {}),
             tls: None,
             backups: None,
+            follow: None,
         }
     }
 }
@@ -96,6 +103,8 @@ pub struct Server {
     listener: Option<JoinHandle<()>>,
     /// Makes the automatic backups.
     backups: Option<JoinHandle<()>>,
+    /// Deletes old history.
+    history: Option<JoinHandle<()>>,
 }
 
 pub(crate) struct Shared {
@@ -112,6 +121,9 @@ pub(crate) struct Shared {
     /// Stops the automatic backup that is being made.
     stop_backup: StopSignal,
     started: String,
+    /// Held while commits of the followed server are repeated.
+    applying: Mutex<()>,
+    followed: Mutex<Followed>,
     pub(crate) statements: AtomicU64,
 }
 
@@ -136,6 +148,8 @@ pub(crate) struct SessionHandle {
     /// The signal of the request being answered, or of the last one.
     pub(crate) running: Arc<Mutex<StopSignal>>,
     pub(crate) activity: Arc<Mutex<Activity>>,
+    /// Set if it is a copy that follows this server.
+    pub(crate) follower: Arc<Mutex<Option<Follower>>>,
 }
 
 /// What SHOW SESSIONS tells about a connection. Never its SQL.
@@ -194,6 +208,8 @@ impl Server {
             backups,
             stop_backup: StopSignal::new(),
             started: utc_now(),
+            applying: Mutex::default(),
+            followed: Mutex::default(),
             statements: AtomicU64::new(0),
         });
         let backups = match shared.backups.as_ref().and_then(Keeper::every) {
@@ -204,6 +220,22 @@ impl Server {
             }
             None => None,
         };
+        let kept = shared.engine().and_then(|e| e.history().cloned());
+        let history = match kept {
+            Some(history) => {
+                let shared = Arc::clone(&shared);
+                let thread = thread::Builder::new().name("history".into());
+                Some(thread.spawn(move || shared.tidy_history(&history))?)
+            }
+            None => None,
+        };
+        if let Some(follow) = shared.config.follow.clone() {
+            // Not joined: it may be waiting for a computer that does not answer. Once the
+            // engine is taken away it touches nothing.
+            let shared = Arc::clone(&shared);
+            let thread = thread::Builder::new().name("follow".into());
+            thread.spawn(move || shared.follow(&follow))?;
+        }
         let accepting = Arc::clone(&shared);
         let listener = thread::Builder::new()
             .name("listener".into())
@@ -213,6 +245,7 @@ impl Server {
             address,
             listener: Some(listener),
             backups,
+            history,
         })
     }
 
@@ -308,6 +341,11 @@ impl Server {
         if let Some(backups) = self.backups.take() {
             let _ = backups.join();
         }
+        if let Some(history) = self.history.take() {
+            let _ = history.join();
+        }
+        lock(&shared.followed).close();
+        let _applying = lock(&shared.applying);
         match lock(&shared.engine).take() {
             Some(engine) => engine.close(),
             None => Ok(()),
@@ -412,7 +450,7 @@ impl Host for HostFor {
     fn status(&self) -> Vec<(String, String)> {
         let shared = &self.shared;
         let backup = shared.backups.as_ref().map(Keeper::last);
-        [
+        let mut status = [
             ("running since", shared.started.clone()),
             (
                 "clients",
@@ -432,7 +470,47 @@ impl Host for HostFor {
             ),
         ]
         .map(|(name, value)| (name.to_string(), value))
-        .to_vec()
+        .to_vec();
+        let Some(engine) = shared.engine() else {
+            return status;
+        };
+        let facts = engine.facts();
+        if let Some(follow) = &shared.config.follow {
+            if facts.kind == FileKind::Copy {
+                let state = lock(&shared.followed).describe(facts.last_lsn);
+                status.push((format!("follows {}", follow.address), state));
+            }
+        }
+        let Some(history) = engine.history() else {
+            status.push(("history".into(), "not kept".into()));
+            return status;
+        };
+        let (last, time) = history.position();
+        status.push((
+            "history".into(),
+            match history.failure() {
+                Some(why) => format!("CANNOT BE WRITTEN: {why}"),
+                None if time == 0 => format!("in {}", history.dir().display()),
+                None => format!("in {}, to {}", history.dir().display(), utc(time / 1000)),
+            },
+        ));
+        for handle in lock(&shared.connections).open.values() {
+            let Some(session) = &handle.session else {
+                continue;
+            };
+            let Some(applied) = lock(&session.follower).as_ref().map(|f| f.applied) else {
+                continue;
+            };
+            let behind = last.saturating_sub(applied);
+            status.push((
+                format!("copy at {}", lock(&session.activity).address),
+                match behind {
+                    0 => "up to date".into(),
+                    n => format!("{n} log records behind"),
+                },
+            ));
+        }
+        status
     }
 
     fn sessions(&self) -> Vec<Row> {

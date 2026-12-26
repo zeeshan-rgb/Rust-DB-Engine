@@ -5,13 +5,13 @@
 //! before anything is reserved, and bytes left over are an error.
 
 use rustdb_catalog::{Row, Value};
-use rustdb_common::{Error, Result};
+use rustdb_common::{Error, Result, PAGE_SIZE};
 
 /// The first bytes of a client's first message.
 pub const MAGIC: &[u8; 6] = b"RUSTDB";
 
 /// Goes up with every change that an older client or server would not understand.
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 
 /// What a [`Message::Describe`] asks for.
 #[derive(Clone, Debug, PartialEq)]
@@ -44,6 +44,14 @@ pub enum Message {
     /// Answered with `Text` or `Failed`, then `Ready`.
     Describe(Describe),
     Bye,
+    /// Send every commit after `after`, for as long as the connection lasts; or, if
+    /// `history` is 0, a whole copy of the database once (version 4).
+    Follow {
+        history: u64,
+        after: u64,
+    },
+    /// The follower has the commits up to here on disk. Has no answer.
+    Applied(u64),
 
     // From the server:
     /// The client is let in.
@@ -74,6 +82,19 @@ pub enum Message {
     Text(String),
     /// The server closes the connection, and why.
     Closing(String),
+    /// Pages of a copy: number and bytes. One can come again; the last one counts.
+    Pages(Vec<(u32, Vec<u8>)>),
+    /// The copy is complete.
+    Copied,
+    /// Commits of the history, as `rustdb_storage::Commit` encodes them; one can go on in
+    /// the next message.
+    Commits(Vec<u8>),
+    /// The last commit there is, and the server's clock (milliseconds since 1970). Also
+    /// tells that the server lives.
+    Position {
+        lsn: u64,
+        time: u64,
+    },
 }
 
 /// An [`Error`] on its way through the network: its kind and its text.
@@ -128,6 +149,8 @@ const CANCEL: u8 = 4;
 const DESCRIBE: u8 = 5;
 const BYE: u8 = 6;
 const EXECUTE_WITH: u8 = 7;
+const FOLLOW: u8 = 8;
+const APPLIED: u8 = 9;
 const WELCOME: u8 = 64;
 const ASK_PASSWORD: u8 = 65;
 const COLUMNS: u8 = 66;
@@ -140,6 +163,10 @@ const FAILED: u8 = 72;
 const READY: u8 = 73;
 const TEXT: u8 = 74;
 const CLOSING: u8 = 75;
+const PAGES: u8 = 76;
+const COPIED: u8 = 77;
+const COMMITS: u8 = 78;
+const POSITION: u8 = 79;
 
 const NULL: u8 = 0;
 const INTEGER: u8 = 1;
@@ -224,6 +251,33 @@ impl Message {
                 }
             }
             Message::Bye => out.push(BYE),
+            Message::Follow { history, after } => {
+                out.push(FOLLOW);
+                out.extend(history.to_le_bytes());
+                out.extend(after.to_le_bytes());
+            }
+            Message::Applied(lsn) => {
+                out.push(APPLIED);
+                out.extend(lsn.to_le_bytes());
+            }
+            Message::Pages(pages) => {
+                out.push(PAGES);
+                out.extend((pages.len() as u32).to_le_bytes());
+                for (id, bytes) in pages {
+                    out.extend(id.to_le_bytes());
+                    out.extend(bytes);
+                }
+            }
+            Message::Copied => out.push(COPIED),
+            Message::Commits(bytes) => {
+                out.push(COMMITS);
+                out.extend(bytes);
+            }
+            Message::Position { lsn, time } => {
+                out.push(POSITION);
+                out.extend(lsn.to_le_bytes());
+                out.extend(time.to_le_bytes());
+            }
             Message::Welcome {
                 version,
                 server,
@@ -307,6 +361,27 @@ impl Message {
                 other => return Err(malformed(&format!("unknown description {other}"))),
             }),
             BYE => Message::Bye,
+            FOLLOW => Message::Follow {
+                history: r.u64()?,
+                after: r.u64()?,
+            },
+            APPLIED => Message::Applied(r.u64()?),
+            PAGES => {
+                let mut pages = Vec::new();
+                for _ in 0..r.u32()? {
+                    pages.push((r.u32()?, r.take(PAGE_SIZE)?.to_vec()));
+                }
+                Message::Pages(pages)
+            }
+            COPIED => Message::Copied,
+            COMMITS => {
+                let all = r.0.len();
+                Message::Commits(r.take(all)?.to_vec())
+            }
+            POSITION => Message::Position {
+                lsn: r.u64()?,
+                time: r.u64()?,
+            },
             WELCOME => Message::Welcome {
                 version: r.u16()?,
                 server: r.text()?,
@@ -371,6 +446,12 @@ impl Message {
             Message::Cancel => "Cancel",
             Message::Describe(_) => "Describe",
             Message::Bye => "Bye",
+            Message::Follow { .. } => "Follow",
+            Message::Applied(_) => "Applied",
+            Message::Pages(_) => "Pages",
+            Message::Copied => "Copied",
+            Message::Commits(_) => "Commits",
+            Message::Position { .. } => "Position",
             Message::Welcome { .. } => "Welcome",
             Message::AskPassword => "AskPassword",
             Message::Columns(_) => "Columns",

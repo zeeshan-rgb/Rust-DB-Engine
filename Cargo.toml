@@ -13,7 +13,10 @@ members = [
     "crates/rustdb-web",
     "crates/rustdb-client",
     "crates/rustdb-cli",
+    "crates/rustdb-fuzz",
 ]
+# Needs nightly Rust: run by .github/workflows/fuzz.yml.
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.0.1"

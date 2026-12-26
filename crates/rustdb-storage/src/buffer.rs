@@ -28,12 +28,13 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 
-use rustdb_common::{debug, warn, Error, Result, FORMAT_VERSION};
+use rustdb_common::{debug, time::unix_millis, warn, Error, Result, FORMAT_VERSION};
 
 use crate::bytes::put_u32;
 use crate::disk::{next_free, next_page_id, DiskManager, StorageReport, NEXT_FREE_AT};
 use crate::fs::{FileSystem, OsFs};
-use crate::header::{new_database_id, DatabaseHeader};
+use crate::header::{new_database_id, DatabaseHeader, FileKind};
+use crate::history::{self, Commit, History, HistoryOptions};
 use crate::page::{Lsn, Page, PageId, PageType};
 use crate::wal::{wal_path, Recovered, Wal};
 
@@ -143,6 +144,8 @@ pub struct BufferPool {
     views: Vec<OpenView>,
     /// The one that reads in the committed view use now.
     view: Option<View>,
+    /// Where commits are kept beyond the log, if they are (Phase 14).
+    history: Option<Arc<History>>,
 }
 
 /// The state after one commit, kept readable for a statement that lets others go on
@@ -214,6 +217,7 @@ impl BufferPool {
             copy: Weak::new(),
             views: Vec::new(),
             view: None,
+            history: None,
         }
     }
 
@@ -322,7 +326,20 @@ impl BufferPool {
 
     pub fn open_in(fs: &dyn FileSystem, path: &Path, capacity: usize) -> Result<BufferPool> {
         BufferPool::check_capacity(capacity)?;
-        BufferPool::open_logged(fs, path, DiskManager::open_in(fs, path)?, capacity)
+        BufferPool::open_logged(fs, path, DiskManager::open_in(fs, path)?, capacity, None)
+    }
+
+    /// [`BufferPool::open_in`], keeping a history of all commits from now on. What the log
+    /// holds and the history does not is added to it.
+    pub fn open_with_history(
+        fs: &dyn FileSystem,
+        path: &Path,
+        capacity: usize,
+        options: HistoryOptions,
+    ) -> Result<BufferPool> {
+        BufferPool::check_capacity(capacity)?;
+        let disk = DiskManager::open_in(fs, path)?;
+        BufferPool::open_logged(fs, path, disk, capacity, Some(options))
     }
 
     /// Opens a file that has a log (format 3 or later), replaying the log if needed.
@@ -331,11 +348,12 @@ impl BufferPool {
         path: &Path,
         disk: DiskManager,
         capacity: usize,
+        history: Option<HistoryOptions>,
     ) -> Result<BufferPool> {
         let header = *disk.header();
         let log = wal_path(path);
         let (wal, recovered) = if fs.exists(&log) {
-            Wal::open(fs, &log, header.database_id)?
+            Wal::open(fs, &log, header.database_id, history.is_some())?
         } else {
             // A copy of a cleanly closed database needs no log (design note D7). Had
             // the lost log held changes, pages newer than it would show it (below).
@@ -349,8 +367,172 @@ impl BufferPool {
         };
         check_log_start(&log, wal.first_lsn(), &header)?;
         let mut pool = BufferPool::new(disk, Some(wal), Mode::Normal, capacity);
+        let Some(options) = history else {
+            pool.recover(recovered)?;
+            return Ok(pool);
+        };
+        // Page 0 as it will be once the log is replayed.
+        let header = match recovered.images.get(&PageId::HEADER) {
+            Some(page0) => DatabaseHeader::from_page(page0)?,
+            None => header,
+        };
+        let opened = match header.kind {
+            FileKind::Copy => {
+                return Err(Error::InvalidInput(format!(
+                    "{} is a copy that follows another server, which keeps the history",
+                    path.display()
+                )))
+            }
+            // Its history is the original's; it gets its own below.
+            FileKind::Backup => history::Opened::Ahead,
+            // Before recovery, which empties the log.
+            FileKind::Main => {
+                let last = recovered.last_lsn.max(header.checkpoint_lsn);
+                let id = header.history_id;
+                let log = &recovered.commits;
+                History::open(fs.share(), options.clone(), path, id, last, log)?
+            }
+        };
         pool.recover(recovered)?;
+        pool.history = Some(match opened {
+            history::Opened::Ready(history) => history,
+            history::Opened::Ahead => {
+                if header.kind == FileKind::Main {
+                    warn!(
+                        "{} is older than its history in {}; a new history begins",
+                        path.display(),
+                        options.dir.display()
+                    );
+                }
+                pool.begin_history()?;
+                let (id, last) = (pool.disk.header().history_id, pool.durable_lsn);
+                match History::open(fs.share(), options, path, id, last, &[])? {
+                    history::Opened::Ready(history) => history,
+                    history::Opened::Ahead => {
+                        return Err(Error::Corrupt("a new history is not empty".into()))
+                    }
+                }
+            }
+        });
         Ok(pool)
+    }
+
+    /// Makes this a main database whose history is its own: what it holds from now on
+    /// is not what others with the old history id hold. One logged transaction.
+    pub fn begin_history(&mut self) -> Result<()> {
+        self.usable()?;
+        self.not_in_committed_view()?;
+        if self.txn.is_some() || self.history.is_some() {
+            return Err(Error::InvalidInput(
+                "a new history cannot begin while a transaction is open or a history is \
+                 being written"
+                    .into(),
+            ));
+        }
+        let mut txn = self.new_transaction();
+        txn.header.set_own_history();
+        self.finish_commit(txn, false, true)
+    }
+
+    /// The history that commits are written to, if any.
+    pub fn history(&self) -> Option<&Arc<History>> {
+        self.history.as_ref()
+    }
+
+    /// The last commit, by the LSN of its commit record.
+    pub fn last_lsn(&self) -> Lsn {
+        self.durable_lsn
+    }
+
+    fn new_transaction(&self) -> Transaction {
+        Transaction {
+            pages: HashMap::new(),
+            header: *self.disk.header(),
+            mark: None,
+        }
+    }
+
+    /// Repeats a commit of the database that this file is a copy or a backup of. Commits
+    /// must come in order, without gaps. They are on disk only after
+    /// [`BufferPool::sync_log`]; a crash before can take the last ones back. Returns
+    /// whether the catalog may have changed.
+    pub fn apply(&mut self, commit: &Commit) -> Result<bool> {
+        self.usable()?;
+        self.not_in_committed_view()?;
+        let own = *self.disk.header();
+        if own.kind == FileKind::Main || self.txn.is_some() || self.wal.is_none() {
+            return Err(Error::InvalidInput(
+                "only a copy or a backup can repeat the commits of another database".into(),
+            ));
+        }
+        if commit.first_lsn != self.durable_lsn + 1 {
+            return Err(Error::Corrupt(format!(
+                "a commit beginning with LSN {} cannot follow LSN {}",
+                commit.first_lsn, self.durable_lsn
+            )));
+        }
+        let mut txn = self.new_transaction();
+        let (mut has_header, mut catalog) = (false, false);
+        for (change, lsn) in commit.pages.iter().zip(commit.first_lsn..) {
+            let id = change.id;
+            let old =
+                if change.needs_old() {
+                    Some(self.peek(id).map_err(|e| {
+                        Error::Corrupt(format!("the history changes page {id}: {e}"))
+                    })?)
+                } else {
+                    None
+                };
+            let page = change.apply(old.as_ref())?;
+            if page.lsn() != lsn {
+                return Err(Error::Corrupt(format!(
+                    "the history gives page {id} LSN {}, expected {lsn}",
+                    page.lsn()
+                )));
+            }
+            if id == PageId::HEADER {
+                let header = DatabaseHeader::from_page(&page)?;
+                if header.history_id != own.history_id {
+                    return Err(Error::Corrupt("the history belongs to another".into()));
+                }
+                txn.header = DatabaseHeader {
+                    database_id: own.database_id,
+                    checkpoint_lsn: own.checkpoint_lsn,
+                    kind: own.kind,
+                    backup_time: own.backup_time,
+                    ..header
+                };
+                has_header = true;
+                continue;
+            }
+            if id.0 >= txn.header.page_count {
+                return Err(Error::Corrupt(format!(
+                    "the history changes page {id} beyond the end of the file"
+                )));
+            }
+            let types = [Some(page.page_type()), old.map(|p| p.page_type())];
+            catalog |= types.contains(&Some(PageType::Metadata));
+            txn.pages.insert(id, page);
+        }
+        catalog |= txn.header.catalog_root != own.catalog_root;
+        self.finish_commit(txn, has_header, false)?;
+        if self.durable_lsn != commit.last_lsn {
+            self.broken = Some("a repeated commit got other LSNs".into());
+            return self.usable().map(|()| catalog);
+        }
+        Ok(catalog)
+    }
+
+    /// Forces the commits of [`BufferPool::apply`] to disk.
+    pub fn sync_log(&mut self) -> Result<()> {
+        self.usable()?;
+        if let Some(wal) = self.wal.as_mut() {
+            if let Err(e) = wal.sync() {
+                self.broken = Some(format!("the log could not be written ({e})"));
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     /// Opens a file without writing to it or to its log (decision D8). Committed
@@ -413,7 +595,7 @@ impl BufferPool {
         BufferPool::check_capacity(capacity)?;
         let disk = DiskManager::open_any_version(fs, path)?;
         if disk.header().format_version >= 3 {
-            return BufferPool::open_logged(fs, path, disk, capacity);
+            return BufferPool::open_logged(fs, path, disk, capacity, None);
         }
         let mut pool = BufferPool::new(disk, None, Mode::Upgrade, capacity);
         pool.max_txn_pages = usize::MAX;
@@ -426,7 +608,9 @@ impl BufferPool {
     pub fn finish_upgrade(&mut self, fs: &dyn FileSystem) -> Result<()> {
         if self.mode == Mode::Normal && self.disk.header().format_version < FORMAT_VERSION {
             self.begin()?;
-            self.txn_mut().header.format_version = FORMAT_VERSION;
+            let header = &mut self.txn_mut().header;
+            header.format_version = FORMAT_VERSION;
+            header.set_own_history();
             self.commit()?;
             return self.flush();
         }
@@ -440,6 +624,7 @@ impl BufferPool {
         header.format_version = FORMAT_VERSION;
         header.database_id = id;
         header.checkpoint_lsn = 0;
+        header.set_own_history();
         self.disk.set_header(header);
         self.disk.write_header(0)?;
         self.disk.sync()?;
@@ -502,11 +687,14 @@ impl BufferPool {
         if self.txn.is_some() {
             return Err(Error::InvalidInput("a transaction is already open".into()));
         }
-        self.txn = Some(Transaction {
-            pages: HashMap::new(),
-            header: *self.disk.header(),
-            mark: None,
-        });
+        if self.disk.header().kind == FileKind::Copy {
+            return Err(Error::InvalidInput(
+                "this database is a copy that follows another server: make the change there, \
+                 or end the copying with PROMOTE"
+                    .into(),
+            ));
+        }
+        self.txn = Some(self.new_transaction());
         Ok(())
     }
 
@@ -601,26 +789,48 @@ impl BufferPool {
     pub fn commit(&mut self) -> Result<()> {
         self.usable()?;
         self.not_in_committed_view()?;
-        let Some(txn) = self.txn.take() else {
+        let Some(mut txn) = self.txn.take() else {
             return Err(Error::InvalidInput("no transaction is open".into()));
         };
-        let header_changed = txn.header != *self.disk.header();
-        if txn.pages.is_empty() && !header_changed {
+        if txn.pages.is_empty() && txn.header == *self.disk.header() {
             return Ok(());
         }
+        if let Some(history) = &self.history {
+            history.ready()?;
+        }
+        if txn.header.kind == FileKind::Backup && txn.header.format_version >= 7 {
+            txn.header.set_own_history();
+        }
+        self.finish_commit(txn, false, true)
+    }
+
+    /// Logs a transaction and puts its pages into the cache. With `has_header`, page 0 is
+    /// logged also if it is unchanged.
+    fn finish_commit(&mut self, txn: Transaction, has_header: bool, sync: bool) -> Result<()> {
+        let header_changed = has_header || txn.header != *self.disk.header();
         let mut pages: Vec<Page> = txn.pages.into_values().collect();
         pages.sort_by_key(Page::id);
         if header_changed {
             pages.insert(0, txn.header.to_page());
         }
         if let Some(wal) = self.wal.as_mut() {
-            if let Err(e) = wal.append(&mut pages) {
+            if let Err(e) = wal.append(&mut pages, sync) {
                 self.broken = Some(format!("the log could not be written ({e})"));
                 return Err(e);
             }
             self.durable_lsn = wal.last_lsn();
         }
         self.stats.commits += 1;
+        if let Some(history) = self.history.clone() {
+            let count = self.disk.header().page_count;
+            let time = unix_millis().max(history.position().1);
+            let commit = Commit::new(self.durable_lsn, time, &pages, |id| {
+                // Page 0 on disk is not what the last commit left; write all of it.
+                let known = id != PageId::HEADER && id.0 < count;
+                known.then(|| self.peek(id).ok()).flatten()
+            });
+            history.append(&commit);
+        }
         if let Some(copy) = self.copy.upgrade() {
             let mut changed = copy.0.lock().unwrap_or_else(|e| e.into_inner());
             changed.extend(
@@ -851,9 +1061,17 @@ impl BufferPool {
     }
 
     fn checkpoint(&mut self) -> Result<()> {
+        self.sync_log()?;
         for slot in 0..self.frames.len() {
             if self.frames[slot].dirty {
                 self.write_back(slot)?;
+            }
+        }
+        if let Some(history) = &self.history {
+            if let Err(e) = history.sync() {
+                // The log stays until the history has everything that is in it.
+                warn!("no checkpoint, because the history is not written: {e}");
+                return Ok(());
             }
         }
         let log_has_records = self.wal.as_ref().is_some_and(|w| !w.is_empty());
@@ -954,6 +1172,12 @@ impl BufferPool {
         }
         header.database_id = id;
         header.checkpoint_lsn = self.durable_lsn;
+        if header.format_version >= 7 {
+            if header.kind != FileKind::Backup {
+                header.backup_time = unix_millis(); // Otherwise a copy of a backup.
+            }
+            header.kind = FileKind::Backup;
+        }
         let mut page = header.to_page();
         page.set_lsn(self.durable_lsn);
         Ok(page)
@@ -1157,6 +1381,7 @@ impl BufferPool {
 
     /// Writes a changed frame to the data file, checking the write-ahead rule first.
     fn write_back(&mut self, slot: usize) -> Result<()> {
+        self.sync_log()?;
         let durable = self.durable_lsn;
         let frame = &mut self.frames[slot];
         if frame.page.lsn() > durable {
@@ -1750,6 +1975,7 @@ mod tests {
         disk.write_page(&mut page).unwrap();
         let mut header = *disk.header();
         header.format_version = 2;
+        header.history_id = 0;
         header.database_id = 0;
         header.checkpoint_lsn = 0;
         disk.set_header(header);
@@ -1784,6 +2010,7 @@ mod tests {
             write_tag(&mut pool, a, 6);
             pool.begin().unwrap();
             pool.txn_mut().header.format_version = 3;
+            pool.txn_mut().header.history_id = 0;
             pool.commit().unwrap();
             pool.flush().unwrap();
             write_tag(&mut pool, a, 7); // only in the log

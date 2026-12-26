@@ -28,6 +28,17 @@ use rustdb_server::Connector;
 use http::{HeadError, Incoming, Response};
 use sessions::Sessions;
 
+/// Reads `bytes` as requests, for the fuzz tests.
+#[doc(hidden)]
+pub fn read_requests(bytes: Vec<u8>) {
+    let mut incoming = Incoming::new(Box::new(std::io::Cursor::new(bytes)));
+    while let Ok(request) = incoming.head() {
+        if request.length > MAX_BODY || incoming.body(request.length).is_err() {
+            break;
+        }
+    }
+}
+
 /// The port of the examples.
 pub const DEFAULT_WEB_PORT: u16 = 4748;
 

@@ -16,7 +16,7 @@ apilevel = "2.0"
 threadsafety = 1  # Threads may share the module, not a connection; cancel() excepted.
 paramstyle = "qmark"
 
-PROTOCOL_VERSION = 3
+PROTOCOL_VERSION = 4
 DEFAULT_PORT = 4747
 _MAX_REPLY = 64 * 1024 * 1024
 _MAX_REQUEST = 16 * 1024 * 1024

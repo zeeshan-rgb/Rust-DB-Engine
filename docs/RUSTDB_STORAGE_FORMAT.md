@@ -1,4 +1,4 @@
-# RustDB Storage Format, version 6
+# RustDB Storage Format, version 7
 
 Status: approved for Phase 2 (2026-12-04); completed by the Phase 2 audit (2026-12-04).
 Version 2 (Phase 5 step 2) adds index pages (§4, type 5) and index records in the
@@ -6,7 +6,9 @@ catalog (§9.3). Version 3 (Phase 6) adds the write-ahead log (§10), the databa
 and checkpoint LSN in page 0 (§6), and replaces the Phase 2 write order (§8). Version 4
 (Phase 8 step 2) adds statistics records in the catalog (§9.3), version 5 (Phase 10) users
 and rights there, version 6 (Phase 13) new column types, full-text indexes, and records of
-views, triggers and functions. Files of versions 1 to 5 are converted by `rustdb upgrade` (§6). Design of version 3:
+views, triggers and functions, version 7 (Phase 14) the history id, kind and backup time in
+page 0 (§6) and the history of changes (§11). Files of versions 1 to 6 are converted by
+`rustdb upgrade` (§6). Design of version 3:
 [phase6/WAL_DESIGN.md](phase6/WAL_DESIGN.md).
 Implemented in `crates/rustdb-storage`; design notes in
 [phase2/STORAGE_ENGINE_DESIGN.md](phase2/STORAGE_ENGINE_DESIGN.md).
@@ -101,14 +103,17 @@ Offsets are file offsets (the content offset is the file offset minus 24).
 |--------|------|------|-------|------|
 | 0–23 | 24 | — | page header | Type 1 (Header), page number 0. |
 | 24 | 8 | bytes | magic | `52 55 53 54 44 42 00 00` (`"RUSTDB\0\0"`). |
-| 32 | 4 | u32 | format version | `6`. A version `1` to `5` file is refused by a normal open, with a hint to run `rustdb upgrade FILE`, and nothing is written to it. The upgrade builds the PRIMARY KEY indexes (from version 1), writes every page, creates the log with a new database id, and writes `6` here last. From versions 3 to 5 it replays the log if needed and changes only this number, in a logged transaction, so that upgrade is crash safe. The read-only tools (`info`, `check`, `tables`) open older versions without changing them. Other versions are rejected as damage. |
+| 32 | 4 | u32 | format version | `7`. A version `1` to `6` file is refused by a normal open, with a hint to run `rustdb upgrade FILE`, and nothing is written to it. The upgrade builds the PRIMARY KEY indexes (from version 1), writes every page, creates the log with a new database id, and writes `7` here last. From versions 3 to 6 it replays the log if needed and changes only this number and the history id, in a logged transaction, so that upgrade is crash safe. The read-only tools (`info`, `check`, `tables`) open older versions without changing them. Other versions are rejected as damage. |
 | 36 | 4 | u32 | page size | Must be `4096`. |
 | 40 | 4 | u32 | page count | Pages in the file, including page 0. At least 1. |
 | 44 | 4 | u32 | first free page | Head of the free list; 0 = empty. Must be < page count. |
 | 48 | 4 | u32 | catalog root | First catalog page (Phase 3); 0 = none. Must be < page count. |
 | 52 | 8 | u64 | database id | Version 3: a random, non-zero number chosen when the database is created or upgraded. The log carries the same number (§10.1); a log with another id is refused. Zero (reserved) in versions 1 and 2. |
 | 60 | 8 | u64 | checkpoint LSN | Version 3: every logged change up to this LSN is in the data file (§10.4). Zero (reserved) in versions 1 and 2. |
-| 68–4095 | 4028 | — | reserved | Must be zero. |
+| 68 | 8 | u64 | history id | Version 7: files with the same id and the same last LSN hold the same. Random and non-zero; new when a database is created, upgraded, compacted, restored with a history or promoted, and when a backup is changed for the first time. Zero before version 7. |
+| 76 | 4 | u32 | kind | Version 7: 0 main database, 1 copy that follows another server (changed only by that one's commits), 2 backup (its first change makes it kind 0, with a new history id). |
+| 80 | 8 | u64 | backup time | Version 7: when a backup was made, in milliseconds since 1970; else 0. |
+| 88–4095 | 4008 | — | reserved | Must be zero. |
 
 The Page LSN of page 0 (§5) equals its checkpoint LSN.
 
@@ -420,3 +425,46 @@ a backup.
 a database id of its own and, as checkpoint LSN, the last LSN of the original when the copy
 was finished. The log of the original is refused next to a backup, by its id (§10).
 
+## 11. History of changes (version 7)
+
+A server started with `--history DIR` also writes every commit to files in that folder, from
+which `rustdb restore --history` and copies repeat it. Code: `rustdb-storage/src/history.rs`.
+
+A file is called `<database>-<history id, 16 hex digits>-<first LSN, 20 digits>.rdbh`. When it
+has reached 64 MB, the next commit begins a new one. It starts with 64 bytes:
+
+| Offset | Size | Field |
+|--------|------|-------|
+| 0 | 8 | `RUSTHIST` |
+| 8 | 4 | version, `1` |
+| 12 | 4 | page size, `4096` |
+| 16 | 8 | history id |
+| 24 | 8 | LSN of the first record after it |
+| 32 | 8 | when it was begun, in milliseconds since 1970 |
+| 40 | 20 | zero |
+| 60 | 4 | CRC-32 of bytes 0 to 59 |
+
+Then one record per commit, the first LSN of each following the last LSN of the one before:
+
+| Size | Field |
+|------|-------|
+| 4 | length of the whole record |
+| 8 | first LSN: that of the first page |
+| 8 | last LSN: that of the commit record in the log; first LSN + number of pages |
+| 8 | time in milliseconds since 1970, never less than the one before |
+| 4 | number of pages |
+| | for each page: number (4), 1 if it is made from the page before the commit or 0 if from zeros (1), number of runs (2), and each run: place (2), length (2), the bytes |
+| 4 | CRC-32 of everything before |
+
+- **A page after the commit** is the old one (or zeros) with the runs put in their places. It
+  includes page checksum and page LSN, which are compared: a history repeated on anything but
+  the state it follows is refused. New pages, page 0 and commits added from the log after a
+  crash come from zeros.
+- **Order of writing:** log, fsync, history. The history is forced to disk before the log is
+  emptied, not with each commit. On open, a torn end is cut off, and the log's commits after it
+  are added, before recovery empties the log.
+- **A gap** (the database was changed without its history) begins a new file; nothing is
+  repeated across it. If the history has commits that the database has not, the file is an older
+  state that was put back: it gets a new history id.
+- Whoever repeats commits gives them the same LSNs, and its own database id and checkpoint LSN
+  in page 0.

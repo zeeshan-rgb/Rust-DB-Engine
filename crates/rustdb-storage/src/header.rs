@@ -12,11 +12,16 @@
 //! | 24             | 48          | 4    | catalog root (0 = none)    |
 //! | 28             | 52          | 8    | database id (format 3)     |
 //! | 36             | 60          | 8    | checkpoint LSN (format 3)  |
-//! | 44..4072       | 68..4096    |      | reserved, must be zero     |
+//! | 44             | 68          | 8    | history id (format 7)      |
+//! | 52             | 76          | 4    | kind (format 7)            |
+//! | 56             | 80          | 8    | backup time (format 7)     |
+//! | 64..4072       | 88..4096    |      | reserved, must be zero     |
 //!
 //! The database id ties the file to its write-ahead log; the checkpoint LSN says that
 //! every logged change up to it is in the file (Phase 6 design note §5, §7). In
-//! formats 1 and 2 both fields are part of the reserved area, so they are zero.
+//! formats 1 and 2 both fields are part of the reserved area, so they are zero. The last
+//! three came with Phase 14 (design note §4 to §6): which history of changes the file
+//! belongs to, and whether it is a backup or a copy that follows another database.
 
 use rustdb_common::{Error, Result, FORMAT_VERSION, OLDEST_UPGRADABLE_VERSION, PAGE_SIZE};
 
@@ -35,8 +40,23 @@ const FIRST_FREE_AT: usize = 20;
 const CATALOG_ROOT_AT: usize = 24;
 const DATABASE_ID_AT: usize = 28;
 const CHECKPOINT_LSN_AT: usize = 36;
+const HISTORY_ID_AT: usize = 44;
+const KIND_AT: usize = 52;
+const BACKUP_TIME_AT: usize = 56;
 /// First byte of the reserved area; everything from here to the end must be zero.
-const RESERVED_FROM: usize = 44;
+const RESERVED_FROM: usize = 64;
+
+/// The part a database file plays (format 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FileKind {
+    #[default]
+    Main,
+    /// Follows a main server: changed only by what that one sends.
+    Copy,
+    /// As a backup left it. The first change makes it a main database with a history of
+    /// its own, because from then on it is not what the original is.
+    Backup,
+}
 
 /// What page 0 says about the whole file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +74,12 @@ pub struct DatabaseHeader {
     pub database_id: u64,
     /// Every logged change up to this LSN is in the data file (format 3).
     pub checkpoint_lsn: Lsn,
+    /// The history of changes the file belongs to: files with the same id and LSN hold
+    /// the same (format 7; 0 in older files).
+    pub history_id: u64,
+    pub kind: FileKind,
+    /// When a backup was made, in milliseconds since 1970; otherwise 0.
+    pub backup_time: u64,
 }
 
 impl DatabaseHeader {
@@ -67,7 +93,17 @@ impl DatabaseHeader {
             catalog_root: None,
             database_id: new_database_id(),
             checkpoint_lsn: 0,
+            history_id: new_database_id(),
+            kind: FileKind::Main,
+            backup_time: 0,
         }
+    }
+
+    /// Makes the file a main database with a new history of its own.
+    pub(crate) fn set_own_history(&mut self) {
+        self.history_id = new_database_id();
+        self.kind = FileKind::Main;
+        self.backup_time = 0;
     }
 
     /// Builds page 0 holding this header.
@@ -82,6 +118,9 @@ impl DatabaseHeader {
         put_u32(c, CATALOG_ROOT_AT, self.catalog_root.map_or(0, |p| p.0));
         put_u64(c, DATABASE_ID_AT, self.database_id);
         put_u64(c, CHECKPOINT_LSN_AT, self.checkpoint_lsn);
+        put_u64(c, HISTORY_ID_AT, self.history_id);
+        put_u32(c, KIND_AT, self.kind as u32);
+        put_u64(c, BACKUP_TIME_AT, self.backup_time);
         page
     }
 
@@ -136,6 +175,26 @@ impl DatabaseHeader {
                 "reserved bytes in the database header are not zero".into(),
             ));
         }
+        let history_id = get_u64(c, HISTORY_ID_AT);
+        let backup_time = get_u64(c, BACKUP_TIME_AT);
+        let kind = match get_u32(c, KIND_AT) {
+            0 => FileKind::Main,
+            1 => FileKind::Copy,
+            2 => FileKind::Backup,
+            other => {
+                return Err(Error::Corrupt(format!(
+                    "page 0 says the file is of kind {other}, which does not exist"
+                )))
+            }
+        };
+        if version < 7 && (history_id, kind, backup_time) != (0, FileKind::Main, 0) {
+            return Err(Error::Corrupt(
+                "reserved bytes in the database header are not zero".into(),
+            ));
+        }
+        if version >= 7 && history_id == 0 {
+            return Err(Error::Corrupt("the history id in page 0 is 0".into()));
+        }
         Ok(DatabaseHeader {
             format_version: version,
             page_count,
@@ -143,6 +202,9 @@ impl DatabaseHeader {
             catalog_root,
             database_id,
             checkpoint_lsn,
+            history_id,
+            kind,
+            backup_time,
         })
     }
 }
@@ -190,6 +252,9 @@ mod tests {
             catalog_root: Some(PageId(1)),
             database_id: 77,
             checkpoint_lsn: 12,
+            history_id: 5,
+            kind: FileKind::Backup,
+            backup_time: 99,
         };
         assert_eq!(
             DatabaseHeader::from_page(&header.to_page()).unwrap(),
@@ -235,9 +300,10 @@ mod tests {
         let mut header = DatabaseHeader::new();
         header.format_version = OLDEST_UPGRADABLE_VERSION;
         header.database_id = 0;
+        header.history_id = 0;
         let read = DatabaseHeader::from_page(&header.to_page()).unwrap();
         assert_eq!(read.format_version, 1);
-        assert_eq!(DatabaseHeader::new().format_version, 6);
+        assert_eq!(DatabaseHeader::new().format_version, 7);
         // Formats 1 and 2 had no id: those bytes were reserved.
         header.database_id = 5;
         let err = DatabaseHeader::from_page(&header.to_page()).unwrap_err();
@@ -281,6 +347,9 @@ mod tests {
             catalog_root: None,
             database_id: u64::MAX,
             checkpoint_lsn: u64::MAX,
+            history_id: u64::MAX,
+            kind: FileKind::Copy,
+            backup_time: u64::MAX,
         };
         assert_eq!(
             DatabaseHeader::from_page(&header.to_page()).unwrap(),

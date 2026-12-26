@@ -3,10 +3,31 @@
 
 use std::path::Path;
 
-use rustdb_common::Result;
+use rustdb_common::{Error, Result, PAGE_SIZE};
 
 use crate::fs::{FileIo, FileSystem, OpenMode};
-use crate::page::Page;
+use crate::header::{DatabaseHeader, FileKind};
+use crate::page::{Page, PageId};
+
+/// A page as another computer sent it.
+pub fn page_from(id: PageId, bytes: &[u8]) -> Result<Page> {
+    let bytes: Box<[u8; PAGE_SIZE]> = bytes
+        .to_vec()
+        .try_into()
+        .map_err(|_| Error::Corrupt(format!("page {id} has not {PAGE_SIZE} bytes")))?;
+    Page::from_bytes(id, bytes)
+}
+
+/// Page 0 of a copy that will follow the database whose page 0 (from
+/// [`crate::BufferPool::copy_header`]) is given.
+pub fn header_of_follower(page: &Page) -> Result<Page> {
+    let mut header = DatabaseHeader::from_page(page)?;
+    header.kind = FileKind::Copy;
+    header.backup_time = 0;
+    let mut own = header.to_page();
+    own.set_lsn(page.lsn());
+    Ok(own)
+}
 
 /// The file of a copy while it is written.
 #[derive(Debug)]

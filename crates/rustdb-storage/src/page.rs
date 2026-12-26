@@ -181,6 +181,16 @@ impl Page {
         &mut self.bytes[PAGE_HEADER_SIZE..]
     }
 
+    /// The bytes as they are on disk, for sending them elsewhere.
+    pub fn sealed_bytes(&mut self) -> &[u8; PAGE_SIZE] {
+        self.seal()
+    }
+
+    /// All bytes, as they are on disk if the page is sealed.
+    pub(crate) fn bytes(&self) -> &[u8; PAGE_SIZE] {
+        &self.bytes
+    }
+
     /// Stores the checksum and returns the bytes to write to disk.
     pub(crate) fn seal(&mut self) -> &[u8; PAGE_SIZE] {
         let checksum = compute_checksum(&self.bytes);

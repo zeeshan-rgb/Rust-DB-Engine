@@ -1,4 +1,4 @@
-# RustDB Network Protocol, Version 2
+# RustDB Network Protocol, Version 4
 
 What a client and `rustdb serve` send each other over TCP, or inside TLS 1.3 over TCP if
 the server has a certificate. Then the TLS handshake comes first, and a client that starts
@@ -36,6 +36,8 @@ ends the connection.
 | 5 | Describe | 0: the tables; 1: the CREATE statements of a table (text; empty: all) |
 | 6 | Bye | |
 | 7 | ExecuteWith | SQL (text), list of values: one for each `?` in it, in order |
+| 8 | Follow | history id (8 bytes), LSN (8 bytes): send every commit after it; id 0: send a whole copy once |
+| 9 | Applied | LSN up to which the copy has everything on disk (8 bytes) |
 | 64 | Welcome | version (2 bytes), server version (text), database name (text) |
 | 65 | AskPassword | |
 | 66 | Columns | list of texts |
@@ -48,6 +50,10 @@ ends the connection.
 | 73 | Ready | 1 if a transaction is open, else 0 |
 | 74 | Text | text |
 | 75 | Closing | why the server closes the connection (text) |
+| 76 | Pages | list of pages, each its number (4 bytes) and its 4096 bytes |
+| 77 | Copied | the copy is complete |
+| 78 | Commits | records of the history of changes ([storage format](RUSTDB_STORAGE_FORMAT.md) §11); one can go on in the next message |
+| 79 | Position | LSN of the server's last commit (8 bytes), its clock (8 bytes, milliseconds since 1970) |
 
 Kinds of errors: 1 I/O, 2 corrupt, 3 invalid input, 4 locked, 5 not implemented,
 6 syntax, 7 constraint, 8 busy, 9 stopped, 10 permission denied, 11 disconnected.
@@ -67,9 +73,17 @@ Kinds of errors: 1 I/O, 2 corrupt, 3 invalid input, 4 locked, 5 not implemented,
    own: the running statement fails as stopped, if it was still running.
 5. Bye, or closing the connection, ends the session. An open transaction is rolled back.
 
+6. Follow is for administrators, on a server that keeps a history. With history id 0 the
+   server sends Pages and Copied, then Ready. A page can come again; the last one counts, and
+   page 0 comes last. Otherwise it sends Commits as they are made, and a Position at least
+   every second, until the connection ends; or Failed, then Ready, if it cannot (another
+   history, or the commits needed are deleted). Meanwhile the client sends Applied now and
+   then; it has no answer.
+
 The server may send Closing at any time between messages, and closes the connection.
 
 The version goes up with every change that older programs would not understand. Hello
 starts the same in every version, so that both sides can say that they do not match.
 
 **Versions.** 1: Phase 9. 2: ExecuteWith (Phase 12). 3: REAL, JSON and VECTOR values (Phase 13).
+4: Follow and what belongs to it (Phase 14).

@@ -395,3 +395,37 @@ fn a_format_5_file_is_refused_then_upgraded() {
     db.close().unwrap();
     assert!(Database::open(&path).unwrap().view("v").is_some());
 }
+
+/// Made by the program of Phase 13, with two commits only in its log.
+#[test]
+fn a_format_6_file_is_refused_then_upgraded() {
+    let dir = TempDir::new("format6");
+    let path = dir.file("old6.rdb");
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    std::fs::copy(data.join("format6.rdb"), &path).unwrap();
+    std::fs::copy(
+        data.join("format6.rdb-wal"),
+        rustdb_storage::wal_path(&path),
+    )
+    .unwrap();
+    let err = Database::open(&path)
+        .err()
+        .expect("a format 6 file was opened");
+    assert!(err.to_string().contains("uses file format 6"), "{err}");
+    let report = Database::upgrade(&path).unwrap();
+    assert_eq!(
+        (report.from_version, report.to_version),
+        (6, FORMAT_VERSION)
+    );
+    let mut db = Database::open(&path).unwrap();
+    assert_ne!(db.header().history_id, 0);
+    let check = db.check_tables().unwrap();
+    assert_eq!((check.tables, check.rows), (2, 89));
+    assert!(db.view("tall").is_some());
+    let mut find = |table: &str, id| {
+        let rid = db.find_by_primary_key(table, &Value::Integer(id)).unwrap();
+        rid.map(|rid| db.get(table, rid).unwrap().unwrap())
+    };
+    assert_eq!(find("people", 7).unwrap()[1], Value::from("changed"));
+    assert_eq!(find("notes", 60), None);
+}

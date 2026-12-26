@@ -225,8 +225,8 @@ fn invalid_page_headers_with_valid_checksums_are_rejected() {
             "newer format version",
             0,
             32,
-            &[7, 0, 0, 0],
-            "unsupported file format version 7",
+            &[8, 0, 0, 0],
+            "unsupported file format version 8",
         ),
         (
             "other page size",

@@ -38,6 +38,7 @@ use rustdb_catalog::{
 use rustdb_common::{Error, Result, StopSignal};
 use rustdb_sql::ast::Right;
 use rustdb_sql::{Defined, Literal, Real, Statement};
+use rustdb_storage::{FileKind, History, Page};
 use rustdb_transaction::{Connection, Engine};
 
 use crate::access::{Identity, Power};
@@ -420,6 +421,7 @@ impl Session {
             Statement::Backup { .. }
             | Statement::ShowStatus
             | Statement::ShowSessions
+            | Statement::Promote
             | Statement::StopSession { .. } => self.administer(statement),
             Statement::CreateUser { .. }
             | Statement::SetPassword { .. }
@@ -535,7 +537,37 @@ impl Session {
         }
     }
 
-    /// BACKUP, SHOW STATUS, SHOW SESSIONS and STOP SESSION. None of them waits behind
+    /// The history of changes, for a copy that wants to follow. For administrators: a copy
+    /// has everything, password hashes included.
+    pub fn history(&self) -> Result<Arc<History>> {
+        let Some(engine) = self.engine() else {
+            return Err(Error::InvalidInput("no database is open".into()));
+        };
+        self.identity
+            .power_among(&engine.users())?
+            .need_admin("make copies of the database")?;
+        engine.history().cloned().ok_or_else(|| {
+            Error::InvalidInput(
+                "this server keeps no history for copies to follow: start it with --history DIR"
+                    .into(),
+            )
+        })
+    }
+
+    /// Gives a whole copy of the database to `put`, page by page, for a server that will
+    /// follow this one.
+    pub fn send_copy(&mut self, put: impl FnMut(&mut Page) -> Result<()>) -> Result<()> {
+        self.history()?;
+        if self.in_transaction() {
+            return Err(Error::InvalidInput(
+                "not possible while a transaction is open: COMMIT or ROLLBACK first".into(),
+            ));
+        }
+        self.report("sends a copy of the database");
+        self.connection()?.send_copy(put)
+    }
+
+    /// BACKUP, PROMOTE, SHOW STATUS, SHOW SESSIONS and STOP SESSION. None of them waits behind
     /// the statements of others: they are for finding out what takes so long.
     fn administer(&mut self, statement: &Statement) -> Result<StatementResult> {
         let engine = match &self.open {
@@ -580,6 +612,14 @@ impl Session {
                         },
                     ),
                     ("commits".into(), facts.cache.commits.to_string()),
+                    (
+                        "role".into(),
+                        match facts.kind {
+                            FileKind::Copy => "copy (PROMOTE makes it a main database)",
+                            _ => "main database",
+                        }
+                        .into(),
+                    ),
                 ];
                 if let Some(host) = &self.host {
                     status.extend(host.status());
@@ -595,6 +635,12 @@ impl Session {
             Statement::StopSession { id } => {
                 server()?.stop_session(*id)?;
                 format!("stopped session {id}")
+            }
+            Statement::Promote => {
+                self.connection()?.promote()?;
+                "this database is no copy any more: it can be changed, and has a history of its \
+                 own"
+                .into()
             }
             Statement::Backup { name } => {
                 let host = server()?;

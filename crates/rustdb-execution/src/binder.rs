@@ -485,6 +485,7 @@ fn bind_statement(statement: &Statement, sub: Sub) -> Result<BoundStatement> {
         | Statement::Backup { .. }
         | Statement::ShowStatus
         | Statement::ShowSessions
+        | Statement::Promote
         | Statement::StopSession { .. } => Err(Error::InvalidInput(
             "this statement is run by the session, not the executor".into(),
         )),

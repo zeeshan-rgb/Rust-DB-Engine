@@ -7,7 +7,7 @@
 use std::path::Path;
 
 use rustdb_common::{Error, Result, PAGE_SIZE};
-use rustdb_storage::{wal_path, FileSystem, OsFs};
+use rustdb_storage::{wal_path, FileKind, FileSystem, OsFs};
 
 use crate::backup::with_ending;
 use crate::catalog::{primary_key_index_name, IndexInfo, TableInfo};
@@ -35,6 +35,13 @@ impl Database {
 
     pub fn compact_in(fs: &dyn FileSystem, path: &Path) -> Result<CompactReport> {
         let mut old = Database::open_in(fs, path, DEFAULT_CACHE_PAGES)?;
+        if old.header().kind == FileKind::Copy {
+            return Err(Error::InvalidInput(
+                "a copy that follows another server cannot be compacted: compact the \
+                 original, and make the copy again"
+                    .into(),
+            ));
+        }
         let new_path = with_ending(path, "compact");
         let new_log = wal_path(&new_path);
         // Left by a crash.

@@ -4,14 +4,16 @@ use std::io::{BufWriter, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use rustdb_catalog::{copy_file, BackupReport, Database, DefinitionKind};
+use rustdb_catalog::{copy_file, restore, BackupReport, Database, DefinitionKind};
 use rustdb_cli::serve::{
-    options, run_command, run_shell, Connect, Serve, CONNECT_HELP, SERVE_HELP, STUDIO_HELP,
+    options, run_command, run_shell, Connect, Serve, CONNECT_HELP, FOLLOW_HELP, SERVE_HELP,
+    STUDIO_HELP,
 };
 use rustdb_cli::shell::{Output, Shell, StdOutput};
+use rustdb_common::time::{moment, unix_millis, utc};
 use rustdb_common::Error;
 use rustdb_execution::Session;
-use rustdb_storage::{BufferPool, LogReport, OsFs, PageType};
+use rustdb_storage::{BufferPool, FileKind, LogReport, OsFs, PageType};
 
 const HELP: &str = "\
 RustDB - a relational database written in Rust
@@ -23,14 +25,17 @@ Commands:
   info <FILE>     Show the database header and its log
   check <FILE>    Read every page and report damage
   tables <FILE>   List the tables, their columns and their indexes
-  upgrade <FILE>  Convert a file of an older format (1 to 4) to the current
-                  one (5), adding the write-ahead log and the PRIMARY KEY
-                  indexes where they are missing; back the file up first
+  upgrade <FILE>  Convert a file of an older format to the current one, adding
+                  the write-ahead log and the PRIMARY KEY indexes where they are
+                  missing; back the file up first
   backup <FILE> <TARGET>
                   Copy a database that nobody is using to the new file TARGET,
                   and check the copy (served: see rustdb serve --help)
-  restore <BACKUP> <FILE>
-                  Check a backup and make the new database FILE from it
+  restore <BACKUP> <FILE> [--history <DIR> [--until <TIME>]]
+                  Check a backup and make the new database FILE from it; with the
+                  history a server kept in DIR, as it was at TIME, or at the end.
+                  TIME is like '2026-12-26 14:05Z', '2026-12-26 19:35 +05:30' or
+                  10m (ago)
   dump <FILE> [TARGET]
                   Write the tables, rows and indexes as an SQL script, for
                   rustdb sql, to the new file TARGET or to the screen
@@ -44,6 +49,9 @@ crash) are applied in memory only.
                   terminal, or a script piped in (rustdb sql db.rdb < script.sql);
                   sql FILE -c 'SQL' runs just that
   serve <FILE>    Serve FILE to several programs at once (rustdb serve --help)
+  follow <FILE> --from <ADDRESS>
+                  Keep a copy of a served database, and serve it for reading
+                  (rustdb follow --help)
   connect [ADDRESS]
                   Run SQL on a server (rustdb connect --help)
 
@@ -52,6 +60,11 @@ Options:
   -h, --help      Print this help
 
 Set RUSTDB_LOG=1 to print debug logs.";
+
+/// After what makes a new file of an old one.
+const NEW_HISTORY: &str =
+    "it begins a new history: make a new backup now, and new copies if you have \
+                           any";
 
 /// What the program should do for the given arguments.
 #[derive(Debug, PartialEq)]
@@ -65,6 +78,9 @@ enum Action {
     Upgrade(String),
     Backup(String, String),
     Restore(String, String),
+    /// With the history in this folder, and until when.
+    RestoreTo(String, String, String, Option<String>),
+    Follow(Vec<String>),
     Dump(String, Option<String>),
     Compact(String),
     Sql(Option<String>, Option<String>),
@@ -79,6 +95,7 @@ fn parse_args(args: &[String]) -> Action {
     let file = args.get(1).cloned();
     match first {
         Some("serve") => return Action::Serve(args[1..].to_vec()),
+        Some("follow") => return Action::Follow(args[1..].to_vec()),
         Some("studio") => return Action::Studio(args[1..].to_vec()),
         Some("connect") => return Action::Connect(args[1..].to_vec()),
         _ => {}
@@ -87,6 +104,20 @@ fn parse_args(args: &[String]) -> Action {
         return match &args[1..] {
             [from, to] if command == "backup" => Action::Backup(from.clone(), to.clone()),
             [from, to] => Action::Restore(from.clone(), to.clone()),
+            [from, to, options @ ..] if command == "restore" => {
+                let (mut history, mut until) = (None, None);
+                for option in options.chunks(2) {
+                    match option {
+                        [name, value] if name == "--history" => history = Some(value.clone()),
+                        [name, value] if name == "--until" => until = Some(value.clone()),
+                        other => return Action::Unknown(other[0].clone()),
+                    }
+                }
+                match history {
+                    Some(history) => Action::RestoreTo(from.clone(), to.clone(), history, until),
+                    None => Action::Unknown("--until (needs --history DIR)".into()),
+                }
+            }
             _ => Action::Unknown(format!("{command} (needs two file names)")),
         };
     }
@@ -230,6 +261,17 @@ fn run(action: Action) -> rustdb_common::Result<()> {
             if h.format_version >= 3 {
                 println!("database id:    {:016x}", h.database_id);
                 println!("checkpoint LSN: {}", h.checkpoint_lsn);
+                if h.format_version >= 7 {
+                    println!("history id:     {:016x}", h.history_id);
+                    let kind = match h.kind {
+                        FileKind::Main => "main database".to_string(),
+                        FileKind::Copy => "copy that follows another server".into(),
+                        FileKind::Backup => {
+                            format!("backup of {}", utc(h.backup_time / 1000))
+                        }
+                    };
+                    println!("kind:           {kind}");
+                }
                 let log = pool.log_report();
                 println!(
                     "log:            {} committed transactions not yet in the file{}",
@@ -327,6 +369,22 @@ fn run(action: Action) -> rustdb_common::Result<()> {
                 );
             }
         }
+        Action::RestoreTo(backup, file, history, until) => {
+            let until = match &until {
+                None => None,
+                Some(text) => Some(moment(text, unix_millis()).ok_or_else(|| {
+                    Error::InvalidInput(format!(
+                        "{text:?} is no time like '2026-12-26 14:05Z', '2026-12-26 19:35 +05:30' \
+                         or 10m (ago)"
+                    ))
+                })?),
+            };
+            let (backup, file) = (Path::new(&backup), Path::new(&file));
+            println!(
+                "{}",
+                restore(&OsFs, backup, file, Path::new(&history), until)?
+            );
+        }
         Action::Dump(file, target) => dump(&file, target.as_deref())?,
         Action::Compact(file) => {
             let r = Database::compact(&file)?;
@@ -335,6 +393,7 @@ fn run(action: Action) -> rustdb_common::Result<()> {
                 r.bytes_after / 1024,
                 r.bytes_before / 1024
             );
+            println!("{NEW_HISTORY}");
         }
         Action::Upgrade(file) => {
             let r = Database::upgrade(&file)?;
@@ -342,6 +401,7 @@ fn run(action: Action) -> rustdb_common::Result<()> {
                 "{file}: upgraded from format {} to format {}",
                 r.from_version, r.to_version
             );
+            println!("{NEW_HISTORY}");
             if r.from_version < 2 {
                 println!(
                     "built {} PRIMARY KEY indexes over {} rows",
@@ -358,6 +418,7 @@ fn run(action: Action) -> rustdb_common::Result<()> {
         Action::Sql(..)
         | Action::Serve(_)
         | Action::Studio(_)
+        | Action::Follow(_)
         | Action::Connect(_)
         | Action::Unknown(_) => {
             unreachable!("handled in main")
@@ -441,6 +502,9 @@ fn main() -> ExitCode {
         Action::Serve(args) => network(&args, SERVE_HELP, Serve::parse, |serve| {
             serve.run().map(|()| true)
         }),
+        Action::Follow(args) => network(&args, FOLLOW_HELP, Serve::parse_follow, |serve| {
+            serve.run().map(|()| true)
+        }),
         Action::Connect(args) => network(&args, CONNECT_HELP, Connect::parse, Connect::run),
         action => finish(run(action).map(|()| true)),
     }
@@ -522,6 +586,6 @@ mod tests {
 
     #[test]
     fn version_line_mentions_format() {
-        assert!(version_line().contains("file format v6"));
+        assert!(version_line().contains("file format v7"));
     }
 }

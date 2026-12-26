@@ -1,4 +1,4 @@
-//! The write-ahead log, `<database>-wal` (Phase 6 design note §5 and §6).
+//! The write-ahead log, `<database>-wal` (Phase 6 design note Â§5 and Â§6).
 //!
 //! The log holds the pages of committed transactions that may not be in the data file
 //! yet. Each transaction is a run of page images (the whole page after the change)
@@ -41,7 +41,7 @@ const RECORD_HEAD: usize = 4 + 1 + 8;
 const PAGE_RECORD_SIZE: usize = RECORD_HEAD + 4 + PAGE_SIZE + 4;
 const COMMIT_RECORD_SIZE: usize = RECORD_HEAD + 4 + 4;
 
-/// The log file next to a database file: `shop.rdb` → `shop.rdb-wal`.
+/// The log file next to a database file: `shop.rdb` â†’ `shop.rdb-wal`.
 pub fn wal_path(database: &Path) -> PathBuf {
     let mut name = database.as_os_str().to_owned();
     name.push("-wal");
@@ -64,6 +64,8 @@ pub struct Recovered {
     pub ignored_bytes: u64,
     /// Why reading stopped before the end of the file, if it did.
     pub stopped_because: Option<String>,
+    /// The pages of each transaction in order, if [`Wal::open`] was asked for them.
+    pub commits: Vec<Vec<Page>>,
 }
 
 /// An open log, positioned to append after its last committed transaction.
@@ -77,6 +79,8 @@ pub struct Wal {
     last_lsn: Lsn,
     /// Where the next record goes.
     end: u64,
+    /// Something was written and not yet forced to disk.
+    unsynced: bool,
 }
 
 impl Wal {
@@ -95,6 +99,7 @@ impl Wal {
             first_lsn,
             last_lsn: first_lsn - 1,
             end: WAL_HEADER_SIZE,
+            unsynced: false,
         };
         wal.reset(first_lsn)?;
         Ok(wal)
@@ -103,12 +108,19 @@ impl Wal {
     /// Opens the log of database `database_id` and reads it. Writing starts after the
     /// last committed transaction; the caller replays what was read and then calls
     /// [`Wal::reset`] (a checkpoint) before the first append if anything was found.
-    pub fn open(fs: &dyn FileSystem, path: &Path, database_id: u64) -> Result<(Wal, Recovered)> {
+    ///
+    /// With `commits`, also returns every transaction, not only the newest images.
+    pub fn open(
+        fs: &dyn FileSystem,
+        path: &Path,
+        database_id: u64,
+        commits: bool,
+    ) -> Result<(Wal, Recovered)> {
         let mut file = fs.open(path, OpenMode::Existing)?;
         let len = file.len()?;
         let mut bytes = vec![0u8; len as usize];
         file.read_exact_at(0, &mut bytes)?;
-        let (first_lsn, recovered) = read_log(&bytes, path, database_id)?;
+        let (first_lsn, recovered) = read_log(&bytes, path, database_id, commits)?;
         let end = len - recovered.ignored_bytes;
         let wal = Wal {
             file,
@@ -117,6 +129,7 @@ impl Wal {
             first_lsn,
             last_lsn: recovered.last_lsn,
             end,
+            unsynced: false,
         };
         Ok((wal, recovered))
     }
@@ -127,7 +140,7 @@ impl Wal {
         if !fs.exists(path) {
             return Ok((0, Recovered::default()));
         }
-        let (wal, recovered) = Wal::open(fs, path, database_id)?;
+        let (wal, recovered) = Wal::open(fs, path, database_id, false)?;
         Ok((wal.first_lsn, recovered))
     }
 
@@ -158,7 +171,10 @@ impl Wal {
     /// forces the log to disk. Each page gets its LSN set (and its checksum sealed)
     /// before it is written. Returns the LSN of the commit record. Once this returns,
     /// the transaction survives any crash.
-    pub fn append(&mut self, pages: &mut [Page]) -> Result<Lsn> {
+    ///
+    /// Without `sync` it does so only after [`Wal::sync`]: for commits that can be had
+    /// again from elsewhere.
+    pub fn append(&mut self, pages: &mut [Page], sync: bool) -> Result<Lsn> {
         let mut buf = Vec::with_capacity(pages.len() * PAGE_RECORD_SIZE + COMMIT_RECORD_SIZE);
         let mut lsn = self.last_lsn;
         for page in pages.iter_mut() {
@@ -177,10 +193,22 @@ impl Wal {
             &(pages.len() as u32).to_le_bytes(),
         );
         self.file.write_all_at(self.end, &buf)?;
-        self.file.sync()?;
+        self.unsynced = true;
+        if sync {
+            self.sync()?;
+        }
         self.end += buf.len() as u64;
         self.last_lsn = lsn;
         Ok(lsn)
+    }
+
+    /// Forces what was appended to disk, if it is not there yet.
+    pub fn sync(&mut self) -> Result<()> {
+        if self.unsynced {
+            self.file.sync()?;
+            self.unsynced = false;
+        }
+        Ok(())
     }
 
     /// Empties the log, which then starts at `first_lsn` (after a checkpoint: the data
@@ -193,6 +221,7 @@ impl Wal {
         self.first_lsn = first_lsn;
         self.last_lsn = first_lsn - 1;
         self.end = WAL_HEADER_SIZE;
+        self.unsynced = false;
         Ok(())
     }
 }
@@ -222,7 +251,7 @@ fn push_record(buf: &mut Vec<u8>, kind: u8, lsn: Lsn, body: &[u8]) {
 
 /// Checks the header, then reads records until the end or the first one that is not
 /// whole and right. Returns the first LSN and what the committed transactions hold.
-fn read_log(bytes: &[u8], path: &Path, database_id: u64) -> Result<(Lsn, Recovered)> {
+fn read_log(bytes: &[u8], path: &Path, database_id: u64, keep: bool) -> Result<(Lsn, Recovered)> {
     let shown = path.display();
     let corrupt = |what: String| Error::Corrupt(format!("log {shown}: {what}"));
     if bytes.len() < WAL_HEADER_SIZE as usize {
@@ -323,6 +352,9 @@ fn read_log(bytes: &[u8], path: &Path, database_id: u64) -> Result<(Lsn, Recover
             }
             rec.transactions += 1;
             rec.page_images += count as u64;
+            if keep {
+                rec.commits.push(open.clone());
+            }
             for page in open.drain(..) {
                 rec.images.insert(page.id(), page);
             }
@@ -363,7 +395,7 @@ mod tests {
     }
 
     fn reopen(fs: &MemFs) -> Recovered {
-        Wal::open(fs, Path::new("w"), ID).unwrap().1
+        Wal::open(fs, Path::new("w"), ID, false).unwrap().1
     }
 
     #[test]
@@ -371,8 +403,8 @@ mod tests {
         let fs = MemFs::new();
         let mut wal = Wal::create(&fs, Path::new("w"), ID, 1).unwrap();
         assert!(wal.is_empty());
-        assert_eq!(wal.append(&mut [page(3, 1), page(4, 1)]).unwrap(), 3);
-        assert_eq!(wal.append(&mut [page(3, 2)]).unwrap(), 5);
+        assert_eq!(wal.append(&mut [page(3, 1), page(4, 1)], true).unwrap(), 3);
+        assert_eq!(wal.append(&mut [page(3, 2)], true).unwrap(), 5);
         assert_eq!(wal.last_lsn(), 5);
         drop(wal);
         fs.crash(Crash::LoseAll); // all of it was synced
@@ -390,9 +422,9 @@ mod tests {
     fn a_tail_cut_at_any_byte_keeps_exactly_the_complete_transactions() {
         let fs = MemFs::new();
         let mut wal = Wal::create(&fs, Path::new("w"), ID, 7).unwrap();
-        wal.append(&mut [page(1, 1)]).unwrap();
+        wal.append(&mut [page(1, 1)], true).unwrap();
         let first_end = wal.size();
-        wal.append(&mut [page(2, 2), page(1, 3)]).unwrap();
+        wal.append(&mut [page(2, 2), page(1, 3)], true).unwrap();
         let full = fs.read("w").unwrap();
         drop(wal);
         for cut in WAL_HEADER_SIZE as usize..full.len() {
@@ -419,9 +451,9 @@ mod tests {
     fn any_flipped_byte_in_a_record_ends_the_log_there() {
         let fs = MemFs::new();
         let mut wal = Wal::create(&fs, Path::new("w"), ID, 1).unwrap();
-        wal.append(&mut [page(1, 1)]).unwrap();
+        wal.append(&mut [page(1, 1)], true).unwrap();
         let first_end = wal.size() as usize;
-        wal.append(&mut [page(2, 2)]).unwrap();
+        wal.append(&mut [page(2, 2)], true).unwrap();
         let full = fs.read("w").unwrap();
         drop(wal);
         // Every byte of the second transaction, and a sample of the first.
@@ -477,17 +509,17 @@ mod tests {
         let fs = MemFs::new();
         drop(Wal::create(&fs, Path::new("w"), ID, 1).unwrap());
         let good = fs.read("w").unwrap();
-        let err = Wal::open(&fs, Path::new("w"), ID + 1).unwrap_err();
+        let err = Wal::open(&fs, Path::new("w"), ID + 1, false).unwrap_err();
         assert!(err.to_string().contains("another database"), "{err}");
         for (at, what) in [(0, "magic"), (9, "checksum"), (40, "checksum")] {
             let mut bad = good.clone();
             bad[at] ^= 1;
             fs.write("w", bad);
-            let err = Wal::open(&fs, Path::new("w"), ID).unwrap_err();
+            let err = Wal::open(&fs, Path::new("w"), ID, false).unwrap_err();
             assert!(err.to_string().contains(what), "{at}: {err}");
         }
         fs.write("w", good[..63].to_vec());
-        let err = Wal::open(&fs, Path::new("w"), ID).unwrap_err();
+        let err = Wal::open(&fs, Path::new("w"), ID, false).unwrap_err();
         assert!(
             err.to_string().contains("shorter than its 64-byte header"),
             "{err}"
@@ -498,12 +530,12 @@ mod tests {
     fn reset_empties_the_log_and_lsns_continue() {
         let fs = MemFs::new();
         let mut wal = Wal::create(&fs, Path::new("w"), ID, 1).unwrap();
-        wal.append(&mut [page(1, 1)]).unwrap();
+        wal.append(&mut [page(1, 1)], true).unwrap();
         wal.reset(3).unwrap();
         assert!(wal.is_empty());
-        assert_eq!(wal.append(&mut [page(1, 2)]).unwrap(), 4);
+        assert_eq!(wal.append(&mut [page(1, 2)], true).unwrap(), 4);
         drop(wal);
-        let (wal, rec) = Wal::open(&fs, Path::new("w"), ID).unwrap();
+        let (wal, rec) = Wal::open(&fs, Path::new("w"), ID, false).unwrap();
         assert_eq!(wal.first_lsn(), 3);
         assert_eq!(tags(&rec), [(1, 2, 3)]);
     }

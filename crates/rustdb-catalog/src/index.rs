@@ -1043,7 +1043,7 @@ mod tests {
         let mut file = std::fs::read(&path).unwrap();
         let page = &mut file[..rustdb_common::PAGE_SIZE];
         page[32..36].copy_from_slice(&1u32.to_le_bytes());
-        page[52..68].fill(0); // format 1 has no database id or checkpoint LSN
+        page[52..88].fill(0); // format 1 has no database id, checkpoint LSN or history
         page[0..4].fill(0);
         let sum = rustdb_storage::crc32::checksum(page);
         page[0..4].copy_from_slice(&sum.to_le_bytes());

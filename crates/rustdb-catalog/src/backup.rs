@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use rustdb_common::{Error, Result, StopSignal, Watch, PAGE_SIZE};
-use rustdb_storage::{header::new_database_id, wal_path, CopyFile, FileSystem, PageId};
+use rustdb_storage::{header::new_database_id, wal_path, CopyFile, FileSystem, Page, PageId};
 
 use crate::database::{Database, TablesReport, DEFAULT_CACHE_PAGES};
 
@@ -78,17 +78,21 @@ pub fn copy_database(
     let partial = with_ending(target, "partial");
     // One left by a crash is written over.
     let file = CopyFile::create(fs, &partial)?;
-    let result = write_copy(file, stop, turn).and_then(|copied_again| {
-        let report = check_copy(fs, &partial, stop)?;
-        // Somebody may have made one meanwhile.
-        refuse_existing(fs, target)?;
-        fs.rename(&partial, target)?;
-        Ok(BackupReport {
-            path: target.to_path_buf(),
-            copied_again,
-            ..report
-        })
-    });
+    let mut file = file;
+    let copied = send_copy(stop, |page| file.write(page), turn);
+    let result = copied
+        .and_then(|again| file.finish().map(|()| again))
+        .and_then(|copied_again| {
+            let report = check_copy(fs, &partial, stop)?;
+            // Somebody may have made one meanwhile.
+            refuse_existing(fs, target)?;
+            fs.rename(&partial, target)?;
+            Ok(BackupReport {
+                path: target.to_path_buf(),
+                copied_again,
+                ..report
+            })
+        });
     if result.is_err() {
         let _ = fs.remove(&partial);
     }
@@ -110,10 +114,12 @@ pub fn copy_file(fs: &dyn FileSystem, from: &Path, to: &Path) -> Result<BackupRe
     copy_database(fs, to, &StopSignal::new(), |f| f(&mut db))
 }
 
-/// Returns how many pages were read again.
-fn write_copy(
-    mut file: CopyFile,
+/// The copy of [`copy_database`], given to `put` page by page, wherever that takes it. A
+/// page can come again; the last one counts. Page 0 comes last. Returns how many pages were
+/// read again.
+pub fn send_copy(
     stop: &StopSignal,
+    mut put: impl FnMut(&mut Page) -> Result<()>,
     mut turn: impl FnMut(&mut dyn FnMut(&mut Database) -> Result<()>) -> Result<()>,
 ) -> Result<u64> {
     let mut start = None;
@@ -135,7 +141,7 @@ fn write_copy(
                 Ok(())
             })?;
             for mut page in pages.drain(..) {
-                file.write(&mut page)?;
+                put(&mut page)?;
             }
         }
         // With few pages left, the last turn is as short as any other.
@@ -151,11 +157,10 @@ fn write_copy(
         let left = copy.take_changed();
         again += left.len() as u64;
         for page in left {
-            file.write(&mut db.pool.copy_page(page)?)?;
+            put(&mut db.pool.copy_page(page)?)?;
         }
-        file.write(&mut db.pool.copy_header(id)?)
+        put(&mut db.pool.copy_header(id)?)
     })?;
-    file.finish()?;
     Ok(again)
 }
 

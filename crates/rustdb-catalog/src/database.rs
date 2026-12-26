@@ -18,7 +18,8 @@ use std::path::Path;
 
 use rustdb_common::{Error, Result, Watch, PAGE_SIZE};
 use rustdb_storage::{
-    BufferPool, BufferStats, DatabaseHeader, FileSystem, LogReport, OsFs, PageType, StorageReport,
+    BufferPool, BufferStats, DatabaseHeader, FileKind, FileSystem, LogReport, OsFs, PageType,
+    StorageReport,
 };
 
 use crate::catalog::{primary_key_index_name, Catalog, IndexInfo, TableInfo};
@@ -81,6 +82,10 @@ pub struct Facts {
     pub log_bytes: u64,
     /// Since the file was opened.
     pub cache: BufferStats,
+    pub kind: FileKind,
+    pub history_id: u64,
+    /// The last commit.
+    pub last_lsn: u64,
 }
 
 /// Space used by one table, counted by walking its pages (not stored anywhere).
@@ -793,6 +798,9 @@ impl Database {
             file_bytes: u64::from(self.pool.committed_page_count()) * PAGE_SIZE as u64,
             log_bytes: self.pool.log_bytes(),
             cache: self.pool.stats(),
+            kind: self.header().kind,
+            history_id: self.header().history_id,
+            last_lsn: self.pool.last_lsn(),
         }
     }
 

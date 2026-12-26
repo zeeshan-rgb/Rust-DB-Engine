@@ -342,7 +342,7 @@ impl Parser {
         Ok(Some(statement))
     }
 
-    /// `ALTER USER`, `GRANT`, `REVOKE`, `SHOW`, `BACKUP` or `STOP SESSION`, if one
+    /// `ALTER USER`, `GRANT`, `REVOKE`, `SHOW`, `BACKUP`, `PROMOTE` or `STOP SESSION`, if one
     /// starts here.
     fn administration(&mut self) -> Result<Option<Statement>> {
         if self.eat_word("alter") {
@@ -403,6 +403,9 @@ impl Parser {
             let name = Some(name.clone());
             self.advance();
             return Ok(Some(Statement::Backup { name }));
+        }
+        if self.eat_word("promote") {
+            return Ok(Some(Statement::Promote));
         }
         if self.eat_word("stop") {
             if !self.eat_word("session") {
@@ -2220,6 +2223,7 @@ mod tests {
             "SHOW STATUS",
             "SHOW SESSIONS",
             "STOP SESSION 12",
+            "PROMOTE",
         ] {
             assert_eq!(parse(sql).unwrap()[0].to_string(), sql);
         }

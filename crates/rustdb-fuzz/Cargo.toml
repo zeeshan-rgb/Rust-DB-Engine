@@ -1,0 +1,17 @@
+[package]
+name = "rustdb-fuzz"
+description = "Random and damaged input for every reader of RustDB"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rustdb-common.workspace = true
+rustdb-storage.workspace = true
+rustdb-catalog.workspace = true
+rustdb-sql.workspace = true
+rustdb-execution.workspace = true
+rustdb-protocol.workspace = true
+rustdb-web.workspace = true
