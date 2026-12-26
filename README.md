@@ -5,10 +5,7 @@ SQL engine, indexes and transactions.
 
 [![CI](https://github.com/zeeshan-rgb/Rust-DB-Engine/actions/workflows/ci.yml/badge.svg)](https://github.com/zeeshan-rgb/Rust-DB-Engine/actions/workflows/ci.yml)
 
-Status: **Phase 4 (SQL engine), Phase 4b (GROUP BY and aggregates, joins,
-subqueries), Phase 5 (indexes), Phase 6 (write-ahead log and crash recovery), Phase 7
-(transactions and concurrency), Phase 8 (query optimization), Phase 9 (server) and
-Phase 10 (security), Phase 11 (backup and administration) complete**.
+Status: **Phases 1 to 13 of [14](docs/RUSTDB_DEVELOPMENT_ROADMAP.md) complete.**
 RustDB stores tables and rows in
 its own file format, keeps them across restarts and detects damage, and runs SQL
 (CREATE/DROP TABLE, INSERT ... VALUES and INSERT ... SELECT, SELECT with
@@ -37,7 +34,11 @@ adds users, rights per table, encrypted connections and an audit log
 ([design](docs/phase10/SECURITY_DESIGN.md), [guide](docs/phase10/SECURITY_GUIDE.md)). Phase 11
 adds backups while clients work, restore, dump, compact and
 statements for administrators ([design](docs/phase11/BACKUP_DESIGN.md),
-[guide](docs/phase11/ADMIN_GUIDE.md), [benchmark](docs/phase11/BENCHMARKS.md)). The SQL
+[guide](docs/phase11/ADMIN_GUIDE.md), [benchmark](docs/phase11/BENCHMARKS.md)). Phase 12
+adds a browser Studio, a REST API and clients for Rust and Python
+([guide](docs/phase12/WEB_GUIDE.md), [design](docs/phase12/TOOLS_DESIGN.md)). Phase 13 adds
+fractional numbers, JSON, full-text search, vector search, views, triggers and functions
+([design](docs/phase13/ADVANCED_DESIGN.md), [benchmark](docs/phase13/BENCHMARKS.md)). The SQL
 supported is in
 [docs/RUSTDB_SQL_SPECIFICATION.md](docs/RUSTDB_SQL_SPECIFICATION.md).
 
@@ -49,7 +50,7 @@ supported is in
     cargo run -p rustdb-cli -- create company.rdb
     cargo run -p rustdb-cli -- info company.rdb
     cargo run -p rustdb-cli -- check company.rdb
-    # files made before Phase 10 (format 1 to 4): back up, then convert once
+    # files made before Phase 13 (format 1 to 5): back up, then convert once
     cargo run -p rustdb-cli -- upgrade old.rdb
 
     # a database with two tables, made through the Rust API
@@ -67,6 +68,9 @@ supported is in
     # several programs at once: serve the file in one window, connect in others
     cargo run -p rustdb-cli -- serve shop.rdb
     cargo run -p rustdb-cli -- connect
+
+    # in the browser: prints an address to open
+    cargo run -p rustdb-cli -- studio shop.rdb
 
     rustdb> CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER);
     created table people
@@ -95,7 +99,10 @@ supported is in
     crates/rustdb-execution  binder, expressions, planner, executor, permissions, Session
     crates/rustdb-protocol   network messages, encryption, the client
     crates/rustdb-server     many clients on one database
+    crates/rustdb-web        REST API and Studio
+    crates/rustdb-client     client for Rust programs
     crates/rustdb-cli        the `rustdb` program and its SQL shell
+    sdk/python               client for Python programs
     docs/                    architecture, requirements, file format, SQL, roadmap, test plan
 
 What comes next: docs/RUSTDB_DEVELOPMENT_ROADMAP.md.

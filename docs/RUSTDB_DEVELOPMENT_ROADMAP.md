@@ -17,8 +17,8 @@ documentation, approval. A phase starts only after the previous one is approved.
 | 9     | Server and networking                | 3         | Done        |
 | 10    | Security                             | 3         | Done        |
 | 11    | Backup and administration            | 3         | Done        |
-| 12    | CLI, Studio, SDKs                    | 3 (v1.0)  | Not started |
-| 13    | Advanced data and AI                 | 4         | Not started |
+| 12    | CLI, Studio, SDKs                    | 3 (v1.0)  | Done        |
+| 13    | Advanced data and AI                 | 4         | Done        |
 | 14    | Production hardening, replication    | 4 (v2.0)  | Not started |
 
 ## Phase 1 checklist
@@ -276,6 +276,37 @@ Design: [phase11/BACKUP_DESIGN.md](phase11/BACKUP_DESIGN.md).
 - [x] Phase approval (owner), 2026-12-26
 
 Phase 11 complete on 2026-12-26.
+
+## Phase 12 checklist
+
+Design: [phase12/TOOLS_DESIGN.md](phase12/TOOLS_DESIGN.md).
+
+- [x] Design note written; decisions D1–D10 taken as recommended, because the owner asked for
+  Phases 12 and 13 in one go
+- [x] Step 1: values for `?`, protocol 2, SHOW TABLES, COLUMNS and INDEXES
+- [x] Step 2: JSON, HTTP server, REST API
+- [x] Step 3: Studio
+- [x] Step 4: Rust and Python SDKs
+- [x] Step 5: command line
+- [x] Step 6: mutation check, guide, docs
+- [x] Phase approval: given in advance (owner), 2026-12-26 (built in 537b915, CI green)
+
+Phase 12 complete on 2026-12-26.
+
+## Phase 13 checklist
+
+Design: [phase13/ADVANCED_DESIGN.md](phase13/ADVANCED_DESIGN.md).
+
+- [x] Design note written; decisions D1–D8 taken as recommended (as above)
+- [x] REAL, JSON and VECTOR, file format 6 and upgrade, protocol 3
+- [x] Functions, CAST, AVG
+- [x] Full-text search and index; exact vector search
+- [x] Views, triggers, functions made in SQL
+- [x] Server, REST API, Studio, SDKs, shell, dump and compact know all of it
+- [x] Mutation check, benchmark, docs
+- [x] Phase approval: given in advance (owner), 2026-12-26 (built in 768404f to 8975a79, CI green)
+
+Phase 13 complete on 2026-12-26.
 
 ## First real milestone
 
