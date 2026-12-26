@@ -153,7 +153,10 @@ fn big(client: &mut Client) {
     let rows: Vec<String> = (0..1000).map(|i| format!("({i})")).collect();
     // In parts, so that a slow machine keeps to the time limits that tests set.
     for part in rows.chunks(100) {
-        run(client, &format!("INSERT INTO big VALUES {}", part.join(",")));
+        run(
+            client,
+            &format!("INSERT INTO big VALUES {}", part.join(",")),
+        );
     }
 }
 
