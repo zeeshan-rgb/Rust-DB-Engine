@@ -19,7 +19,7 @@ documentation, approval. A phase starts only after the previous one is approved.
 | 11    | Backup and administration            | 3         | Done        |
 | 12    | CLI, Studio, SDKs                    | 3 (v1.0)  | Done        |
 | 13    | Advanced data and AI                 | 4         | Done        |
-| 14    | Production hardening, replication    | 4 (v2.0)  | In progress |
+| 14    | Production hardening, replication    | 4 (v2.0)  | Done        |
 
 ## Phase 1 checklist
 
@@ -317,7 +317,9 @@ Phase 13 complete on 2026-12-26.
 - [x] Fuzzing on GitHub, long mixed run, review
 - [x] Mutation check, benchmarks, guide, sharding study
 - [x] Version 2.0.0 and a prepared release draft (publishing it is the owner's step)
-- [ ] Phase approval (owner)
+- [x] Phase approval (owner), 2026-12-26 (built in a3679e2 to dead3c9, CI green)
+
+Phase 14 complete on 2026-12-26. It was the last phase of this roadmap.
 
 ## First real milestone
 

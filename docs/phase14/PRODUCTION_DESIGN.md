@@ -1,6 +1,7 @@
 # Phase 14 — Production Hardening and Replication: Design Note
 
 Status: decisions D1 to D12 (§2) **approved** by the owner on 2026-12-26, as recommended.
+The finished phase was approved the same day.
 
 This is the last phase of the roadmap.
 
