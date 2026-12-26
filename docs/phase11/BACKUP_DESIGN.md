@@ -1,7 +1,7 @@
 # Phase 11 — Backup and Administration: Design Note
 
 Status: decisions D1 to D9 (§2) **approved** by the owner on 2026-12-26, as recommended.
-Built; the phase waits for approval. What differs from the design: §9.
+Built, and the phase **approved** on the same day. What differs from the design: §9.
 
 ## 1. Goal and promises
 

@@ -273,7 +273,9 @@ Design: [phase11/BACKUP_DESIGN.md](phase11/BACKUP_DESIGN.md).
 - [x] Step 3: `dump` and `compact`
 - [x] Step 4: `SHOW STATUS`, `SHOW SESSIONS`, `STOP SESSION`
 - [x] Step 5: crash tests, mutation check, benchmark, guide, docs
-- [ ] Phase approval (owner)
+- [x] Phase approval (owner), 2026-12-26
+
+Phase 11 complete on 2026-12-26.
 
 ## First real milestone
 
