@@ -255,6 +255,10 @@ fn casts() {
             ),
             ("CAST('[1, \"a\"]' AS VECTOR(2))", "not a number"),
             ("CAST(CAST('[1]' AS VECTOR(1)) AS JSON)", "'[1]'"),
+            (
+                "CAST(CAST('[1]' AS VECTOR(1)) AS VECTOR(2))",
+                "VECTOR(1) cannot be CAST to VECTOR(2)",
+            ),
             ("CAST(n AS TEXT)", "NULL"),
             ("CAST(NULL AS VECTOR(3))", "NULL"),
             (
@@ -331,6 +335,13 @@ fn scalar_functions() {
     }
     let long = format!("REPLACE({doubled}, '0', '{}')", "x".repeat(100));
     check(&mut s, &[(&long, "longer than 1048576 bytes")]);
+    // A function that can fail is tested after the conditions that cannot.
+    ok(
+        &mut s,
+        "CREATE TABLE r (n REAL); INSERT INTO r VALUES (-1), (9)",
+    );
+    let sql = "SELECT n FROM r WHERE SQRT(n) > 1 AND n >= 0";
+    assert_eq!(rows(&mut s, sql), ["9.0"]);
     // WHERE, GROUP BY and ORDER BY through an alias.
     ok(
         &mut s,
@@ -578,6 +589,21 @@ fn full_text_search() {
     );
     assert!(!plan.contains("body_words"), "{plan}");
     assert_eq!(rows(&mut s, "SELECT MIN(body) FROM docs"), ["''"]);
+    // Each column is searched in its own index.
+    ok(
+        &mut s,
+        "CREATE TABLE two (id INTEGER, a TEXT, b TEXT);
+         CREATE FULLTEXT INDEX two_a ON two (a); CREATE FULLTEXT INDEX two_b ON two (b);
+         INSERT INTO two VALUES (1, 'red', 'blue'), (2, 'blue', 'red');",
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT id FROM two WHERE MATCH(a, 'red')"),
+        ["1"]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT id FROM two WHERE MATCH(b, 'red')"),
+        ["2"]
+    );
     s.check_tables().unwrap();
     ok(&mut s, "ANALYZE; DROP INDEX body_words");
     for (sql, why) in [
@@ -635,6 +661,20 @@ fn views() {
         rows(&mut s, "SELECT id FROM best WHERE city = 'Lima'"),
         ["3"]
     );
+    // A view's own order holds, unless the query has one.
+    ok(
+        &mut s,
+        "CREATE VIEW down AS SELECT id FROM o ORDER BY amount DESC",
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT id FROM down WHERE id < 5"),
+        ["1", "3", "2", "4"]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT id FROM down ORDER BY id LIMIT 2"),
+        ["1", "2"]
+    );
+    ok(&mut s, "DROP VIEW down");
     // In joins, subqueries, twice in one query, and as the source of an INSERT.
     assert_eq!(
         rows(
@@ -888,6 +928,19 @@ fn triggers() {
     let e = fails(&mut s, "INSERT INTO few VALUES (3)").to_string();
     assert!(e.contains("log is full (in trigger few_only)"), "{e}");
     assert_eq!(rows(&mut s, "SELECT COUNT(*) FROM log"), ["4"]);
+    // Also within one statement. All its rows are there before the first trigger runs:
+    // 3 > 1, 3 > 2, but not 3 > 3.
+    ok(
+        &mut s,
+        "CREATE TABLE one_by_one (n INTEGER);
+         CREATE TRIGGER two AFTER INSERT ON one_by_one
+           WHEN (SELECT COUNT(*) FROM one_by_one) > (SELECT COUNT(*) FROM log WHERE a = 0)
+           DO INSERT INTO log VALUES ('seen', 0, 0);
+         INSERT INTO log VALUES ('x', 0, 0);
+         INSERT INTO one_by_one VALUES (1), (2), (3);",
+    );
+    assert_eq!(rows(&mut s, "SELECT COUNT(*) FROM log WHERE a = 0"), ["3"]);
+    ok(&mut s, "DROP TABLE one_by_one");
     s.check_tables().unwrap();
 
     assert_eq!(rows(&mut s, "SHOW TRIGGERS").len(), 6);

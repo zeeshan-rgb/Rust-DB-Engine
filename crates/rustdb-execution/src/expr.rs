@@ -278,29 +278,14 @@ impl BoundExpr {
     pub fn eval(&self, row: &[Value], env: &mut Env) -> Result<Value> {
         match self {
             BoundExpr::Literal(v) => Ok(v.clone()),
-            BoundExpr::Column(i) => row.get(*i).cloned().ok_or_else(|| {
-                internal(format!("column {i} asked of a row of {} values", row.len()))
-            }),
-            BoundExpr::Not(e) => Ok(match truth(e.eval(row, env)?, "NOT")? {
-                None => Value::Null,
-                Some(b) => Value::Boolean(!b),
-            }),
-            BoundExpr::Neg(e) => match e.eval(row, env)? {
-                Value::Null => Ok(Value::Null),
-                Value::Integer(n) => n
-                    .checked_neg()
-                    .map(Value::Integer)
-                    .ok_or_else(|| overflow(format!("-({n})"))),
-                Value::Real(r) => Value::real(-r),
-                other => Err(internal(format!("minus applied to {other}"))),
-            },
-            BoundExpr::IsNull { expr, negated } => {
-                Ok(Value::Boolean(expr.eval(row, env)?.is_null() != *negated))
-            }
+            BoundExpr::Column(i) => column(*i, row),
+            BoundExpr::Not(e) => not(e, row, env),
+            BoundExpr::Neg(e) => minus(e, row, env),
+            BoundExpr::IsNull { expr, negated } => is_null(expr, *negated, row, env),
             BoundExpr::Binary { op, left, right } => match op {
                 BinaryOp::And => and(left, right, row, env),
                 BinaryOp::Or => or(left, right, row, env),
-                _ => apply(*op, left.eval(row, env)?, right.eval(row, env)?),
+                _ => both(*op, left, right, row, env),
             },
             BoundExpr::InList {
                 expr,
@@ -309,11 +294,69 @@ impl BoundExpr {
             } => in_list(expr, list, *negated, row, env),
             BoundExpr::Outer { level, column } => env.outer_value(*level, *column),
             BoundExpr::Subquery(sub) => crate::executor::subquery(sub, row, env),
-            BoundExpr::Cast { expr, to } => functions::cast_value(expr.eval(row, env)?, *to),
+            BoundExpr::Cast { expr, to } => cast(expr, *to, row, env),
             BoundExpr::Call { function, args } => functions::call(*function, args, row, env),
             BoundExpr::Apply(apply) => apply.eval(row, env),
         }
     }
+}
+
+// The parts of [`BoundExpr::eval`], apart so that its stack frame, used once per level of
+// a deep expression, stays small also in a build without optimization.
+
+#[inline(always)]
+fn column(i: usize, row: &[Value]) -> Result<Value> {
+    match row.get(i) {
+        Some(value) => Ok(value.clone()),
+        None => Err(no_column(i, row)),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn no_column(i: usize, row: &[Value]) -> Error {
+    internal(format!("column {i} asked of a row of {} values", row.len()))
+}
+
+#[inline(never)]
+fn not(e: &BoundExpr, row: &[Value], env: &mut Env) -> Result<Value> {
+    Ok(match truth(e.eval(row, env)?, "NOT")? {
+        None => Value::Null,
+        Some(b) => Value::Boolean(!b),
+    })
+}
+
+#[inline(never)]
+fn minus(e: &BoundExpr, row: &[Value], env: &mut Env) -> Result<Value> {
+    match e.eval(row, env)? {
+        Value::Null => Ok(Value::Null),
+        Value::Integer(n) => n
+            .checked_neg()
+            .map(Value::Integer)
+            .ok_or_else(|| overflow(format!("-({n})"))),
+        Value::Real(r) => Value::real(-r),
+        other => Err(internal(format!("minus applied to {other}"))),
+    }
+}
+
+#[inline(never)]
+fn is_null(e: &BoundExpr, negated: bool, row: &[Value], env: &mut Env) -> Result<Value> {
+    Ok(Value::Boolean(e.eval(row, env)?.is_null() != negated))
+}
+
+fn both(
+    op: BinaryOp,
+    left: &BoundExpr,
+    right: &BoundExpr,
+    row: &[Value],
+    env: &mut Env,
+) -> Result<Value> {
+    apply(op, left.eval(row, env)?, right.eval(row, env)?)
+}
+
+#[inline(never)]
+fn cast(e: &BoundExpr, to: DataType, row: &[Value], env: &mut Env) -> Result<Value> {
+    functions::cast_value(e.eval(row, env)?, to)
 }
 
 impl Apply {

@@ -16,7 +16,7 @@ that lives in the database: views, triggers and functions.
 | D3 | Full-text search | `MATCH(text, 'words')` with or without an index; `CREATE FULLTEXT INDEX`. No stemming |
 | D4 | Vector search | Exact: every vector is compared. An approximate index is left for later |
 | D5 | Views | Read-only; planned as part of the query where possible; the right on the view is enough |
-| D6 | Triggers | After each row, one statement or `RAISE`, with the rights of who made them |
+| D6 | Triggers | Once for each row, after the statement; one statement or `RAISE`, with the rights of who made them |
 | D7 | Functions in SQL | One expression, without subqueries |
 | D8 | AI models | Not called by the database: a program makes the vectors and stores them |
 
@@ -81,9 +81,9 @@ tests them early (Phase 8).
 
 ## 6. Triggers
 
-- `AFTER` each row of an INSERT, UPDATE or DELETE, in the order of the rows; several on one
-  table run in the order of their names. They see what the statement and the triggers before
-  them did.
+- Once for each row that an INSERT, UPDATE or DELETE changed, after all of them were changed, in
+  the order of the rows; for one row, in the order of the triggers' names. They see what the
+  statement and the triggers before them did.
 - They run inside the statement: any error undoes all of it. `RAISE` is how a trigger refuses.
 - They act with the rights of an administrator, since only one can make them: a user who may
   insert into a table also sets off its triggers.
@@ -109,6 +109,12 @@ files need `rustdb upgrade` once; nothing in them moves.
   that a view shows no row it leaves out, not even through an error message; the deepest
   definitions on a 1 MiB stack; dump, compact and upgrade from format 5; the new values through
   the server, the REST API, both SDKs and the shell.
+- **Stack:** the first version overflowed a 1 MiB stack in a build without optimization, with
+  a function under the deepest allowed expression. The deepest cases now fit 512 KB there,
+  where they needed 1280 KB (measured on Windows).
+- **Mutation check:** 34 deliberate breaks (two in Phase 12 code). At first 10 were not
+  noticed; six got tests of their own. Of the other four, two are second safeguards behind another check, one
+  changes only speed, and one (the protocol number) is noticed by the Python tests.
 - **Adding rows with a full-text index is slow**, about 600 texts of 40 words per second: load
   first, then create the index ([benchmark](BENCHMARKS.md)). An index too large for one
   transaction (64 MiB of changed pages) cannot be made that way.

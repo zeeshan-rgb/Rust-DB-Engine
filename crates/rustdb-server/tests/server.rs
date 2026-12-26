@@ -149,14 +149,12 @@ const ENDLESS: &str =
     "SELECT COUNT(*) FROM big a JOIN big b ON a.id <= b.id + 999 JOIN big c ON b.id <= c.id + 999";
 
 fn big(client: &mut Client) {
+    run(client, "CREATE TABLE big (id INTEGER PRIMARY KEY)");
     let rows: Vec<String> = (0..1000).map(|i| format!("({i})")).collect();
-    run(
-        client,
-        &format!(
-            "CREATE TABLE big (id INTEGER PRIMARY KEY); INSERT INTO big VALUES {}",
-            rows.join(",")
-        ),
-    );
+    // In parts, so that a slow machine keeps to the time limits that tests set.
+    for part in rows.chunks(100) {
+        run(client, &format!("INSERT INTO big VALUES {}", part.join(",")));
+    }
 }
 
 #[test]

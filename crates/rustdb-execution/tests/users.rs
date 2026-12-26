@@ -351,6 +351,8 @@ fn views_and_triggers_lend_their_makers_rights() {
         "CREATE VIEW few AS SELECT n, twice(n) AS m FROM hidden WHERE n < 5",
         "CREATE VIEW pairs AS SELECT h.n AS n, t.n AS other FROM hidden h JOIN t ON h.n < t.n + 1",
         "CREATE VIEW secret AS SELECT n FROM hidden",
+        // A condition that could fail itself, so it is not tested early.
+        "CREATE VIEW checked AS SELECT n FROM hidden WHERE twice(n) < 10",
         "CREATE TRIGGER note AFTER INSERT ON t DO INSERT INTO hidden VALUES (new.n + 100)",
         "CREATE TRIGGER low AFTER INSERT ON t WHEN new.n < 0 DO RAISE 'too low'",
     ] {
@@ -403,10 +405,13 @@ fn views_and_triggers_lend_their_makers_rights() {
     // A condition of the reader never meets rows that the view leaves out: its error
     // would tell what is in them.
     run(&mut root, "GRANT SELECT ON pairs TO ann").unwrap();
+    run(&mut root, "GRANT SELECT ON checked TO ann").unwrap();
     for analyzed in [false, true] {
         for sql in [
             "SELECT n FROM few WHERE 10 / (n - 7) < 100",
             "SELECT n FROM pairs WHERE 10 / (n - 7) < 100",
+            "SELECT n FROM checked WHERE 10 / (n - 7) < 100",
+            "SELECT c.n FROM checked c JOIN few f ON c.n = f.n AND 10 / (c.n - 7) < 100",
             "SELECT 10 / (n - 7) FROM pairs",
             "SELECT p.n FROM pairs p JOIN few f ON 10 / (p.n - 7) < f.n + 100",
             "SELECT n FROM pairs GROUP BY n HAVING SUM(10 / (n - 7)) < 100",

@@ -2100,94 +2100,15 @@ fn binary_type(
     }
 }
 
-fn bind_in(expr: &ast::Expr, ctx: &mut Ctx) -> Result<(BoundExpr, Option<DataType>)> {
-    let type_error = |what: String| {
-        Err(Error::InvalidInput(format!(
-            "type error: {what}, in {expr}"
-        )))
-    };
+/// Each kind of expression has a function of its own: this one runs once per level of a
+/// deep expression, and in a build without optimization its stack frame would have
+/// room for all of them.
+fn bind_in(expr: &ast::Expr, ctx: &mut Ctx) -> Result<Typed> {
     match expr {
-        ast::Expr::Literal(l) => Ok(match l {
-            Literal::Integer(n) => (
-                BoundExpr::Literal(Value::Integer(*n)),
-                Some(DataType::Integer),
-            ),
-            Literal::Text(s) => (
-                BoundExpr::Literal(Value::Text(s.clone())),
-                Some(DataType::Text),
-            ),
-            Literal::Boolean(b) => (
-                BoundExpr::Literal(Value::Boolean(*b)),
-                Some(DataType::Boolean),
-            ),
-            Literal::Null => (BoundExpr::Literal(Value::Null), None),
-            Literal::Real(r) => (
-                BoundExpr::Literal(Value::real(r.get())?),
-                Some(DataType::Real),
-            ),
-        }),
-        ast::Expr::Column(column) => match ctx {
-            Ctx::Values { sub } => {
-                let nothing = Scope {
-                    tables: Vec::new(),
-                    visible: 0,
-                };
-                sub.outer_column(&nothing, column)?.ok_or_else(|| {
-                    Error::InvalidInput(format!(
-                        "column {column} cannot be used here: VALUES has no row to read it from"
-                    ))
-                })
-            }
-            Ctx::Row { scope, sub, .. } => {
-                if let Some(outer) = sub.outer_column(scope, column)? {
-                    return Ok(outer);
-                }
-                let (i, ty) = scope.resolve(column)?;
-                Ok((BoundExpr::Column(i), Some(ty)))
-            }
-            Ctx::Group {
-                scope, keys, sub, ..
-            } => {
-                if let Some(outer) = sub.outer_column(scope, column)? {
-                    return Ok(outer);
-                }
-                let (i, ty) = scope.resolve(column)?;
-                match keys.iter().position(|&k| k == i) {
-                    Some(p) => Ok((BoundExpr::Column(p), Some(ty))),
-                    None => Err(Error::InvalidInput(format!(
-                        "column {column} must be in GROUP BY or inside an aggregate"
-                    ))),
-                }
-            }
-        },
-        ast::Expr::Unary { op, expr: operand } => {
-            let (inner, ty) = bind_in(operand, ctx)?;
-            // `NOT NULL` and `-NULL` are still typed: they are a BOOLEAN / INTEGER NULL.
-            Ok(match (op, ty) {
-                (UnaryOp::Not, None | Some(DataType::Boolean)) => {
-                    (BoundExpr::Not(Box::new(inner)), Some(DataType::Boolean))
-                }
-                (UnaryOp::Neg, None) => (BoundExpr::Neg(Box::new(inner)), Some(DataType::Integer)),
-                (UnaryOp::Neg, Some(t)) if is_number(t) => {
-                    (BoundExpr::Neg(Box::new(inner)), Some(t))
-                }
-                (UnaryOp::Not, Some(t)) => {
-                    return type_error(format!("NOT needs BOOLEAN, but {operand} is {t}"))
-                }
-                (UnaryOp::Neg, Some(t)) => {
-                    return type_error(format!("minus needs a number, but {operand} is {t}"))
-                }
-            })
-        }
-        ast::Expr::Cast { expr: operand, to } => {
-            let (inner, ty) = bind_in(operand, ctx)?;
-            let to = data_type(*to);
-            if let Some(from) = ty.filter(|from| !can_cast(*from, to)) {
-                return type_error(format!("a {from} cannot be CAST to {to}"));
-            }
-            let same = ty == Some(to);
-            Ok((if same { inner } else { cast(inner, to) }, Some(to)))
-        }
+        ast::Expr::Literal(literal) => bind_literal(literal),
+        ast::Expr::Column(column) => bind_column(column, ctx),
+        ast::Expr::Unary { op, expr: operand } => bind_unary(expr, *op, operand, ctx),
+        ast::Expr::Cast { expr: operand, to } => bind_cast(expr, operand, *to, ctx),
         ast::Expr::Call { name, args } => bind_call(expr, name, args, ctx),
         ast::Expr::Subquery(_) | ast::Expr::Exists(_) | ast::Expr::In { .. } => {
             bind_set_expr(expr, ctx)
@@ -2195,30 +2116,148 @@ fn bind_in(expr: &ast::Expr, ctx: &mut Ctx) -> Result<(BoundExpr, Option<DataTyp
         ast::Expr::IsNull {
             expr: operand,
             negated,
-        } => {
-            let (inner, _) = bind_in(operand, ctx)?;
-            Ok((
-                BoundExpr::IsNull {
-                    expr: Box::new(inner),
-                    negated: *negated,
-                },
-                Some(DataType::Boolean),
-            ))
+        } => bind_is_null(operand, *negated, ctx),
+        ast::Expr::Binary { op, left, right } => bind_binary(expr, *op, left, right, ctx),
+    }
+}
+
+#[inline(never)]
+fn bind_literal(literal: &Literal) -> Result<Typed> {
+    Ok(match literal {
+        Literal::Integer(n) => (
+            BoundExpr::Literal(Value::Integer(*n)),
+            Some(DataType::Integer),
+        ),
+        Literal::Text(s) => (
+            BoundExpr::Literal(Value::Text(s.clone())),
+            Some(DataType::Text),
+        ),
+        Literal::Boolean(b) => (
+            BoundExpr::Literal(Value::Boolean(*b)),
+            Some(DataType::Boolean),
+        ),
+        Literal::Null => (BoundExpr::Literal(Value::Null), None),
+        Literal::Real(r) => (
+            BoundExpr::Literal(Value::real(r.get())?),
+            Some(DataType::Real),
+        ),
+    })
+}
+
+#[inline(never)]
+fn bind_column(column: &ast::ColumnRef, ctx: &mut Ctx) -> Result<Typed> {
+    match ctx {
+        Ctx::Values { sub } => {
+            let nothing = Scope {
+                tables: Vec::new(),
+                visible: 0,
+            };
+            sub.outer_column(&nothing, column)?.ok_or_else(|| {
+                Error::InvalidInput(format!(
+                    "column {column} cannot be used here: VALUES has no row to read it from"
+                ))
+            })
         }
-        ast::Expr::Binary { op, left, right } => {
-            let mut l = bind_in(left, ctx)?;
-            let mut r = bind_in(right, ctx)?;
-            let result = binary_type(expr, *op, (left, &mut l), (right, &mut r))?;
-            Ok((
-                BoundExpr::Binary {
-                    op: *op,
-                    left: Box::new(l.0),
-                    right: Box::new(r.0),
-                },
-                Some(result),
-            ))
+        Ctx::Row { scope, sub, .. } => {
+            if let Some(outer) = sub.outer_column(scope, column)? {
+                return Ok(outer);
+            }
+            let (i, ty) = scope.resolve(column)?;
+            Ok((BoundExpr::Column(i), Some(ty)))
+        }
+        Ctx::Group {
+            scope, keys, sub, ..
+        } => {
+            if let Some(outer) = sub.outer_column(scope, column)? {
+                return Ok(outer);
+            }
+            let (i, ty) = scope.resolve(column)?;
+            match keys.iter().position(|&k| k == i) {
+                Some(p) => Ok((BoundExpr::Column(p), Some(ty))),
+                None => Err(Error::InvalidInput(format!(
+                    "column {column} must be in GROUP BY or inside an aggregate"
+                ))),
+            }
         }
     }
+}
+
+#[inline(never)]
+fn bind_unary(expr: &ast::Expr, op: UnaryOp, operand: &ast::Expr, ctx: &mut Ctx) -> Result<Typed> {
+    let type_error = |what: String| {
+        Err(Error::InvalidInput(format!(
+            "type error: {what}, in {expr}"
+        )))
+    };
+    let (inner, ty) = bind_in(operand, ctx)?;
+    // `NOT NULL` and `-NULL` are still typed: they are a BOOLEAN / INTEGER NULL.
+    Ok(match (op, ty) {
+        (UnaryOp::Not, None | Some(DataType::Boolean)) => {
+            (BoundExpr::Not(Box::new(inner)), Some(DataType::Boolean))
+        }
+        (UnaryOp::Neg, None) => (BoundExpr::Neg(Box::new(inner)), Some(DataType::Integer)),
+        (UnaryOp::Neg, Some(t)) if is_number(t) => (BoundExpr::Neg(Box::new(inner)), Some(t)),
+        (UnaryOp::Not, Some(t)) => {
+            return type_error(format!("NOT needs BOOLEAN, but {operand} is {t}"))
+        }
+        (UnaryOp::Neg, Some(t)) => {
+            return type_error(format!("minus needs a number, but {operand} is {t}"))
+        }
+    })
+}
+
+#[inline(never)]
+fn bind_cast(
+    expr: &ast::Expr,
+    operand: &ast::Expr,
+    to: ast::TypeName,
+    ctx: &mut Ctx,
+) -> Result<Typed> {
+    let type_error = |what: String| {
+        Err(Error::InvalidInput(format!(
+            "type error: {what}, in {expr}"
+        )))
+    };
+    let (inner, ty) = bind_in(operand, ctx)?;
+    let to = data_type(to);
+    if let Some(from) = ty.filter(|from| !can_cast(*from, to)) {
+        return type_error(format!("a {from} cannot be CAST to {to}"));
+    }
+    let same = ty == Some(to);
+    Ok((if same { inner } else { cast(inner, to) }, Some(to)))
+}
+
+#[inline(never)]
+fn bind_is_null(operand: &ast::Expr, negated: bool, ctx: &mut Ctx) -> Result<Typed> {
+    let (inner, _) = bind_in(operand, ctx)?;
+    Ok((
+        BoundExpr::IsNull {
+            expr: Box::new(inner),
+            negated,
+        },
+        Some(DataType::Boolean),
+    ))
+}
+
+#[inline(never)]
+fn bind_binary(
+    expr: &ast::Expr,
+    op: BinaryOp,
+    left: &ast::Expr,
+    right: &ast::Expr,
+    ctx: &mut Ctx,
+) -> Result<Typed> {
+    let mut l = bind_in(left, ctx)?;
+    let mut r = bind_in(right, ctx)?;
+    let result = binary_type(expr, op, (left, &mut l), (right, &mut r))?;
+    Ok((
+        BoundExpr::Binary {
+            op,
+            left: Box::new(l.0),
+            right: Box::new(r.0),
+        },
+        Some(result),
+    ))
 }
 
 #[cfg(test)]

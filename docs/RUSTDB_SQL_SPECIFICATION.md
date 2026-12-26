@@ -496,8 +496,8 @@ Administrators make and drop them; `CREATE` checks them at once.
 - **Views** can be read wherever a table can, and not changed. Their columns need names and
   types: `price * 2 AS twice`, `CAST(NULL AS TEXT) AS note`. A user needs SELECT on the
   view, not on its tables. `GRANT SELECT ON view TO user` gives it.
-- **Triggers** run after each row that a statement inserted, updated or deleted, in the order
-  of their names. `new.column` is the row after, `old.column` before (`new` not in DELETE,
+- **Triggers** run once for each row that a statement inserted, updated or deleted, after it
+  has changed all of them; several run in the order of their names. `new.column` is the row after, `old.column` before (`new` not in DELETE,
   `old` not in INSERT). `RAISE` refuses: the whole statement is undone, as with any error in
   a trigger. Triggers that set off each other may go 16 deep. A table's triggers are dropped with it.
 - **Functions** are one expression over their parameters, without subqueries or aggregates.
