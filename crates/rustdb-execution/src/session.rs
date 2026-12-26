@@ -144,6 +144,14 @@ impl Session {
         }
     }
 
+    /// How long a SELECT outside a transaction goes on while others wait, before it lets
+    /// them go first (10 ms if not set). Applies to the open database.
+    pub fn set_turn_length(&mut self, length: Duration) {
+        if let Ok(connection) = self.connection() {
+            connection.set_turn_length(length);
+        }
+    }
+
     /// The signal that stops this session's statements from now on. It stays set once
     /// it was given, so each `execute` that can be stopped gets a new one.
     pub fn set_stop_signal(&mut self, signal: StopSignal) {

@@ -791,7 +791,7 @@ impl IndexScan {
 
     /// The next row, or `None` when the scan is finished.
     pub fn next(&mut self, db: &mut Database) -> Result<Option<(RowId, Row)>> {
-        db.watch.check()?;
+        db.check()?;
         let types = match (db.catalog.get(&self.table), db.catalog.index(&self.index)) {
             (Ok(t), Ok(i)) if t.schema.id == self.table_id && i.id == self.index_id => {
                 t.schema.column_types()

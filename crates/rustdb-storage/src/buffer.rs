@@ -139,6 +139,34 @@ pub struct BufferPool {
     log_report: LogReport,
     /// The copy being made, if there is one.
     copy: Weak<Changed>,
+    /// The views of statements that let others go on.
+    views: Vec<OpenView>,
+    /// The one that reads in the committed view use now.
+    view: Option<View>,
+}
+
+/// The state after one commit, kept readable for a statement that lets others go on
+/// while it runs (Phase 14 design note §3). Commits put the pages they replace aside
+/// for it. Dropping it gives them up.
+#[derive(Debug)]
+pub struct View {
+    header: DatabaseHeader,
+    kept: Arc<Mutex<Kept>>,
+}
+
+#[derive(Debug, Default)]
+struct Kept {
+    /// Pages as the view sees them, where a later commit changed them.
+    pages: HashMap<PageId, Arc<Page>>,
+    /// Why a page could not be put aside: the view cannot be read any more.
+    failed: Option<String>,
+}
+
+/// A [`View`] as the pool knows it: how many pages the file had, and what is kept.
+type OpenView = (u32, Weak<Mutex<Kept>>);
+
+fn lock(kept: &Mutex<Kept>) -> std::sync::MutexGuard<'_, Kept> {
+    kept.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Pages that commits changed since somebody started to copy the database (Phase 11).
@@ -184,6 +212,83 @@ impl BufferPool {
             checkpoint_bytes: CHECKPOINT_LOG_BYTES,
             log_report: LogReport::default(),
             copy: Weak::new(),
+            views: Vec::new(),
+            view: None,
+        }
+    }
+
+    /// Stands in for a pool that was handed on: everything it is asked fails.
+    pub fn hollow() -> BufferPool {
+        let mut pool = BufferPool::new(DiskManager::hollow(), None, Mode::ReadOnly, 0);
+        pool.broken = Some("the database is in use elsewhere".into());
+        pool
+    }
+
+    /// Keeps the state of the last commit readable, also after further commits.
+    pub fn open_view(&mut self) -> View {
+        let header = *self.disk.header();
+        let kept = Arc::default();
+        self.views.push((header.page_count, Arc::downgrade(&kept)));
+        View { header, kept }
+    }
+
+    /// Reads in the committed view see `view` from now on, or the last commit again.
+    /// Returns the view they saw until now.
+    pub fn set_view(&mut self, view: Option<View>) -> Option<View> {
+        std::mem::replace(&mut self.view, view)
+    }
+
+    /// How many pages are put aside for the view that reads use now.
+    pub fn kept_pages(&self) -> usize {
+        self.view.as_ref().map_or(0, |v| lock(&v.kept).pages.len())
+    }
+
+    /// Before a commit replaces `pages`: puts the old ones aside for the open views.
+    fn keep_for_views(&mut self, pages: &[Page]) {
+        self.views.retain(|(_, kept)| kept.strong_count() > 0);
+        if self.views.is_empty() {
+            return;
+        }
+        let views = std::mem::take(&mut self.views);
+        for id in pages.iter().map(Page::id) {
+            if id == PageId::HEADER {
+                continue; // Every view has its own.
+            }
+            let mut old: Option<std::result::Result<Arc<Page>, String>> = None;
+            for (page_count, kept) in &views {
+                let Some(kept) = kept.upgrade().filter(|_| id.0 < *page_count) else {
+                    continue;
+                };
+                let mut kept = lock(&kept);
+                if kept.pages.contains_key(&id) {
+                    continue;
+                }
+                let old = old.get_or_insert_with(|| match self.peek(id) {
+                    Ok(page) => Ok(Arc::new(page)),
+                    Err(e) => Err(e.to_string()),
+                });
+                match old {
+                    Ok(page) => {
+                        kept.pages.insert(id, Arc::clone(page));
+                    }
+                    Err(e) => kept.failed = Some(e.clone()),
+                }
+            }
+        }
+        self.views = views;
+    }
+
+    /// The page as the current view sees it, if a later commit changed it.
+    fn kept(&self, id: PageId) -> Result<Option<Arc<Page>>> {
+        let Some(view) = self.view.as_ref().filter(|_| self.committed_view) else {
+            return Ok(None);
+        };
+        let kept = lock(&view.kept);
+        match &kept.failed {
+            Some(why) => Err(Error::Io(std::io::Error::other(format!(
+                "an older state of the database could not be kept: {why}"
+            )))),
+            None => Ok(kept.pages.get(&id).cloned()),
         }
     }
 
@@ -525,6 +630,7 @@ impl BufferPool {
                     .filter(|&id| id != PageId::HEADER),
             );
         }
+        self.keep_for_views(&pages);
         for page in pages {
             if page.id() == PageId::HEADER {
                 self.disk.set_header(txn.header);
@@ -608,6 +714,10 @@ impl BufferPool {
             refuse_free(page)?;
             return Ok(f(page));
         }
+        if let Some(page) = self.kept(id)? {
+            refuse_free(&page)?;
+            return Ok(f(&page));
+        }
         let slot = self.fetch(id)?;
         let page = &self.frames[slot].page;
         refuse_free(page)?;
@@ -617,9 +727,10 @@ impl BufferPool {
     /// The current database header: the open transaction's, else (and in the
     /// committed view) the last committed.
     pub fn header(&self) -> &DatabaseHeader {
-        match self.visible() {
-            Some(t) => &t.header,
-            None => self.disk.header(),
+        match (self.visible(), &self.view) {
+            (Some(t), _) => &t.header,
+            (None, Some(view)) if self.committed_view => &view.header,
+            _ => self.disk.header(),
         }
     }
 

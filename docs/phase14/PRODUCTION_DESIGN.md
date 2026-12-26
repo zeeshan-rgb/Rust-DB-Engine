@@ -1,6 +1,6 @@
 # Phase 14 — Production Hardening and Replication: Design Note
 
-Status: **waiting for the owner's decisions** in §2. Nothing of this is built yet.
+Status: decisions D1 to D12 (§2) **approved** by the owner on 2026-12-26, as recommended.
 
 This is the last phase of the roadmap.
 

@@ -51,6 +51,8 @@ pub struct Watch {
     /// When the time is up, and the limit, for the message.
     deadline: Option<(Instant, Duration)>,
     calls: u32,
+    /// Look at every call, not only at every 64th (for tests).
+    eager: bool,
 }
 
 impl Watch {
@@ -61,17 +63,38 @@ impl Watch {
             // A limit beyond the clock's range is no limit.
             deadline: limit.and_then(|l| Some((Instant::now().checked_add(l)?, l))),
             calls: 0,
+            eager: false,
+        }
+    }
+
+    /// Looks at every call from now on, for tests that need every place.
+    pub fn eager(mut self) -> Watch {
+        self.eager = true;
+        self
+    }
+
+    /// Time that does not count towards the limit, because the statement waited.
+    pub fn extend(&mut self, waited: Duration) {
+        if let Some((deadline, _)) = &mut self.deadline {
+            *deadline = deadline.checked_add(waited).unwrap_or(*deadline);
         }
     }
 
     /// Fails if the statement must stop. Cheap enough to call for every row.
     #[inline]
     pub fn check(&mut self) -> Result<()> {
+        self.looked().map(|_| ())
+    }
+
+    /// [`Watch::check`], which also says whether this call really looked.
+    #[inline]
+    pub fn looked(&mut self) -> Result<bool> {
         self.calls = self.calls.wrapping_add(1);
-        if self.calls % EVERY != 1 {
-            return Ok(());
+        if self.calls % EVERY != 1 && !self.eager {
+            return Ok(false);
         }
-        self.check_now()
+        self.check_now()?;
+        Ok(true)
     }
 
     /// [`Watch::check`], looking every time.

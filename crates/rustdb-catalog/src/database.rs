@@ -41,6 +41,32 @@ pub struct Database {
     statement_catalog: Option<Catalog>,
     /// Looked at by every scan and every change of a row (Phase 9).
     pub(crate) watch: Watch,
+    /// How a statement that only reads lets others go on, if it may (Phase 14).
+    pause: Option<Box<dyn Pause>>,
+    reading: Option<Reading>,
+}
+
+/// What [`Database::read_committed`] puts back at its end.
+enum Reading {
+    /// The catalog of the open transaction, if there is one.
+    LastCommit(Option<Catalog>),
+    /// The statement paused, so it reads a view of its own. The catalog as it is for
+    /// the others.
+    View(Catalog),
+}
+
+/// Most pages put aside for a statement that pauses (64 MiB). With more, it finishes in
+/// one turn. One round of commits by others can go beyond it.
+pub const MAX_KEPT_PAGES: usize = 16_384;
+
+/// Lets others use the database in the middle of a statement that only reads (Phase 14
+/// design note §3). The statement goes on seeing the state it began with.
+pub trait Pause: Send {
+    /// Whether the statement should pause now. Asked every few rows.
+    fn due(&mut self) -> bool;
+    /// Hands the database to the others, and returns it when this statement may go on.
+    /// If it fails, the statement has lost the database and ends with that error.
+    fn pause(&mut self, db: Database) -> Result<Database>;
 }
 
 fn committed_view_error() -> Error {
@@ -109,7 +135,81 @@ impl Database {
             saved_catalog: None,
             statement_catalog: None,
             watch: Watch::default(),
+            pause: None,
+            reading: None,
         }
+    }
+
+    /// Stands in for a database that was handed on: everything it is asked fails.
+    fn hollow() -> Database {
+        Database::new(BufferPool::hollow(), Catalog::default())
+    }
+
+    /// Whether the statement that had this database lost it while it paused.
+    pub fn is_lost(&self) -> bool {
+        self.pool.capacity() == 0
+    }
+
+    /// Pages put aside for the statement that is running, because others changed them in
+    /// its pauses.
+    pub fn kept_pages(&self) -> usize {
+        self.pool.kept_pages()
+    }
+
+    /// How statements inside [`Database::read_committed`] let others go on; `None` for
+    /// not at all.
+    pub fn set_pause(&mut self, pause: Option<Box<dyn Pause>>) {
+        self.pause = pause;
+    }
+
+    /// For the loops of statements: fails if the statement must stop, and lets others go
+    /// on if it is time to.
+    #[inline]
+    pub(crate) fn check(&mut self) -> Result<()> {
+        if self.watch.looked()? && self.pause.is_some() {
+            self.pause_if_due()?;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn pause_if_due(&mut self) -> Result<()> {
+        if self.reading.is_none() || self.pool.kept_pages() >= MAX_KEPT_PAGES {
+            return Ok(());
+        }
+        let Some(mut pause) = self.pause.take() else {
+            return Ok(());
+        };
+        if !pause.due() {
+            self.pause = Some(pause);
+            return Ok(());
+        }
+        // Leave everything as if this statement were not there.
+        let mut watch = std::mem::take(&mut self.watch);
+        let (catalog, view) = match self.reading.take() {
+            Some(Reading::View(others)) => {
+                let own = std::mem::replace(&mut self.catalog, others);
+                (own, self.pool.set_view(None))
+            }
+            Some(Reading::LastCommit(Some(working))) => {
+                let committed = std::mem::replace(&mut self.catalog, working);
+                self.saved_catalog = Some(committed.clone());
+                (committed, Some(self.pool.open_view()))
+            }
+            _ => (self.catalog.clone(), Some(self.pool.open_view())),
+        };
+        self.pool.set_committed_view(false);
+        let started = std::time::Instant::now();
+        let mut db = pause.pause(std::mem::replace(self, Database::hollow()))?;
+        watch.extend(started.elapsed());
+        let others = std::mem::replace(&mut db.catalog, catalog);
+        db.reading = Some(Reading::View(others));
+        db.pool.set_view(view);
+        db.pool.set_committed_view(true);
+        db.watch = watch;
+        db.pause = Some(pause);
+        *self = db;
+        Ok(())
     }
 
     /// The file format version of the open file.
@@ -245,22 +345,29 @@ impl Database {
         if self.pool.in_committed_view() {
             return f(self);
         }
-        if !self.pool.in_transaction() {
-            self.pool.set_committed_view(true);
-            let result = f(self);
-            self.pool.set_committed_view(false);
-            return result;
-        }
-        let committed = self
-            .saved_catalog
-            .take()
-            .expect("an open transaction keeps the committed catalog");
-        let working = std::mem::replace(&mut self.catalog, committed);
+        let working = self.pool.in_transaction().then(|| {
+            let committed = self
+                .saved_catalog
+                .take()
+                .expect("an open transaction keeps the committed catalog");
+            std::mem::replace(&mut self.catalog, committed)
+        });
+        self.reading = Some(Reading::LastCommit(working));
         self.pool.set_committed_view(true);
         let result = f(self);
         self.pool.set_committed_view(false);
-        let committed = std::mem::replace(&mut self.catalog, working);
-        self.saved_catalog = Some(committed);
+        match self.reading.take() {
+            Some(Reading::LastCommit(Some(working))) => {
+                let committed = std::mem::replace(&mut self.catalog, working);
+                self.saved_catalog = Some(committed);
+            }
+            Some(Reading::View(others)) => {
+                self.catalog = others;
+                self.pool.set_view(None);
+            }
+            // No transaction was open; or the database was lost in a pause.
+            _ => {}
+        }
         result
     }
 
@@ -275,7 +382,7 @@ impl Database {
     /// the database: scans and changes check by themselves.
     #[inline]
     pub fn check_stop(&mut self) -> Result<()> {
-        self.watch.check()
+        self.check()
     }
 
     /// Changes the most pages one transaction may change (default 16,384, 64 MiB).
@@ -725,7 +832,7 @@ pub struct TableScan {
 impl TableScan {
     /// The next row, or `None` when the scan is finished.
     pub fn next(&mut self, db: &mut Database) -> Result<Option<(RowId, Row)>> {
-        db.watch.check()?;
+        db.check()?;
         // Types are read on every call, so a column added during the scan is included.
         let types: Vec<DataType> = match db.catalog.get(&self.table) {
             Ok(info) if info.schema.id == self.id => info.schema.column_types(),

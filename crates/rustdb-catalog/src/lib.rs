@@ -46,7 +46,10 @@ pub use catalog::{
     MAX_INDEX_COLUMNS,
 };
 pub use compact::CompactReport;
-pub use database::{Database, Facts, TableScan, TableStats, TablesReport, DEFAULT_CACHE_PAGES};
+pub use database::{
+    Database, Facts, Pause, TableScan, TableStats, TablesReport, DEFAULT_CACHE_PAGES,
+    MAX_KEPT_PAGES,
+};
 pub use definitions::{Definition, DefinitionKind, Definitions};
 pub use dump::create_index_sql;
 pub use heap::RowId;

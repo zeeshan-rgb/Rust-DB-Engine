@@ -39,12 +39,16 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
-use rustdb_catalog::{copy_database, BackupReport, Database, Facts, Users};
+use rustdb_catalog::{copy_database, BackupReport, Database, Facts, Pause, Users};
 use rustdb_common::{Error, Result, StopSignal, Watch};
 use rustdb_storage::OsFs;
 
 /// How long a connection waits for the writer token by default (decision D5).
 pub const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a statement that only reads keeps its turn while others wait (Phase 14
+/// design note §3).
+pub const DEFAULT_TURN_LENGTH: Duration = Duration::from_millis(10);
 
 /// How often a waiting statement looks at its stop signal.
 const STOP_CHECK: Duration = Duration::from_millis(50);
@@ -59,8 +63,7 @@ pub struct Engine {
 struct Shared {
     path: PathBuf,
     queues: Mutex<Queues>,
-    /// `None` after [`Engine::close`]. Only locked by the statement whose turn it is,
-    /// so locking it never waits.
+    /// `None` while a statement has its turn, which takes the database out.
     db: Mutex<Option<Database>>,
     /// The users as of the last commit, for those who must not wait for a turn.
     users: Mutex<Arc<Users>>,
@@ -152,6 +155,7 @@ impl Engine {
             busy_timeout: DEFAULT_BUSY_TIMEOUT,
             stop: None,
             time_limit: None,
+            turn_length: DEFAULT_TURN_LENGTH,
             in_transaction: false,
         }
     }
@@ -190,6 +194,7 @@ pub struct Connection {
     busy_timeout: Duration,
     stop: Option<StopSignal>,
     time_limit: Option<Duration>,
+    turn_length: Duration,
     /// A transaction opened with [`Connection::begin`] is open (this connection then
     /// holds the writer token).
     in_transaction: bool,
@@ -213,6 +218,12 @@ impl Connection {
     /// The longest one call may run, once it has its turn; `None` for no limit.
     pub fn set_time_limit(&mut self, limit: Option<Duration>) {
         self.time_limit = limit;
+    }
+
+    /// How long [`Connection::read`] outside a transaction goes on while others wait,
+    /// before it lets them go first.
+    pub fn set_turn_length(&mut self, length: Duration) {
+        self.turn_length = length;
     }
 
     /// Whether this connection has a transaction open (`BEGIN` without `COMMIT`).
@@ -268,15 +279,22 @@ impl Connection {
 
     /// Runs `f`, which only reads. Inside this connection's transaction it sees that
     /// transaction's changes; otherwise it sees the last commit, without waiting for
-    /// a writer, and any change it tries is refused.
+    /// a writer, and any change it tries is refused. If that takes long, others go on in
+    /// between; `f` keeps seeing the commit it began with.
     pub fn read<R>(&mut self, f: impl FnOnce(&mut Database) -> Result<R>) -> Result<R> {
-        let in_transaction = self.in_transaction;
+        if self.in_transaction {
+            return self.run(f);
+        }
         self.run(|db| {
-            if in_transaction {
-                f(db)
-            } else {
-                db.read_committed(f)
-            }
+            db.set_pause(Some(Box::new(Pauser {
+                shared: Arc::clone(&self.shared),
+                stop: self.stop.clone(),
+                since: Instant::now(),
+                length: self.turn_length,
+            })));
+            let result = db.read_committed(f);
+            db.set_pause(None);
+            result
         })
     }
 
@@ -371,8 +389,8 @@ impl Drop for Token<'_> {
 /// A turn to use the database, given to the next in line when dropped.
 struct Turn<'a> {
     shared: &'a Shared,
-    /// Always there until the drop.
-    db: Option<MutexGuard<'a, Option<Database>>>,
+    /// Always there until the drop, unless the engine is closed.
+    db: Option<Database>,
     /// The thread was panicking already when it got the turn (a connection dropped
     /// while unwinding rolls back): not this turn's doing.
     was_panicking: bool,
@@ -382,26 +400,24 @@ impl Turn<'_> {
     fn database(&mut self) -> Result<&mut Database> {
         self.db
             .as_mut()
-            .and_then(|db| db.as_mut())
             .ok_or_else(|| Error::InvalidInput("the database is closed".into()))
     }
 }
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
-        if let Some(db) = self.db.as_ref().and_then(|db| db.as_ref()) {
-            *self.shared.facts() = db.facts();
-            // Everything that is changed is changed in a turn.
-            if !thread::panicking() && !db.in_transaction() {
-                let mut users = self.shared.users();
-                if !Arc::ptr_eq(&users, db.users_shared()) {
-                    *users = Arc::clone(db.users_shared());
-                }
-            }
+        if self.db.as_ref().is_some_and(Database::is_lost) {
+            return; // Given up in a pause, and the turn with it.
         }
-        self.db = None; // Unlocked before the next one is woken.
+        let panicked = thread::panicking() && !self.was_panicking;
+        match self.db.take() {
+            // Half changed, perhaps: nobody gets it any more.
+            Some(db) if panicked => drop(db),
+            Some(db) => self.shared.put_back(db),
+            None => {}
+        }
         let mut queues = self.shared.queues();
-        if thread::panicking() && !self.was_panicking {
+        if panicked {
             queues.stopped = true;
             let Queues { turn, writer, .. } = &*queues;
             for (_, thread) in turn.waiting.iter().chain(&writer.waiting) {
@@ -409,6 +425,37 @@ impl Drop for Turn<'_> {
             }
         }
         queues.turn.release();
+    }
+}
+
+/// Ends the turn of a statement that only reads and asks for a new one, so that those
+/// in line go first.
+struct Pauser {
+    shared: Arc<Shared>,
+    stop: Option<StopSignal>,
+    /// When the turn began, or somebody was last looked for in the line.
+    since: Instant,
+    length: Duration,
+}
+
+impl Pause for Pauser {
+    fn due(&mut self) -> bool {
+        if self.since.elapsed() < self.length {
+            return false;
+        }
+        self.since = Instant::now();
+        !self.shared.queues().turn.waiting.is_empty()
+    }
+
+    fn pause(&mut self, db: Database) -> Result<Database> {
+        self.shared.put_back(db);
+        self.shared.queues().turn.release();
+        let mut turn = self.shared.turn(self.stop.as_ref())?;
+        self.since = Instant::now();
+        let db = turn.db.take().ok_or_else(stopped_error)?;
+        // The turn goes on with the statement.
+        std::mem::forget(turn);
+        Ok(db)
     }
 }
 
@@ -423,6 +470,19 @@ impl Queues {
 }
 
 impl Shared {
+    /// Puts the database back for the next in line, and notes what is known without it.
+    fn put_back(&self, db: Database) {
+        *self.facts() = db.facts();
+        // Everything that is changed is changed in a turn.
+        if !db.in_transaction() {
+            let mut users = self.users();
+            if !Arc::ptr_eq(&users, db.users_shared()) {
+                *users = Arc::clone(db.users_shared());
+            }
+        }
+        *self.db.lock().unwrap_or_else(|e| e.into_inner()) = Some(db);
+    }
+
     fn facts(&self) -> MutexGuard<'_, Facts> {
         self.facts.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -440,12 +500,18 @@ impl Shared {
     fn turn(&self, stop: Option<&StopSignal>) -> Result<Turn<'_>> {
         let id = self.queues().new_id();
         self.wait(|queues| &mut queues.turn, id, None, stop)?;
+        let mut queues = self.queues();
+        if queues.stopped {
+            queues.turn.release();
+            return Err(stopped_error());
+        }
+        drop(queues);
         let mut turn = Turn {
             shared: self,
             db: None,
             was_panicking: thread::panicking(),
         };
-        turn.db = Some(self.db.lock().map_err(|_| stopped_error())?);
+        turn.db = self.db.lock().map_err(|_| stopped_error())?.take();
         Ok(turn)
     }
 

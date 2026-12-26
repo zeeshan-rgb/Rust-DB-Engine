@@ -41,7 +41,50 @@ pub struct StorageReport {
     pub orphaned_free_pages: Vec<PageId>,
 }
 
+/// The file of a [`DiskManager`] that has none.
+#[derive(Debug)]
+struct NoFile;
+
+fn no_file<T>() -> std::io::Result<T> {
+    Err(std::io::Error::other("the database is in use elsewhere"))
+}
+
+impl FileIo for NoFile {
+    fn read_exact_at(&mut self, _: u64, _: &mut [u8]) -> std::io::Result<()> {
+        no_file()
+    }
+    fn write_all_at(&mut self, _: u64, _: &[u8]) -> std::io::Result<()> {
+        no_file()
+    }
+    fn len(&mut self) -> std::io::Result<u64> {
+        no_file()
+    }
+    fn set_len(&mut self, _: u64) -> std::io::Result<()> {
+        no_file()
+    }
+    fn sync(&mut self) -> std::io::Result<()> {
+        no_file()
+    }
+}
+
 impl DiskManager {
+    /// Stands in for a disk manager that was handed on; has no pages and no file.
+    pub(crate) fn hollow() -> DiskManager {
+        DiskManager {
+            file: Box::new(NoFile),
+            path: PathBuf::new(),
+            header: DatabaseHeader {
+                format_version: FORMAT_VERSION,
+                page_count: 0,
+                first_free: None,
+                catalog_root: None,
+                database_id: 0,
+                checkpoint_lsn: 0,
+            },
+            header_lsn: 0,
+        }
+    }
+
     /// Creates a new database file containing only the header page, with a new
     /// database id. Fails if the file already exists.
     pub fn create(path: impl AsRef<Path>) -> Result<DiskManager> {

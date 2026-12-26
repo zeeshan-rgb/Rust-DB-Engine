@@ -26,7 +26,7 @@ mod crash_tests;
 pub(crate) mod testutil;
 
 pub use buffer::{
-    BufferPool, BufferStats, CopyInProgress, LogReport, CHECKPOINT_LOG_BYTES,
+    BufferPool, BufferStats, CopyInProgress, LogReport, View, CHECKPOINT_LOG_BYTES,
     DEFAULT_MAX_TRANSACTION_PAGES,
 };
 pub use copy::CopyFile;
