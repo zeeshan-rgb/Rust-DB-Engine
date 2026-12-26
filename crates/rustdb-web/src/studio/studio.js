@@ -52,6 +52,24 @@ async function ended(answer) {
   return true;
 }
 
+/** What to tell somebody whose SQL found the session over. Studio does not run it again by
+ *  itself: what belonged to a lost transaction would then be saved at once. */
+function lost(answer) {
+  const undone = "If a transaction was open, it was rolled back.";
+  // 401: the server did not know the session any more, so it ran nothing.
+  const message = answer.status === 401
+    ? "Not run: the session had ended, perhaps because the server was restarted. " + undone +
+      " You can run it again now."
+    : answer.error.message + ". " + undone + " Look at what was saved before you run anything again.";
+  return { message };
+}
+
+/** Runs SQL that only reads. If the session is over, asks again in the new one. */
+async function read(sql) {
+  const answer = await query(sql);
+  return (await ended(answer)) && token ? query(sql) : answer;
+}
+
 function forget() {
   token = null;
   sessionStorage.removeItem("token");
@@ -192,8 +210,9 @@ async function run(sql) {
   const answer = await query(sql);
   setRunning(false);
   $("state").textContent = Math.round(performance.now() - start) + " ms";
-  if (await ended(answer)) return;
+  const over = await ended(answer);
   $("results").replaceChildren(...(answer.results || []).map(showResult));
+  if (over) return showError(lost(answer));
   if (answer.error) showError(answer.error);
   showTransaction(answer);
   if (/\b(create|drop|rollback)\b/i.test(sql)) await loadTables();
@@ -289,8 +308,8 @@ function show_query(on) {
 async function loadServer() {
   // One after the other: a session runs one request at a time.
   for (const [id, sql] of [["sessions", "SHOW SESSIONS"], ["status", "SHOW STATUS"]]) {
-    const answer = await query(sql);
-    if (await ended(answer)) return;
+    const answer = await read(sql);
+    if (!token) return;
     if (answer.error) $(id).replaceChildren(element("div", "failed", answer.error.message));
     else {
       const { columns, rows } = answer.results[0];
@@ -303,9 +322,9 @@ async function loadServer() {
 async function serverDo(sql) {
   $("server-state").textContent = "Running";
   const answer = await query(sql);
-  if (await ended(answer)) return;
-  $("server-state").textContent = answer.error ? answer.error.message : answer.results[0].message;
-  await loadServer();
+  const error = (await ended(answer)) ? lost(answer) : answer.error;
+  $("server-state").textContent = error ? error.message : answer.results[0].message;
+  if (token) await loadServer();
 }
 
 $("show-query").addEventListener("click", () => show_query(true));

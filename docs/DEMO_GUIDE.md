@@ -183,8 +183,7 @@ In **window 2**:
 
 **You see** the confirmed order, and all 2,000 customers.
 
-Then **reload the page** in Studio (F5). Without that, its next Run does nothing and leaves the old "0
-customers" on the screen.
+Then **reload the page** in Studio (F5), so that the old "0 customers" is gone from the screen.
 
 **Say:** "What was confirmed is there. What was half done is gone, as if it had never happened. There was
 nothing to repair." If asked: a test killed RustDB 303 times in ten minutes and lost none of 229,036

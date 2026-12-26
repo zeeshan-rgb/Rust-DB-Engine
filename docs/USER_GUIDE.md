@@ -438,7 +438,7 @@ Start it together with the computer: [administrator's guide](phase11/ADMIN_GUIDE
 | `cannot connect` | No server runs, or on another port | Start `serve` in another window. After `studio`, `connect` needs the port that it printed |
 | `cannot listen on` | Something uses the port already, often a second RustDB | Stop it, or use `--port 4760` and `--web-port 4761` |
 | `another session has an open transaction` | Somebody has not finished with COMMIT or ROLLBACK | Finish it, or `SHOW SESSIONS` and `STOP SESSION` |
-| Studio shows an old result after the server was restarted | The first Run only opened a new session | Reload the page (F5), and run it again |
+| `the session had ended` in Studio | The server was restarted, or somebody stopped your session | Run it again. Version 2.0.0 does not say so and leaves the old result: reload the page (F5) |
 | `type error` when comparing | `'5' = 5` compares text with a number | Drop the quotes, or `CAST(x AS INTEGER)` |
 | `this database has users` | Somebody made the first user | Connect with `--user NAME` |
 | `the backup folder ... does not exist` | RustDB does not make that folder | `mkdir backups` |
