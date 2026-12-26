@@ -192,6 +192,10 @@ Different from the design above:
 for each statement, not for all together (Phase 9). While a long SELECT is paused, up to 64 MB of old
 pages come on top of it.
 
+**Long mixed run:** ten minutes with real programs (`RUSTDB_LONG_RUN=600`, seed 77): 229,036 money
+moves, 303 kills of the main server or the copy, 169 backups. No confirmed move was lost, every sum
+was right, and the copy and the restored databases equalled the main server's in the end.
+
 **Mutation check:** 33 deliberate breaks. At first 12 were not noticed: 2 had been run against the
 wrong tests, and for the other 10 tests were added or sharpened. One of them led to the finding about
 `restore` above.
