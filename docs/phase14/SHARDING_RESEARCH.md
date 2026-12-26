@@ -8,8 +8,8 @@ and nothing in RustDB promises it.
 Sharding puts different rows of one table on different computers. It helps when one computer
 cannot hold the data, or cannot keep up with the changes. Reading more is cheaper to get with
 copies, which exist now (Phase 14). Measured limits of one RustDB today: one writer at a time,
-some hundreds of separate commits per second on a laptop's disk (each waits for the disk), and
-many thousand rows per second in larger transactions. Three cheaper steps come first:
+about 2,000 separate commits per second on this laptop's disk (each waits for it), and many
+thousand rows per second in larger transactions. Three cheaper steps come first:
 
 1. Several changes in one transaction.
 2. A computer with a faster disk: the wait for the disk is most of a commit.

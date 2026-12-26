@@ -448,3 +448,141 @@ fn commits_as_bytes() {
         }
     }
 }
+
+/// The operating system reports a failed sync once and may then say yes, although the data
+/// is gone. So one failure must be enough to stop changes and to keep the log.
+#[test]
+fn a_sync_that_failed_once_is_not_believed_the_next_time() {
+    let fs = MemFs::new();
+    let mut rng = Rng(3);
+    let mut main = new_main(&fs, 5);
+    main.set_checkpoint_bytes(u64::MAX);
+    let mut live = Vec::new();
+    backup(&fs, &mut main, "b.rdb");
+    for _ in 0..3 {
+        next_change(&mut main);
+    }
+    fs.fail_one_sync_of(".rdbh");
+    main.flush().unwrap();
+    assert!(main.log_bytes() > 4096, "the log was emptied");
+    let before = state(&mut main);
+    for _ in 0..2 {
+        main.flush().unwrap();
+        assert!(main.log_bytes() > 4096, "the log was emptied");
+        let err = change(&mut main, &mut rng, &mut live.clone()).unwrap_err();
+        assert!(err.to_string().contains("start RustDB again"), "{err}");
+    }
+    drop(main);
+    fs.crash(Crash::LoseAll);
+    let mut main = open(&fs, 5).unwrap();
+    assert!(state(&mut main) == before);
+    change(&mut main, &mut rng, &mut live).unwrap();
+    let mut copy = BufferPool::open_in(&fs, Path::new("b.rdb"), 5).unwrap();
+    catch_up(&fs, &mut copy).unwrap();
+    assert!(state(&mut copy) == state(&mut main));
+}
+
+/// The files of the history, in order.
+fn files(fs: &MemFs) -> Vec<std::path::PathBuf> {
+    use rustdb_storage::FileSystem;
+    let mut files = fs.list(Path::new("h")).unwrap();
+    files.sort();
+    files
+}
+
+#[test]
+fn a_commit_missing_in_the_middle_of_a_file_is_noticed() {
+    let fs = MemFs::new();
+    let mut main = new_main(&fs, 5);
+    backup(&fs, &mut main, "b.rdb");
+    for _ in 0..3 {
+        next_change(&mut main);
+    }
+    let file = files(&fs).pop().unwrap();
+    let mut bytes = fs.read(&file).unwrap();
+    let len = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    let second = 64 + len(64);
+    let third = second + len(second);
+    bytes.drain(second..third);
+    fs.write(&file, bytes);
+    let copy = BufferPool::open_in(&fs, Path::new("b.rdb"), 5).unwrap();
+    let mut reader = reader(&fs, &copy).unwrap();
+    reader.next().unwrap().unwrap();
+    let err = reader.next().unwrap_err().to_string();
+    assert!(err.contains("out of order"), "{err}");
+}
+
+#[test]
+fn a_torn_end_is_cut_off_before_the_history_goes_on() {
+    let fs = MemFs::new();
+    let mut main = new_main(&fs, 5);
+    backup(&fs, &mut main, "b.rdb");
+    next_change(&mut main);
+    main.close().unwrap();
+    let file = files(&fs).pop().unwrap();
+    let mut bytes = fs.read(&file).unwrap();
+    bytes.extend([7; 20_000]); // Longer than what comes in its place.
+    fs.write(&file, bytes);
+    let mut main = open(&fs, 5).unwrap();
+    while files(&fs).len() < 3 {
+        next_change(&mut main);
+    }
+    let mut copy = BufferPool::open_in(&fs, Path::new("b.rdb"), 5).unwrap();
+    catch_up(&fs, &mut copy).unwrap();
+    assert!(state(&mut copy) == state(&mut main));
+}
+
+#[test]
+fn only_the_commit_that_follows_is_repeated() {
+    let fs = MemFs::new();
+    let mut main = new_main(&fs, 5);
+    backup(&fs, &mut main, "b.rdb");
+    let first = next_commit(&fs, &mut main);
+    let mut second = next_commit(&fs, &mut main);
+    let refused = |pool: &mut BufferPool, commit: &Commit, why: &str| {
+        let before = state(pool);
+        let err = pool.apply(commit).unwrap_err().to_string();
+        assert!(err.contains(why), "{err}");
+        assert!(state(pool) == before);
+    };
+    let next = main.last_lsn() + 1;
+    let mut fits = first.clone();
+    (fits.first_lsn, fits.last_lsn) = (next, next + first.pages.len() as u64);
+    refused(&mut main, &fits, "only a copy or a backup");
+
+    let mut copy = BufferPool::open_in(&fs, Path::new("b.rdb"), 5).unwrap();
+    refused(&mut copy, &second, "cannot follow LSN");
+    // One that claims to be the next, but whose pages say otherwise.
+    let pages = second.last_lsn - second.first_lsn;
+    (second.first_lsn, second.last_lsn) = (first.first_lsn, first.first_lsn + pages);
+    refused(&mut copy, &second, "expected");
+    // The first commit of another database.
+    let elsewhere = MemFs::new();
+    let mut other = new_main(&elsewhere, 5);
+    assert_eq!(other.last_lsn(), copy.last_lsn());
+    let foreign = next_commit(&elsewhere, &mut other);
+    refused(&mut copy, &foreign, "belongs to another");
+    copy.apply(&first).unwrap();
+}
+
+#[test]
+fn commits_added_from_the_log_have_times_in_order() {
+    let fs = MemFs::new();
+    let mut main = new_main(&fs, 5);
+    backup(&fs, &mut main, "b.rdb");
+    main.set_checkpoint_bytes(u64::MAX);
+    next_change(&mut main);
+    fs.fill_disk_of(Some(".rdbh"));
+    next_change(&mut main);
+    drop(main);
+    fs.fill_disk_of(None);
+    let mut main = open(&fs, 5).unwrap();
+    next_change(&mut main);
+    let copy = BufferPool::open_in(&fs, Path::new("b.rdb"), 5).unwrap();
+    let mut reader = reader(&fs, &copy).unwrap();
+    let mut times = Vec::new();
+    while let Some(commit) = reader.next().unwrap() {
+        times.push(commit.time);
+    }
+    assert!(times.len() == 3 && times.is_sorted(), "{times:?}");
+}

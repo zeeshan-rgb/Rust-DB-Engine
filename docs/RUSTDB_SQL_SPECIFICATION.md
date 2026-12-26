@@ -418,7 +418,7 @@ SHOW GRANTS;
   as the last user, and not through a server.
 - These statements cannot run inside `BEGIN`. Their words are not reserved.
 
-## Administration (Phase 11)
+## Administration (Phases 11 and 14)
 
 ```sql
 BACKUP;
@@ -426,6 +426,7 @@ BACKUP TO 'name';
 SHOW STATUS;
 SHOW SESSIONS;
 STOP SESSION 12;
+PROMOTE;
 ```
 
 - For administrators, or for everybody if the database has no users. All but `SHOW STATUS`
@@ -440,7 +441,12 @@ STOP SESSION 12;
   running request has taken (NULL: none runs). Never its SQL.
 - `STOP SESSION` stops the session's statement, rolls back its open transaction and ends
   the connection. A COMMIT that is running is finished first.
-- See the [guide](phase11/ADMIN_GUIDE.md).
+- `PROMOTE` (Phase 14) makes a copy that follows another server (`rustdb follow`) a database of
+  its own, which can be changed. It cannot be taken back, and is refused inside `BEGIN` and on a
+  database that is no copy. On a copy, every other statement that changes something is
+  refused.
+- See the guides: [administration](phase11/ADMIN_GUIDE.md),
+  [history and copies](phase14/OPERATIONS_GUIDE.md).
 
 ## Values and looking around (Phase 12)
 

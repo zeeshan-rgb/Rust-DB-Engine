@@ -1005,7 +1005,12 @@ impl<'a> Planner<'a> {
                 });
                 // Fewest rows first: that keeps every later join small.
                 let rows = |s: &Side| (s.estimate().rows, price(s));
-                let best = ways.min_by(|(_, a), (_, b)| rows(a).partial_cmp(&rows(b)).unwrap());
+                // Never `partial_cmp`: with absurd row counts (a damaged file) a product
+                // can be infinite times 0, which is no number.
+                let best = ways.min_by(|(_, a), (_, b)| {
+                    let (a, b) = (rows(a), rows(b));
+                    a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))
+                });
                 let (p, best) = best.expect("a table is left");
                 placed.push(p);
                 side = Some(best);

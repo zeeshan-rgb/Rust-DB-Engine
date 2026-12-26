@@ -308,6 +308,17 @@ Design: [phase13/ADVANCED_DESIGN.md](phase13/ADVANCED_DESIGN.md).
 
 Phase 13 complete on 2026-12-26.
 
+## Phase 14 checklist
+
+- [x] Design note written; decisions D1 to D12 approved 2026-12-26
+- [x] Long SELECTs let others go on
+- [x] File format 7, history of changes, restore to any moment
+- [x] Copies: `rustdb follow`, `PROMOTE`, status; protocol 4
+- [x] Fuzzing on GitHub, long mixed run, review
+- [x] Mutation check, benchmarks, guide, sharding study
+- [x] Version 2.0.0 and a prepared release draft (publishing it is the owner's step)
+- [ ] Phase approval (owner)
+
 ## First real milestone
 
 Create a database file, save records in it, close RustDB, reopen it and read the records back.

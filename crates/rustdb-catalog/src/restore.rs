@@ -118,6 +118,14 @@ pub fn restore(
     until: Option<u64>,
 ) -> Result<RestoreReport> {
     refuse_existing(fs, target)?;
+    // Looked up here: the working copy of whatever file is a backup.
+    let header = *Database::open_read_only_in(fs, backup, DEFAULT_CACHE_PAGES)?.header();
+    if header.kind != FileKind::Backup {
+        return Err(Error::InvalidInput(format!(
+            "{} is no backup made by RustDB, so it does not say of which moment it is",
+            backup.display()
+        )));
+    }
     let partial = with_ending(target, "partial");
     let log = wal_path(&partial);
     let clean = || {
@@ -161,11 +169,6 @@ fn bring_forward(
 ) -> Result<(u64, u64, bool, u64)> {
     let mut db = Database::open_in(fs, file, DEFAULT_CACHE_PAGES)?;
     let header = *db.header();
-    if header.kind != FileKind::Backup {
-        return Err(Error::InvalidInput(
-            "this is no backup made by RustDB".into(),
-        ));
-    }
     let made = header.backup_time;
     if let Some(until) = until.filter(|&until| until < made) {
         return Err(Error::InvalidInput(format!(

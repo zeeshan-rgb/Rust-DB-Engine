@@ -5,7 +5,7 @@ SQL engine, indexes and transactions.
 
 [![CI](https://github.com/zeeshan-rgb/Rust-DB-Engine/actions/workflows/ci.yml/badge.svg)](https://github.com/zeeshan-rgb/Rust-DB-Engine/actions/workflows/ci.yml)
 
-Status: **Phases 1 to 13 of [14](docs/RUSTDB_DEVELOPMENT_ROADMAP.md) complete.**
+Version 2.0.0: all [14 phases](docs/RUSTDB_DEVELOPMENT_ROADMAP.md) are built.
 RustDB stores tables and rows in
 its own file format, keeps them across restarts and detects damage, and runs SQL
 (CREATE/DROP TABLE, INSERT ... VALUES and INSERT ... SELECT, SELECT with
@@ -38,7 +38,10 @@ statements for administrators ([design](docs/phase11/BACKUP_DESIGN.md),
 adds a browser Studio, a REST API and clients for Rust and Python
 ([guide](docs/phase12/WEB_GUIDE.md), [design](docs/phase12/TOOLS_DESIGN.md)). Phase 13 adds
 fractional numbers, JSON, full-text search, vector search, views, triggers and functions
-([design](docs/phase13/ADVANCED_DESIGN.md), [benchmark](docs/phase13/BENCHMARKS.md)). The SQL
+([design](docs/phase13/ADVANCED_DESIGN.md), [benchmark](docs/phase13/BENCHMARKS.md)). Phase 14
+adds copies on other computers that can take over, a way back to any moment, long queries
+that let others go on, and fuzzing ([guide](docs/phase14/OPERATIONS_GUIDE.md),
+[design](docs/phase14/PRODUCTION_DESIGN.md), [benchmark](docs/phase14/BENCHMARKS.md)). The SQL
 supported is in
 [docs/RUSTDB_SQL_SPECIFICATION.md](docs/RUSTDB_SQL_SPECIFICATION.md).
 
@@ -68,6 +71,11 @@ supported is in
     # several programs at once: serve the file in one window, connect in others
     cargo run -p rustdb-cli -- serve shop.rdb
     cargo run -p rustdb-cli -- connect
+
+    # keep every change, go back to a moment, keep a copy (see the operations guide)
+    cargo run -p rustdb-cli -- serve shop.rdb --history shop-history
+    cargo run -p rustdb-cli -- restore shop-backup.rdb before.rdb --history shop-history --until 10m
+    cargo run -p rustdb-cli -- follow shop-copy.rdb --from 127.0.0.1 --listen :4748
 
     # in the browser: prints an address to open
     cargo run -p rustdb-cli -- studio shop.rdb
@@ -102,10 +110,9 @@ supported is in
     crates/rustdb-web        REST API and Studio
     crates/rustdb-client     client for Rust programs
     crates/rustdb-cli        the `rustdb` program and its SQL shell
+    crates/rustdb-fuzz       random and damaged input for every reader (fuzz/: the same with libFuzzer)
     sdk/python               client for Python programs
     docs/                    architecture, requirements, file format, SQL, roadmap, test plan
-
-What comes next: docs/RUSTDB_DEVELOPMENT_ROADMAP.md.
 
 ## Conventions
 

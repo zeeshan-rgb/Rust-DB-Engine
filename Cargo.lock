@@ -255,7 +255,7 @@ dependencies = [
 
 [[package]]
 name = "rustdb-catalog"
-version = "0.0.1"
+version = "2.0.0"
 dependencies = [
  "rustdb-common",
  "rustdb-index",
@@ -264,7 +264,7 @@ dependencies = [
 
 [[package]]
 name = "rustdb-cli"
-version = "0.0.1"
+version = "2.0.0"
 dependencies = [
  "ctrlc",
  "rpassword",
@@ -279,7 +279,7 @@ dependencies = [
 
 [[package]]
 name = "rustdb-client"
-version = "0.0.1"
+version = "2.0.0"
 dependencies = [
  "rustdb-catalog",
  "rustdb-common",
@@ -290,11 +290,11 @@ dependencies = [
 
 [[package]]
 name = "rustdb-common"
-version = "0.0.1"
+version = "2.0.0"
 
 [[package]]
 name = "rustdb-execution"
-version = "0.0.1"
+version = "2.0.0"
 dependencies = [
  "argon2",
  "rustdb-catalog",
@@ -306,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "rustdb-fuzz"
-version = "0.0.1"
+version = "2.0.0"
 dependencies = [
  "rustdb-catalog",
  "rustdb-common",
@@ -319,7 +319,7 @@ dependencies = [
 
 [[package]]
 name = "rustdb-index"
-version = "0.0.1"
+version = "2.0.0"
 dependencies = [
  "rustdb-common",
  "rustdb-storage",
@@ -327,7 +327,7 @@ dependencies = [
 
 [[package]]
 name = "rustdb-protocol"
-version = "0.0.1"
+version = "2.0.0"
 dependencies = [
  "rustdb-catalog",
  "rustdb-common",
@@ -339,7 +339,7 @@ dependencies = [
 
 [[package]]
 name = "rustdb-server"
-version = "0.0.1"
+version = "2.0.0"
 dependencies = [
  "rustdb-catalog",
  "rustdb-common",
@@ -350,21 +350,21 @@ dependencies = [
 
 [[package]]
 name = "rustdb-sql"
-version = "0.0.1"
+version = "2.0.0"
 dependencies = [
  "rustdb-common",
 ]
 
 [[package]]
 name = "rustdb-storage"
-version = "0.0.1"
+version = "2.0.0"
 dependencies = [
  "rustdb-common",
 ]
 
 [[package]]
 name = "rustdb-transaction"
-version = "0.0.1"
+version = "2.0.0"
 dependencies = [
  "rustdb-catalog",
  "rustdb-common",
@@ -373,7 +373,7 @@ dependencies = [
 
 [[package]]
 name = "rustdb-web"
-version = "0.0.1"
+version = "2.0.0"
 dependencies = [
  "getrandom 0.4.4",
  "rustdb-catalog",

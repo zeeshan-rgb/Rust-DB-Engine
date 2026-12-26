@@ -434,3 +434,31 @@ fn damage_in_the_history_reaches_no_copy() {
     let there = number(&mut copy.client(), "SELECT COUNT(*) FROM t");
     assert!((1..20).contains(&there), "{there}");
 }
+
+#[test]
+fn a_copy_that_is_ahead_of_a_server_put_back_says_so() {
+    let folder = Folder::new();
+    folder.create(TABLE);
+    folder.main_on(0).server.stop().unwrap();
+    let saved = std::fs::read(folder.file("main.rdb")).unwrap();
+    let main = folder.main_on(0);
+    let from = main.follow(Login::default());
+    fetch_copy(&folder.file("copy.rdb"), &from).unwrap();
+    let copy = folder.copy_of("copy.rdb", &from);
+    run(&mut main.client(), "INSERT INTO t VALUES (1, 1, 'x')").unwrap();
+    until("followed", || {
+        number(&mut copy.client(), "SELECT COUNT(*) FROM t") == 1
+    });
+    copy.server.stop().unwrap();
+    main.server.stop().unwrap();
+
+    // Somebody puts an older file back and throws the history away.
+    std::fs::write(folder.file("main.rdb"), saved).unwrap();
+    std::fs::remove_file(folder.file("main.rdb-wal")).unwrap();
+    std::fs::remove_dir_all(folder.file("history")).unwrap();
+    let main = folder.main_on(0);
+    let copy = folder.copy_of("copy.rdb", &main.follow(Login::default()));
+    until("told", || {
+        copy.logged("the copy has changes that this server does not have")
+    });
+}

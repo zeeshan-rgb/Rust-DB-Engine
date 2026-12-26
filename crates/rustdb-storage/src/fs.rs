@@ -219,6 +219,8 @@ struct MemState {
     fail_after: Option<u64>,
     /// Writes to files whose names end like this fail (a full disk of their own).
     full: Option<String>,
+    /// See [`MemFs::fail_one_sync_of`].
+    bad_sync: Option<String>,
 }
 
 /// A simulated disk for tests. Cloning gives another handle on the same disk.
@@ -263,6 +265,11 @@ impl MemFs {
     /// After `steps` more writes, length changes or syncs, all of them fail.
     pub fn fail_after(&self, steps: u64) {
         self.state().fail_after = Some(steps);
+    }
+
+    /// The next sync of a file whose name ends like this fails, and only that one.
+    pub fn fail_one_sync_of(&self, ending: &str) {
+        self.state().bad_sync = Some(ending.to_string());
     }
 
     /// Lets writes to files whose names end with `ending` fail, or none any more.
@@ -429,6 +436,11 @@ impl FileIo for MemHandle {
     fn sync(&mut self) -> io::Result<()> {
         let mut state = self.fs.state();
         MemHandle::step(&mut state)?;
+        let bad = state.bad_sync.as_ref();
+        if bad.is_some_and(|ending| self.path.to_string_lossy().ends_with(ending)) {
+            state.bad_sync = None;
+            return Err(io::Error::other("simulated failure to reach the disk"));
+        }
         let file = state.files.get_mut(&self.path).expect("open file exists");
         // The same as copying `current`, without copying the unchanged bytes.
         for op in std::mem::take(&mut file.pending) {

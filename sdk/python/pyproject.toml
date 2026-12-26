@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rustdb-client"
-version = "0.0.1"
+version = "2.0.0"
 description = "Python client for RustDB (DB-API 2.0), standard library only"
 readme = "README.md"
 requires-python = ">=3.9"

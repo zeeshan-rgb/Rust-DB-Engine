@@ -1,5 +1,8 @@
 # Looking After a Database
 
+Going back to any moment, copies on other computers and taking over:
+[operations guide](../phase14/OPERATIONS_GUIDE.md).
+
 ## Backups
 
 **A database nobody is using:**

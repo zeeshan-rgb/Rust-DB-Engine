@@ -128,6 +128,9 @@ fn every_moment_can_be_had_again() {
         assert_eq!((report.commits, report.more), (n as u64 + 1, n < 149));
         assert_eq!(report.time, *time);
     }
+    // A millisecond earlier, its commit is not there yet.
+    let (report, got) = restored(&fs, "early.rdb", Some(moments[77].0 - 1));
+    assert!(got == moments[76].1 && report.commits == 77, "{report}");
     let (report, got) = restored(&fs, "all.rdb", None);
     assert!(got == moments[149].1);
     assert_eq!(report.commits, 150);
@@ -142,7 +145,9 @@ fn every_moment_can_be_had_again() {
     assert!(err.contains("take an older one"), "{err}");
     let err = refused("b.rdb", "all.rdb", "h", None);
     assert!(err.contains("already exists"), "{err}");
-    let err = refused("all.rdb", "x.rdb", "elsewhere", None);
+    let err = refused("all.rdb", "x.rdb", "h", None);
+    assert!(err.contains("is no backup"), "{err}");
+    let err = refused("b.rdb", "x.rdb", "elsewhere", None);
     assert!(err.contains("holds no history"), "{err}");
     // A backup of a backup is as good; a database that was changed is not.
     copy_file(&fs, p("b.rdb"), p("b2.rdb")).unwrap();

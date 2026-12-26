@@ -562,7 +562,7 @@ mod tests {
             Message::Bye,
             Message::Welcome {
                 version: 1,
-                server: "0.0.1".into(),
+                server: "2.0.0".into(),
                 database: "company.rdb".into(),
             },
             Message::AskPassword,

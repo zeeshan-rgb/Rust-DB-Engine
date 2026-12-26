@@ -19,6 +19,7 @@ Crates are added when their phase starts.
 |--------------------|--------------------------------------|-------|
 | rustdb-common      | Errors, logging, shared constants    | 1     |
 | rustdb-storage     | File header, pages, buffer pool; WAL, recovery, checkpoints (Phase 6, inside the buffer pool: [design D3](phase6/WAL_DESIGN.md)) | 2, 6 |
+| rustdb-fuzz        | Test tool: feeds random and damaged input to every reader; `fuzz/` runs the same targets with libFuzzer | 14 |
 | rustdb-cli         | Command-line program (`rustdb`)      | 1     |
 | rustdb-catalog     | Types, rows, table metadata; copying, compacting and dumping a database ([design](phase11/BACKUP_DESIGN.md)); words of full-text indexes, records of views, triggers and functions | 3, 11, 13 |
 | rustdb-sql         | Lexer, parser, AST                   | 4     |
@@ -38,7 +39,16 @@ Crates are added when their phase starts.
 - No other database is used inside RustDB.
 - Third-party crates are allowed for networking, logging, testing and serialization
   of non-core data. The storage format, SQL execution, indexes and transactions are our own.
+- `rustdb-fuzz` and `fuzz/` are for tests; nothing depends on them.
 - No async code: the server uses threads (Phase 9 D2).
+
+## History, restore and copies (Phase 14)
+
+A commit goes to the log, then (with `--history`) as changed bytes to the history of changes in
+rustdb-storage, from which the server sends it to copies. `BufferPool::apply` repeats such a
+commit on a copy or backup as an ordinary logged transaction, so its crashes are recovered
+like any other. See the [design](phase14/PRODUCTION_DESIGN.md) and the
+[file format](RUSTDB_STORAGE_FORMAT.md) §11.
 
 ## Errors and logging
 

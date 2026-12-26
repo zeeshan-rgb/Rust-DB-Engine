@@ -163,3 +163,42 @@ In one go once the decisions are approved. Each step is tested, pushed and CI-ch
 3. Copies: protocol, `rustdb follow`, `PROMOTE`, status
 4. Fuzzing, the long mixed run, the review
 5. Mutation check, benchmarks, sharding study, guide, version 2.0.0 and the prepared release
+
+## 11. As built
+
+Different from the design above:
+
+- **Times need a zone** (`Z`, `+05:30`) or are an age (`10m`). Rust's standard library does not know
+  the computer's local time zone, and guessing it wrong would restore the wrong moment.
+- A refused change on a copy does not name the main server; `SHOW STATUS` does.
+- A copy that needs history already deleted goes on answering questions and keeps trying (at most
+  every 15 seconds), so that nobody loses the copy because of it. It says so once in the log, and
+  always in `SHOW STATUS`.
+- A promoted copy keeps a history of its own only after it is started again with
+  `serve --history`.
+- `restore --history` makes a main database with a new history at once.
+
+**The review** (limits, timeouts, unwanted panics) and the tests found, and we fixed:
+
+| Found | Fixed |
+|---|---|
+| When forcing the history to disk failed once, the next attempt was believed. An operating system can drop the data after reporting such a failure | After one failure nothing is changed and the log is kept until RustDB is started again |
+| A copy waited silently for ever if the history was damaged in the middle | It is told after 3 seconds, after which commit |
+| `restore` stopped at damage at the end of the history without a word | It warns, with the number of bytes it could not read |
+| `restore --history` took any database for a backup, and then refused the moment asked for with misleading advice | It says that the file is no backup |
+| The planner could panic for more than 8 joined tables with absurd row counts, as a damaged file can hold | It compares them safely |
+
+**Known and not changed:** the memory limit of a statement (`--max-memory`) is an estimate, and holds
+for each statement, not for all together (Phase 9). While a long SELECT is paused, up to 64 MB of old
+pages come on top of it.
+
+**Mutation check:** 33 deliberate breaks. At first 12 were not noticed: 2 had been run against the
+wrong tests, and for the other 10 tests were added or sharpened. One of them led to the finding about
+`restore` above.
+
+**Long queries** (`pause_bench`, 100,000 rows; ms a lookup takes beside a client that repeats
+the query): see the [benchmark](BENCHMARKS.md).
+
+**Not tested:** copies between two real computers (all tests ran on one), a network that is slow or
+loses packets, databases larger than a few hundred megabytes, running for days, the prepared release
+workflow (it runs only when a tag is pushed).

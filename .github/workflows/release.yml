@@ -1,0 +1,73 @@
+# Makes a release DRAFT with programs for Windows and Linux when a version tag is pushed:
+#   git tag v2.0.0
+#   git push origin v2.0.0
+# The draft is visible to the owner only. Publishing it is done by hand on GitHub.
+name: Release draft
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Programs (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          # The oldest Ubuntu offered: programs built there also run on newer ones.
+          - { os: ubuntu-22.04, name: linux-x86_64, program: rustdb }
+          - { os: windows-latest, name: windows-x86_64, program: rustdb.exe }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: The tag must be the version
+        shell: bash
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - name: Test
+        run: cargo test --workspace --release
+      - name: Build
+        run: cargo build --release -p rustdb-cli
+      - name: Try it
+        shell: bash
+        run: |
+          target/release/${{ matrix.program }} --version | grep -F "${GITHUB_REF_NAME#v}"
+          target/release/${{ matrix.program }} create try.rdb
+          echo "CREATE TABLE t (a INTEGER); INSERT INTO t VALUES (42); SELECT a FROM t;" \
+            | target/release/${{ matrix.program }} sql try.rdb | grep 42
+      - name: Pack
+        shell: bash
+        run: |
+          folder="rustdb-${GITHUB_REF_NAME#v}-${{ matrix.name }}"
+          mkdir "$folder"
+          cp target/release/${{ matrix.program }} README.md LICENSE-* "$folder"
+          cp docs/phase11/ADMIN_GUIDE.md docs/phase14/OPERATIONS_GUIDE.md docs/RUSTDB_SQL_SPECIFICATION.md "$folder"
+          if [ "${{ runner.os }}" = Windows ]; then 7z a "$folder.zip" "$folder"
+          else tar czf "$folder.tar.gz" "$folder"; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: rustdb-*-${{ matrix.name }}.*
+          if-no-files-found: error
+
+  draft:
+    name: Draft
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: files
+          merge-multiple: true
+      - name: Checksums
+        run: cd files && sha256sum * > SHA256SUMS && cat SHA256SUMS
+      - name: Make the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME" files/* --draft --verify-tag
+          --title "RustDB ${GITHUB_REF_NAME#v}" --notes-file docs/phase14/RELEASE_NOTES.md

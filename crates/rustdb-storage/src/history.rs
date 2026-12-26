@@ -369,6 +369,27 @@ struct Inner {
     unsynced: bool,
     /// Why the disk did not take them.
     failed: Option<String>,
+    /// Forcing it to disk failed. The operating system may have dropped what it did not
+    /// write, and say yes the next time: only the write-ahead log is known to have it.
+    lost: bool,
+}
+
+impl Inner {
+    fn sync_file(&mut self) -> Result<()> {
+        if self.lost {
+            return Err(Error::Io(std::io::Error::other(
+                "it could not be forced to disk: start RustDB again when the disk works",
+            )));
+        }
+        if let Some(file) = &mut self.file {
+            if let Err(e) = file.sync() {
+                self.lost = true;
+                self.failed = Some(e.to_string());
+                return Err(e.into());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// What [`History::open`] found.
@@ -399,6 +420,7 @@ impl History {
             pending: Vec::new(),
             unsynced: false,
             failed: None,
+            lost: false,
         };
         let mut found = parts(fs.as_ref(), &options.dir, id)?;
         // A crash can leave a file whose header never reached the disk: it holds nothing.
@@ -478,9 +500,7 @@ impl History {
     }
 
     fn begin_file(&self, inner: &mut Inner, first_lsn: Lsn) -> Result<()> {
-        if let Some(file) = &mut inner.file {
-            file.sync()?;
-        }
+        inner.sync_file()?;
         let name = format!("{}-{:016x}-{first_lsn:020}.{ENDING}", self.stem, self.id);
         let mut h = [0u8; HEADER];
         h[..8].copy_from_slice(&MAGIC);
@@ -537,9 +557,12 @@ impl History {
     /// cannot. Then nothing more may be committed, or the history would have a gap.
     pub(crate) fn ready(&self) -> Result<()> {
         let mut inner = self.lock();
-        if inner.failed.is_some() {
+        if inner.failed.is_some() && !inner.lost {
             let pending = std::mem::take(&mut inner.pending);
             self.put(&mut inner, pending);
+        }
+        if let (true, Err(e)) = (inner.lost, inner.sync_file()) {
+            inner.failed = Some(e.to_string());
         }
         match &inner.failed {
             None => Ok(()),
@@ -600,9 +623,7 @@ impl History {
         self.ready()?;
         let mut inner = self.lock();
         if inner.unsynced {
-            if let Some(file) = &mut inner.file {
-                file.sync()?;
-            }
+            inner.sync_file()?;
             inner.unsynced = false;
         }
         Ok(())

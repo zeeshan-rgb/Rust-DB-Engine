@@ -19,7 +19,8 @@ pub const PAGE_HEADER_SIZE: usize = 24;
 /// Version 2 (Phase 5) adds index pages and index records in the catalog, version 3
 /// (Phase 6) the write-ahead log, version 4 (Phase 8) statistics records in the catalog,
 /// version 5 (Phase 10) users and rights in the catalog, version 6 (Phase 13) REAL, JSON
-/// and VECTOR columns, full-text indexes, views, triggers and functions.
+/// and VECTOR columns, full-text indexes, views, triggers and functions, version 7
+/// (Phase 14) the history a file belongs to, and whether it is a copy or a backup.
 pub const FORMAT_VERSION: u32 = 7;
 
 /// Oldest file format `rustdb upgrade` converts to [`FORMAT_VERSION`]. Normal opening

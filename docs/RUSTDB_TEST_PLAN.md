@@ -12,7 +12,8 @@
 | Concurrency | many threads, checked results | 7          |
 | Security    | rejected unauthorized access  | 10         |
 | Performance | Criterion in `benches/`       | 5          |
-| Fuzzing     | cargo-fuzz on parser and pages| 14         |
+| Fuzzing     | `rustdb-fuzz` in every test run; cargo-fuzz (`fuzz/`) on GitHub | 14 |
+| Long run    | `rustdb-cli/tests/long_run.rs`; `RUSTDB_LONG_RUN=600` for ten minutes | 14 |
 
 ## Rules
 
@@ -37,3 +38,4 @@
 | 11 | A backup made while clients write restores to one commit; `dump` makes the same database. |
 | 12 | Every way in gives the same results; values are never read as SQL; other web pages are refused. |
 | 13 | Search with an index equals search without; views equal the queries they stand for, and show no more. |
+| 14 | A copy and every restored moment equal the main server's state after a whole number of commits; paused queries answer like whole ones. |
