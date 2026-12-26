@@ -19,7 +19,7 @@ documentation, approval. A phase starts only after the previous one is approved.
 | 11    | Backup and administration            | 3         | Done        |
 | 12    | CLI, Studio, SDKs                    | 3 (v1.0)  | Done        |
 | 13    | Advanced data and AI                 | 4         | Done        |
-| 14    | Production hardening, replication    | 4 (v2.0)  | Not started |
+| 14    | Production hardening, replication    | 4 (v2.0)  | Design waiting for approval |
 
 ## Phase 1 checklist
 
