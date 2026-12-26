@@ -13,7 +13,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rustdb_catalog::Row;
+use rustdb_catalog::{Row, Value};
 use rustdb_common::{Error, Result};
 use rustdb_execution::StatementResult;
 
@@ -160,26 +160,47 @@ impl Client {
     /// run, the last one an error if it failed. The outer error is for the connection:
     /// the statement not answered may or may not have been done.
     pub fn execute(&mut self, sql: &str) -> Result<Vec<Result<StatementResult>>> {
+        self.execute_with(sql, &[])
+    }
+
+    /// [`Client::execute`], with a value for each `?` in `sql`, in order.
+    pub fn execute_with(
+        &mut self,
+        sql: &str,
+        values: &[Value],
+    ) -> Result<Vec<Result<StatementResult>>> {
         let mut results = Vec::new();
-        self.execute_each(sql, |result| results.push(result))?;
+        self.execute_each(sql, values, |result| results.push(result))?;
         Ok(results)
     }
 
-    /// [`Client::execute`], handing over each result as soon as it is here.
+    /// [`Client::execute_with`], handing over each result as soon as it is here.
     pub fn execute_each(
         &mut self,
         sql: &str,
+        values: &[Value],
         mut give: impl FnMut(Result<StatementResult>),
     ) -> Result<()> {
-        if sql.len() > crate::MAX_REQUEST - 1024 {
+        let size = |value: &Value| match value {
+            Value::Text(text) => 5 + text.len(),
+            _ => 9,
+        };
+        let size = sql.len() + values.iter().map(size).sum::<usize>();
+        if size > crate::MAX_REQUEST - 1024 {
             give(Err(Error::InvalidInput(format!(
-                "SQL text of {} bytes is too long for a server: at most 16 MB",
-                sql.len()
+                "SQL text of {size} bytes is too long for a server: at most 16 MB, values \
+                 included"
             ))));
             return Ok(());
         }
         self.hear_goodbye()?;
-        self.send(&Message::Execute(sql.into()))?;
+        self.send(&match values {
+            [] => Message::Execute(sql.into()),
+            _ => Message::ExecuteWith {
+                sql: sql.into(),
+                values: values.to_vec(),
+            },
+        })?;
         let mut open: Option<(Vec<String>, Vec<Row>)> = None;
         loop {
             match (self.receive()?, &mut open) {

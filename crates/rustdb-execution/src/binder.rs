@@ -355,6 +355,9 @@ pub fn bind(statement: &Statement, schemas: &dyn Schemas) -> Result<BoundStateme
         | Statement::Revoke { .. }
         | Statement::ShowUsers
         | Statement::ShowGrants
+        | Statement::ShowTables
+        | Statement::ShowColumns { .. }
+        | Statement::ShowIndexes { .. }
         | Statement::Backup { .. }
         | Statement::ShowStatus
         | Statement::ShowSessions

@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RustDB Studio</title>
+<link rel="icon" href="/icon.svg">
+<link rel="stylesheet" href="/studio.css">
+</head>
+<body>
+<noscript>Studio needs JavaScript.</noscript>
+
+<main id="login" class="login" hidden>
+  <form id="login-form">
+    <h1>RustDB Studio</h1>
+    <p id="login-database"></p>
+    <label>User <input id="user" autocomplete="username" autocapitalize="off" spellcheck="false" required></label>
+    <label>Password <input id="password" type="password" autocomplete="current-password" required></label>
+    <button class="main">Log in</button>
+    <p id="login-error" class="error" role="alert"></p>
+  </form>
+</main>
+
+<div id="app" class="app" hidden>
+  <header>
+    <strong id="database"></strong>
+    <nav aria-label="Views">
+      <button id="show-query" aria-pressed="true">Query</button>
+      <button id="show-server" aria-pressed="false">Server</button>
+    </nav>
+    <span id="who"></span>
+    <button id="leave">Log out</button>
+  </header>
+
+  <aside aria-label="Tables">
+    <div class="aside-head"><h2>Tables</h2><button id="refresh">Refresh</button></div>
+    <ul id="tables"></ul>
+  </aside>
+
+  <section id="query" aria-label="Query">
+    <div id="transaction" class="transaction" role="status" hidden>
+      <span>A transaction is open. Nothing is saved until you commit, and nobody else can change data.</span>
+      <button id="commit">Commit</button>
+      <button id="rollback">Roll back</button>
+    </div>
+    <textarea id="sql" aria-label="SQL" spellcheck="false" autocapitalize="off" placeholder="Write SQL here, or pick a table to see its first rows"></textarea>
+    <div class="bar">
+      <button id="run" class="main">Run</button>
+      <button id="explain">Explain</button>
+      <button id="cancel" hidden>Cancel</button>
+      <span id="hint">Ctrl+Enter runs everything, or what is selected</span>
+      <span id="state" role="status"></span>
+    </div>
+    <div id="results" aria-live="polite"></div>
+  </section>
+
+  <section id="server" aria-label="Server" hidden>
+    <div class="bar">
+      <button id="backup" class="main">Back up now</button>
+      <button id="server-refresh">Refresh</button>
+      <span id="server-state" role="status"></span>
+    </div>
+    <h2>Sessions</h2>
+    <div id="sessions"></div>
+    <h2>Status</h2>
+    <div id="status"></div>
+  </section>
+</div>
+<script src="/studio.js"></script>
+</body>
+</html>

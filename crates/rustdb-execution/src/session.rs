@@ -31,10 +31,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use rustdb_catalog::{create_index_sql, Database, Rights, TablesReport, Value};
+use rustdb_catalog::{create_index_sql, Database, Rights, TableSchema, TablesReport, Value};
 use rustdb_common::{Error, Result, StopSignal};
 use rustdb_sql::ast::Right;
-use rustdb_sql::Statement;
+use rustdb_sql::{Literal, Statement};
 use rustdb_transaction::{Connection, Engine};
 
 use crate::access::{Identity, Power};
@@ -246,13 +246,7 @@ impl Session {
     /// The names of the tables, one per line (the shell's `.tables`).
     pub fn describe_tables(&mut self) -> Result<String> {
         self.read_with_power(|db, power| {
-            let mut names: Vec<&str> = db
-                .tables()
-                .into_iter()
-                .filter(|t| power.sees(db, t))
-                .map(|t| t.name.as_str())
-                .collect();
-            names.sort_unstable();
+            let names = visible_tables(db, power);
             if names.is_empty() {
                 return Ok("no tables\n".into());
             }
@@ -263,7 +257,6 @@ impl Session {
     /// The CREATE statements of `table`, or of every table if it is empty (the shell's
     /// `.schema`).
     pub fn describe_schema(&mut self, table: &str) -> Result<String> {
-        let no_table = || Error::InvalidInput(format!("no table named {table}"));
         self.read_with_power(|db, power| {
             let mut schemas: Vec<_> = if table.is_empty() {
                 db.tables()
@@ -272,9 +265,7 @@ impl Session {
                     .cloned()
                     .collect()
             } else {
-                // The same error for a hidden table and for none.
-                let table = db.table(table).ok().filter(|t| power.sees(db, t));
-                vec![table.cloned().ok_or_else(no_table)?]
+                vec![visible_table(db, power, table)?]
             };
             schemas.sort_by(|a, b| a.name.cmp(&b.name));
             let mut text = String::new();
@@ -309,22 +300,29 @@ impl Session {
     /// if one fails, its error is the last element and the statements after it did
     /// not run. A syntax error anywhere in `sql` runs nothing.
     pub fn execute(&mut self, sql: &str) -> Vec<Result<StatementResult>> {
+        self.execute_with(sql, &[])
+    }
+
+    /// [`Session::execute`], with a value for each `?` in `sql`, in order.
+    pub fn execute_with(&mut self, sql: &str, values: &[Value]) -> Vec<Result<StatementResult>> {
         let mut results = Vec::new();
-        self.execute_each(sql, |result| {
+        self.execute_each(sql, values, |result| {
             results.push(result);
             true
         });
         results
     }
 
-    /// [`Session::execute`], handing each result over as soon as its statement is done,
+    /// [`Session::execute_with`], handing each result over as soon as its statement is done,
     /// before the next one starts. `give` returns false to run no more statements.
     pub fn execute_each(
         &mut self,
         sql: &str,
+        values: &[Value],
         mut give: impl FnMut(Result<StatementResult>) -> bool,
     ) {
-        let statements = match rustdb_sql::parse(sql) {
+        let values: Vec<Literal> = values.iter().map(literal).collect();
+        let statements = match rustdb_sql::parse_with(sql, &values) {
             Ok(statements) => statements,
             Err(e) => {
                 give(Err(e));
@@ -405,6 +403,58 @@ impl Session {
                         .users()
                         .map(|u| vec![Value::from(u.name.as_str()), Value::Boolean(u.admin)])
                         .collect(),
+                })
+            }),
+            Statement::ShowTables => {
+                let names = self.read_with_power(|db, power| Ok(visible_tables(db, power)))?;
+                Ok(StatementResult::Rows {
+                    columns: vec!["table".into()],
+                    rows: names
+                        .into_iter()
+                        .map(|name| vec![Value::Text(name)])
+                        .collect(),
+                })
+            }
+            Statement::ShowColumns { table } => self.read_with_power(|db, power| {
+                let schema = visible_table(db, power, table)?;
+                Ok(StatementResult::Rows {
+                    columns: ["column", "type", "not_null", "primary_key"]
+                        .map(String::from)
+                        .to_vec(),
+                    rows: schema
+                        .columns
+                        .iter()
+                        .map(|c| {
+                            vec![
+                                c.name.as_str().into(),
+                                c.data_type.to_string().as_str().into(),
+                                Value::Boolean(c.not_null || c.primary_key),
+                                Value::Boolean(c.primary_key),
+                            ]
+                        })
+                        .collect(),
+                })
+            }),
+            Statement::ShowIndexes { table } => self.read_with_power(|db, power| {
+                let schema = visible_table(db, power, table)?;
+                let rows = db.table_indexes(table)?.into_iter().map(|index| {
+                    let columns: Vec<&str> = index
+                        .columns
+                        .iter()
+                        .map(|&c| schema.columns[c].name.as_str())
+                        .collect();
+                    vec![
+                        index.name.as_str().into(),
+                        columns.join(", ").as_str().into(),
+                        Value::Boolean(index.unique),
+                        Value::Boolean(index.primary),
+                    ]
+                });
+                Ok(StatementResult::Rows {
+                    rows: rows.collect(),
+                    columns: ["index", "columns", "unique", "primary_key"]
+                        .map(String::from)
+                        .to_vec(),
                 })
             }),
             Statement::ShowGrants => self.read_with_power(|db, power| {
@@ -623,6 +673,30 @@ impl Session {
             message: format!("created database {name} ({})", file.display()),
         })
     }
+}
+
+fn literal(value: &Value) -> Literal {
+    match value {
+        Value::Null => Literal::Null,
+        Value::Integer(i) => Literal::Integer(*i),
+        Value::Text(t) => Literal::Text(t.clone()),
+        Value::Boolean(b) => Literal::Boolean(*b),
+    }
+}
+
+fn visible_tables(db: &Database, power: Power) -> Vec<String> {
+    let tables = db.tables().into_iter().filter(|t| power.sees(db, t));
+    let mut names: Vec<String> = tables.map(|t| t.name.clone()).collect();
+    names.sort_unstable();
+    names
+}
+
+/// The same error for a hidden table and for none.
+fn visible_table(db: &Database, power: Power, name: &str) -> Result<TableSchema> {
+    let table = db.table(name).ok().filter(|t| power.sees(db, t));
+    table
+        .cloned()
+        .ok_or_else(|| Error::InvalidInput(format!("no table named {name}")))
 }
 
 fn rights_of(rights: &[Right]) -> Rights {

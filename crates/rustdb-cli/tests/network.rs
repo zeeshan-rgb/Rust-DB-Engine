@@ -435,3 +435,52 @@ fn backup_restore_dump_and_compact() {
     drop(server);
     ok(&["restore", "backups/now.rdb", "last.rdb"], "");
 }
+
+/// The commands of Phase 12, as a person would use them.
+#[test]
+fn one_command_and_studio() {
+    let dir = Dir::new("studio");
+    let make = "CREATE TABLE t (n INTEGER); INSERT INTO t VALUES (7)";
+    assert_eq!(run(&dir.0, &["sql", "t.rdb", "-c", make], "").0, Some(0));
+    let (code, _, err) = run(
+        &dir.0,
+        &["sql", "t.rdb", "--command", "SELECT x FROM t"],
+        "",
+    );
+    assert!(code == Some(1) && err.contains('x'), "{err}");
+
+    let options = ["studio", "t.rdb", "--web-port", "0"];
+    let mut child = rustdb(&dir.0, &options)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let first = lines.next().unwrap().unwrap();
+    let second = lines.next().unwrap().unwrap();
+    let address = first.split_whitespace().nth(3).unwrap().to_string();
+    let serving = Serving { child, address };
+    let web = second
+        .strip_prefix("Studio and REST API: http://")
+        .unwrap_or_else(|| panic!("{second}"));
+    let web = web.trim_end_matches('/');
+    let mut page = std::net::TcpStream::connect(web).unwrap();
+    write!(
+        page,
+        "GET / HTTP/1.1\r\nHost: {web}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut text = String::new();
+    page.read_to_string(&mut text).unwrap();
+    assert!(text.contains("<title>RustDB Studio</title>"), "{text}");
+    let args = [
+        "connect",
+        &serving.address,
+        "-c",
+        "SELECT n FROM t; SHOW TABLES",
+    ];
+    let (code, out, _) = run(&dir.0, &args, "");
+    assert_eq!(
+        (code, out.as_str()),
+        (Some(0), "n\n-\n7\n(1 row)\ntable\n-----\nt\n(1 row)\n")
+    );
+}

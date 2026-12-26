@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rustdb-client"
+version = "0.0.1"
+description = "Python client for RustDB (DB-API 2.0), standard library only"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT OR Apache-2.0" }
+
+[tool.setuptools]
+packages = ["rustdb"]

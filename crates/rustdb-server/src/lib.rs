@@ -15,9 +15,10 @@
 
 mod backups;
 mod connection;
+mod connector;
 
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -33,6 +34,7 @@ use rustdb_protocol::{Control, TlsServer, Transport, DEFAULT_PORT};
 pub use backups::Backups;
 use backups::Keeper;
 use connection::Event;
+pub use connector::Connector;
 
 /// How the server behaves. The defaults are those of `rustdb serve`.
 #[derive(Clone)]
@@ -151,24 +153,26 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Whether clients may be let in from other computers, if `ip` does that.
+fn may_listen(ip: IpAddr, engine: &Engine, encrypted: bool) -> Result<()> {
+    let missing = if ip.is_loopback() {
+        return Ok(());
+    } else if engine.users().is_empty() {
+        "the database has no users (CREATE USER name PASSWORD 'text' ADMIN)"
+    } else if !encrypted {
+        "there is no certificate to encrypt with (--tls-cert and --tls-key)"
+    } else {
+        return Ok(());
+    };
+    Err(Error::InvalidInput(format!(
+        "cannot let other computers connect to {ip}: {missing}"
+    )))
+}
+
 impl Server {
     /// Starts listening, and serves clients in threads of its own.
     pub fn start(engine: Engine, config: Config) -> Result<Server> {
-        if !config.address.ip().is_loopback() {
-            let missing = if engine.users().is_empty() {
-                "the database has no users (CREATE USER name PASSWORD 'text' ADMIN)"
-            } else if config.tls.is_none() {
-                "there is no certificate to encrypt with (--tls-cert and --tls-key)"
-            } else {
-                ""
-            };
-            if !missing.is_empty() {
-                return Err(Error::InvalidInput(format!(
-                    "cannot let other computers connect to {}: {missing}",
-                    config.address.ip()
-                )));
-            }
-        }
+        may_listen(config.address.ip(), &engine, config.tls.is_some())?;
         let backups = match &config.backups {
             Some(options) => Some(Keeper::new(options.clone(), engine.path())?),
             None => None,
@@ -215,6 +219,11 @@ impl Server {
     /// Where the server listens.
     pub fn address(&self) -> SocketAddr {
         self.address
+    }
+
+    /// Makes sessions for the program itself: the web gateway's.
+    pub fn connector(&self) -> Connector {
+        Connector::new(Arc::clone(&self.shared))
     }
 
     /// How many clients are connected.
@@ -471,6 +480,9 @@ impl Host for HostFor {
 pub(crate) struct Place {
     pub(crate) shared: Arc<Shared>,
     pub(crate) id: u64,
+    /// Who is behind a session the program made itself. It stays inside the program, so it
+    /// is not encrypted.
+    pub(crate) origin: Option<SocketAddr>,
 }
 
 impl Drop for Place {
@@ -507,6 +519,13 @@ fn accept(shared: &Arc<Shared>, listener: &TcpListener) {
         let Ok(transport) = Transport::plain(stream) else {
             continue; // Gone already.
         };
+        admit(shared, transport, None);
+    }
+}
+
+/// Gives a connection its place and its thread, or tells it that there is none.
+fn admit(shared: &Arc<Shared>, transport: Transport, origin: Option<SocketAddr>) {
+    let (id, full) = {
         let mut connections = lock(&shared.connections);
         connections.last_id += 1;
         let id = connections.last_id;
@@ -521,25 +540,26 @@ fn accept(shared: &Arc<Shared>, listener: &TcpListener) {
                 },
             );
         }
-        drop(connections);
-        if full {
-            shared.log(&format!(
-                "connection {id}: refused, there are {} already",
-                shared.config.max_connections
-            ));
-            // In the listener's own thread: more threads are what the limit is against.
-            connection::refuse(transport, "the server has too many connections: try later");
-            continue;
-        }
-        let place = Place {
-            shared: Arc::clone(shared),
-            id,
-        };
-        let started = thread::Builder::new()
-            .name(format!("connection {id}"))
-            .spawn(move || connection::serve(&place, transport));
-        if let Err(e) = started {
-            shared.log(&format!("connection {id}: cannot start a thread: {e}"));
-        }
+        (id, full)
+    };
+    if full {
+        shared.log(&format!(
+            "connection {id}: refused, there are {} already",
+            shared.config.max_connections
+        ));
+        // In the caller's own thread: more threads are what the limit is against.
+        connection::refuse(transport, "the server has too many connections: try later");
+        return;
+    }
+    let place = Place {
+        shared: Arc::clone(shared),
+        id,
+        origin,
+    };
+    let started = thread::Builder::new()
+        .name(format!("connection {id}"))
+        .spawn(move || connection::serve(&place, transport));
+    if let Err(e) = started {
+        shared.log(&format!("connection {id}: cannot start a thread: {e}"));
     }
 }

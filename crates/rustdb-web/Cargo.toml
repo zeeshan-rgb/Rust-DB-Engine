@@ -1,0 +1,16 @@
+[package]
+name = "rustdb-web"
+description = "RustDB in the browser: REST API and Studio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rustdb-common.workspace = true
+rustdb-catalog.workspace = true
+rustdb-execution.workspace = true
+rustdb-protocol.workspace = true
+rustdb-server.workspace = true
+getrandom.workspace = true

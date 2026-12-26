@@ -27,10 +27,12 @@ Crates are added when their phase starts.
 | rustdb-transaction | `Engine`: sessions sharing one database, the writer token (one writer from BEGIN to COMMIT), busy timeout, readers on the last commit ([design](phase7/TRANSACTIONS_DESIGN.md)). Statement marks and the committed view live in rustdb-storage and rustdb-catalog. | 7     |
 | rustdb-protocol    | Network messages, their bytes, and the client ([protocol](RUSTDB_PROTOCOL.md)) | 9     |
 | rustdb-server      | Many clients on one open database: connections, limits, clean stop ([design](phase9/SERVER_DESIGN.md)), backups and administration | 9, 11 |
+| rustdb-web         | REST API and Studio, as sessions of the server ([design](phase12/TOOLS_DESIGN.md)) | 12    |
+| rustdb-client      | SDK for Rust programs; the one for Python is in `sdk/python` | 12    |
 
 ## Dependency rules
 
-- Dependencies point downward only: cli -> server -> protocol -> execution ->
+- Dependencies point downward only: cli -> web -> server -> protocol -> execution ->
   transaction -> catalog -> index -> storage -> common.
 - Only rustdb-storage touches data files and their logs.
 - No other database is used inside RustDB.

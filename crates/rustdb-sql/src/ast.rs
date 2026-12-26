@@ -98,6 +98,13 @@ pub enum Statement {
     ShowUsers,
     /// `SHOW GRANTS`.
     ShowGrants,
+    ShowTables,
+    ShowColumns {
+        table: String,
+    },
+    ShowIndexes {
+        table: String,
+    },
     /// `BACKUP [TO 'name']` (this and the following: Phase 11).
     Backup {
         name: Option<String>,
@@ -780,6 +787,9 @@ impl fmt::Display for Statement {
             }
             Statement::ShowUsers => write!(f, "SHOW USERS"),
             Statement::ShowGrants => write!(f, "SHOW GRANTS"),
+            Statement::ShowTables => write!(f, "SHOW TABLES"),
+            Statement::ShowColumns { table } => write!(f, "SHOW COLUMNS FROM {table}"),
+            Statement::ShowIndexes { table } => write!(f, "SHOW INDEXES FROM {table}"),
             Statement::Backup { name: None } => write!(f, "BACKUP"),
             Statement::Backup { name: Some(name) } => {
                 write!(f, "BACKUP TO '{}'", name.replace('\'', "''"))

@@ -19,7 +19,7 @@ pub use ast::{
     JoinKind, Literal, OrderBy, Select, SelectItem, Statement, TableRef, TypeName, UnaryOp,
 };
 pub use lexer::tokenize;
-pub use parser::{parse, parse_expression};
+pub use parser::{parse, parse_expression, parse_with};
 pub use token::{Keyword, Pos, Token, TokenKind};
 
 /// Longest identifier, in bytes (same as the catalog's name limit).

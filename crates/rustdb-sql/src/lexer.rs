@@ -199,6 +199,7 @@ impl Lexer {
             ',' => TokenKind::Comma,
             '.' => TokenKind::Dot,
             ';' => TokenKind::Semicolon,
+            '?' => TokenKind::Question,
             '"' => {
                 return Err(syntax(
                     pos,

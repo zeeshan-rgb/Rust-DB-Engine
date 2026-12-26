@@ -11,7 +11,7 @@ use rustdb_common::{Error, Result};
 pub const MAGIC: &[u8; 6] = b"RUSTDB";
 
 /// Goes up with every change that an older client or server would not understand.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// What a [`Message::Describe`] asks for.
 #[derive(Clone, Debug, PartialEq)]
@@ -34,6 +34,11 @@ pub enum Message {
     Password(String),
     /// Run these statements. Answered statement by statement, then with `Ready`.
     Execute(String),
+    /// The same, with a value for each `?` in the SQL (version 2).
+    ExecuteWith {
+        sql: String,
+        values: Row,
+    },
     /// Stop the request being answered. Has no answer of its own.
     Cancel,
     /// Answered with `Text` or `Failed`, then `Ready`.
@@ -122,6 +127,7 @@ const EXECUTE: u8 = 3;
 const CANCEL: u8 = 4;
 const DESCRIBE: u8 = 5;
 const BYE: u8 = 6;
+const EXECUTE_WITH: u8 = 7;
 const WELCOME: u8 = 64;
 const ASK_PASSWORD: u8 = 65;
 const COLUMNS: u8 = 66;
@@ -181,6 +187,14 @@ impl Message {
                 out.extend(MAGIC);
                 out.extend(version.to_le_bytes());
                 put_text(out, user);
+            }
+            Message::ExecuteWith { sql, values } => {
+                out.push(EXECUTE_WITH);
+                put_text(out, sql);
+                out.extend((values.len() as u32).to_le_bytes());
+                for value in values {
+                    put_value(out, value);
+                }
             }
             Message::Cancel => out.push(CANCEL),
             Message::Describe(what) => {
@@ -262,6 +276,14 @@ impl Message {
             }
             PASSWORD => Message::Password(r.text()?),
             EXECUTE => Message::Execute(r.text()?),
+            EXECUTE_WITH => {
+                let sql = r.text()?;
+                let mut values = Row::new();
+                for _ in 0..r.u32()? {
+                    values.push(r.value()?);
+                }
+                Message::ExecuteWith { sql, values }
+            }
             CANCEL => Message::Cancel,
             DESCRIBE => Message::Describe(match r.u8()? {
                 0 => Describe::Tables,
@@ -329,7 +351,7 @@ impl Message {
         match self {
             Message::Hello { .. } => "Hello",
             Message::Password(_) => "Password",
-            Message::Execute(_) => "Execute",
+            Message::Execute(_) | Message::ExecuteWith { .. } => "Execute",
             Message::Cancel => "Cancel",
             Message::Describe(_) => "Describe",
             Message::Bye => "Bye",

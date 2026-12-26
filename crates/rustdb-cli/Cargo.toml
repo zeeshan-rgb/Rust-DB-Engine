@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 rustdb-server.workspace = true
+rustdb-web.workspace = true
 rustdb-protocol.workspace = true
 ctrlc.workspace = true
 rpassword.workspace = true

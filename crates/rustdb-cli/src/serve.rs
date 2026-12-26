@@ -1,6 +1,6 @@
 //! `rustdb serve` and `rustdb connect` (Phase 9): their options, and running them.
 
-use std::io::{IsTerminal, Write};
+use std::io::{BufRead, IsTerminal, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -12,8 +12,9 @@ use rustdb_common::{Error, Result};
 use rustdb_execution::{Audit, Engine};
 use rustdb_protocol::{Client, Login, TlsClient, TlsServer, DEFAULT_PORT};
 use rustdb_server::{Backups, Config, Server};
+use rustdb_web::{Web, WebConfig, DEFAULT_WEB_PORT};
 
-use crate::shell::{Interrupt, Options, Output, Shell, StdOutput};
+use crate::shell::{Interrupt, Options, Output, Shell, StdOutput, Target};
 
 pub const SERVE_HELP: &str = "\
 Usage: rustdb serve <FILE> [OPTIONS]
@@ -32,6 +33,10 @@ Options:
   --max-memory <MB>             Memory for the rows of one statement (default 256)
   --audit-log <FILE>            Also append logins, refused statements and changes of
                                 users to FILE (they are always shown here)
+
+In the browser (docs/phase12/WEB_GUIDE.md):
+  --web-port <N>                Also serve RustDB Studio and the REST API on this port, at
+                                the same address and with the same certificate
 
 Backups, while clients go on:
   --backup-dir <DIR>            Folder that BACKUP writes to
@@ -56,7 +61,15 @@ Options:
   --user <NAME>           Log in as this user. The password is asked for, unless it is in
                           the environment variable RUSTDB_PASSWORD
   --password-file <FILE>  Read the password from the first line of FILE
-  --ca <FILE>             Encrypt, and trust the certificates in FILE (PEM) only";
+  --ca <FILE>             Encrypt, and trust the certificates in FILE (PEM) only
+  -c, --command <SQL>     Run SQL and leave, instead of reading statements";
+
+pub const STUDIO_HELP: &str = "\
+Usage: rustdb studio <FILE> [OPTIONS]
+
+Opens FILE and serves RustDB Studio, to look at it and change it in a browser, until
+Ctrl+C. Like `rustdb serve` with --web-port 4748 and --port 0, and takes the same options
+(rustdb serve --help).";
 
 /// `rustdb serve FILE ...`.
 pub struct Serve {
@@ -65,6 +78,7 @@ pub struct Serve {
     pub certificate: Option<PathBuf>,
     pub key: Option<PathBuf>,
     pub audit_log: Option<PathBuf>,
+    pub web_port: Option<u16>,
 }
 
 fn wrong(what: impl std::fmt::Display) -> Error {
@@ -77,6 +91,7 @@ impl Serve {
         let mut config = Config::default();
         let mut file = None;
         let (mut certificate, mut key, mut audit_log) = (None, None, None);
+        let mut web_port = None;
         let (mut folder, mut every, mut keep) = (None, None, None);
         let mut args = args.iter();
         while let Some(arg) = args.next() {
@@ -139,6 +154,7 @@ impl Serve {
             const DAY: u64 = 24 * 60 * 60;
             match arg.as_str() {
                 "--port" => config.address.set_port(number(65535)? as u16),
+                "--web-port" => web_port = Some(number(65535)? as u16),
                 "--max-connections" => config.max_connections = number(100_000)? as usize,
                 "--statement-timeout" => config.statement_timeout = seconds(number(DAY)?),
                 "--idle-transaction" => config.idle_transaction_timeout = seconds(number(DAY)?),
@@ -173,7 +189,18 @@ impl Serve {
             certificate,
             key,
             audit_log,
+            web_port,
         })
+    }
+
+    /// The arguments after `studio`: a server only the browser needs to find.
+    pub fn parse_studio(args: &[String]) -> Result<Serve> {
+        let mut serve = Serve::parse(args)?;
+        serve.web_port.get_or_insert(DEFAULT_WEB_PORT);
+        if !args.iter().any(|a| a == "--port") {
+            serve.config.address.set_port(0);
+        }
+        Ok(serve)
     }
 
     /// Serves until Ctrl+C.
@@ -204,7 +231,16 @@ impl Serve {
         });
         config.audit = audit(self.audit_log.as_deref())?;
         let grace = config.stop_grace;
+        let web = self.web_port.map(|port| WebConfig {
+            address: SocketAddr::new(config.address.ip(), port),
+            tls: config.tls.clone(),
+            ..WebConfig::default()
+        });
         let server = Server::start(engine, config)?;
+        let web = match web {
+            Some(web) => Some(Web::start(server.connector(), web)?),
+            None => None,
+        };
         let mut stdout = std::io::stdout();
         let _ = writeln!(
             stdout,
@@ -218,6 +254,9 @@ impl Serve {
             },
             if encrypted { ", encrypted" } else { "" },
         );
+        if let Some(web) = &web {
+            let _ = writeln!(stdout, "Studio and REST API: {}", web.url());
+        }
         let _ = stdout.flush();
         let failed = loop {
             if server.wait_for_failure(Duration::from_millis(200)) {
@@ -233,6 +272,9 @@ impl Serve {
                 "stopping: running statements get {} seconds (Ctrl+C again: at once)",
                 grace.as_secs()
             );
+        }
+        if let Some(web) = web {
+            web.stop();
         }
         let stopped = server.stop();
         if failed {
@@ -292,6 +334,7 @@ pub struct Connect {
     pub user: String,
     pub password_file: Option<PathBuf>,
     pub ca: Option<PathBuf>,
+    pub command: Option<String>,
 }
 
 impl Connect {
@@ -308,6 +351,7 @@ impl Connect {
             match arg.as_str() {
                 "--user" => connect.user = value("a name")?.clone(),
                 "--password-file" => connect.password_file = Some(value("a file")?.into()),
+                "-c" | "--command" => connect.command = Some(value("SQL")?.clone()),
                 "--ca" => connect.ca = Some(value("a file")?.into()),
                 _ if arg.starts_with("--") => {
                     return Err(wrong(format!("unknown option {arg}")));
@@ -352,6 +396,9 @@ impl Connect {
         };
         let client = Client::connect(&self.address, &login)?;
         let mut out = StdOutput;
+        if let Some(sql) = self.command {
+            return run_command(client, &sql, &mut out);
+        }
         let interactive = std::io::stdin().is_terminal();
         if interactive {
             out.out(&format!(
@@ -376,7 +423,16 @@ pub fn options(interactive: bool) -> Options {
 
 /// Runs a shell on standard input, with Ctrl+C stopping the running statement, or the
 /// program if none is running.
-pub fn run_shell(mut shell: Shell, out: &mut dyn Output) -> Result<bool> {
+pub fn run_shell(shell: Shell, out: &mut dyn Output) -> Result<bool> {
+    run_input(shell, std::io::stdin().lock(), out)
+}
+
+/// Runs the SQL given with `-c`.
+pub fn run_command(target: impl Into<Target>, sql: &str, out: &mut dyn Output) -> Result<bool> {
+    run_input(Shell::new(target, Options::SCRIPT), sql.as_bytes(), out)
+}
+
+fn run_input(mut shell: Shell, input: impl BufRead, out: &mut dyn Output) -> Result<bool> {
     let interrupt = Interrupt::default();
     shell.set_interrupt(interrupt.clone());
     on_interrupt(move || {
@@ -385,7 +441,7 @@ pub fn run_shell(mut shell: Shell, out: &mut dyn Output) -> Result<bool> {
             std::process::exit(130);
         }
     })?;
-    let ok = shell.run(std::io::stdin().lock(), out);
+    let ok = shell.run(input, out);
     shell.close()?;
     Ok(ok)
 }
@@ -528,6 +584,7 @@ mod tests {
                 user: "ann".into(),
                 password_file: Some("p".into()),
                 ca: Some("c".into()),
+                command: None,
             }
         );
     }

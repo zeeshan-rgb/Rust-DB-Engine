@@ -5,7 +5,9 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use rustdb_catalog::{copy_file, BackupReport, Database};
-use rustdb_cli::serve::{options, run_shell, Connect, Serve, CONNECT_HELP, SERVE_HELP};
+use rustdb_cli::serve::{
+    options, run_command, run_shell, Connect, Serve, CONNECT_HELP, SERVE_HELP, STUDIO_HELP,
+};
 use rustdb_cli::shell::{Output, Shell, StdOutput};
 use rustdb_common::Error;
 use rustdb_execution::Session;
@@ -37,8 +39,10 @@ Commands:
 
 info, check, tables, backup and dump write nothing to FILE: changes still in the log (after a
 crash) are applied in memory only.
+  studio <FILE>   Look at FILE and change it in a browser (rustdb studio --help)
   sql [FILE]      Run SQL against FILE (created if missing): interactive at a
-                  terminal, or a script piped in (rustdb sql db.rdb < script.sql)
+                  terminal, or a script piped in (rustdb sql db.rdb < script.sql);
+                  sql FILE -c 'SQL' runs just that
   serve <FILE>    Serve FILE to several programs at once (rustdb serve --help)
   connect [ADDRESS]
                   Run SQL on a server (rustdb connect --help)
@@ -63,9 +67,10 @@ enum Action {
     Restore(String, String),
     Dump(String, Option<String>),
     Compact(String),
-    Sql(Option<String>),
+    Sql(Option<String>, Option<String>),
     Serve(Vec<String>),
     Connect(Vec<String>),
+    Studio(Vec<String>),
     Unknown(String),
 }
 
@@ -74,6 +79,7 @@ fn parse_args(args: &[String]) -> Action {
     let file = args.get(1).cloned();
     match first {
         Some("serve") => return Action::Serve(args[1..].to_vec()),
+        Some("studio") => return Action::Studio(args[1..].to_vec()),
         Some("connect") => return Action::Connect(args[1..].to_vec()),
         _ => {}
     }
@@ -83,6 +89,11 @@ fn parse_args(args: &[String]) -> Action {
             [from, to] => Action::Restore(from.clone(), to.clone()),
             _ => Action::Unknown(format!("{command} (needs two file names)")),
         };
+    }
+    if let [sql, file, option, command] = args {
+        if sql == "sql" && (option == "-c" || option == "--command") {
+            return Action::Sql(Some(file.clone()), Some(command.clone()));
+        }
     }
     if first == Some("dump") {
         return match &args[1..] {
@@ -103,7 +114,7 @@ fn parse_args(args: &[String]) -> Action {
         (Some("tables"), Some(f)) => Action::Tables(f),
         (Some("upgrade"), Some(f)) => Action::Upgrade(f),
         (Some("compact"), Some(f)) => Action::Compact(f),
-        (Some("sql"), f) => Action::Sql(f),
+        (Some("sql"), f) => Action::Sql(f, None),
         (Some(cmd @ ("create" | "info" | "check" | "tables" | "upgrade" | "compact")), None) => {
             Action::Unknown(format!("{cmd} (missing FILE)"))
         }
@@ -334,7 +345,11 @@ fn run(action: Action) -> rustdb_common::Result<()> {
                 );
             }
         }
-        Action::Sql(_) | Action::Serve(_) | Action::Connect(_) | Action::Unknown(_) => {
+        Action::Sql(..)
+        | Action::Serve(_)
+        | Action::Studio(_)
+        | Action::Connect(_)
+        | Action::Unknown(_) => {
             unreachable!("handled in main")
         }
     }
@@ -342,13 +357,16 @@ fn run(action: Action) -> rustdb_common::Result<()> {
 }
 
 /// `rustdb sql [FILE]`. Returns whether every statement succeeded.
-fn sql(file: Option<String>) -> rustdb_common::Result<bool> {
+fn sql(file: Option<String>, command: Option<String>) -> rustdb_common::Result<bool> {
     let interactive = std::io::stdin().is_terminal();
     let mut session = Session::new();
     if let Some(file) = &file {
         session.open(file)?;
     }
     let mut out = StdOutput;
+    if let Some(command) = command {
+        return run_command(session, &command, &mut out);
+    }
     if interactive {
         out.out(&format!(
             "{}\nType .help for help. Statements end with ';'.\n",
@@ -406,7 +424,10 @@ fn main() -> ExitCode {
             eprintln!("rustdb: unknown argument '{arg}'\n\n{HELP}");
             ExitCode::from(2)
         }
-        Action::Sql(file) => finish(sql(file)),
+        Action::Sql(file, command) => finish(sql(file, command)),
+        Action::Studio(args) => network(&args, STUDIO_HELP, Serve::parse_studio, |serve| {
+            serve.run().map(|()| true)
+        }),
         Action::Serve(args) => network(&args, SERVE_HELP, Serve::parse, |serve| {
             serve.run().map(|()| true)
         }),
@@ -464,10 +485,10 @@ mod tests {
             parse_args(&args(&["upgrade", "a.rdb"])),
             Action::Upgrade("a.rdb".into())
         );
-        assert_eq!(parse_args(&args(&["sql"])), Action::Sql(None));
+        assert_eq!(parse_args(&args(&["sql"])), Action::Sql(None, None));
         assert_eq!(
             parse_args(&args(&["sql", "a.rdb"])),
-            Action::Sql(Some("a.rdb".into()))
+            Action::Sql(Some("a.rdb".into()), None)
         );
         assert!(matches!(
             parse_args(&args(&["sql", "a.rdb", "b"])),

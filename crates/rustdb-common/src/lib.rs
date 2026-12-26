@@ -1,6 +1,7 @@
 //! Shared building blocks used by every RustDB crate.
 
 pub mod error;
+pub mod json;
 pub mod log;
 pub mod stop;
 pub mod time;

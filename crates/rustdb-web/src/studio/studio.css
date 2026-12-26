@@ -1,0 +1,156 @@
+/* Steel and petrol. Rust red means one thing: something is wrong or not saved yet. */
+:root {
+  color-scheme: light dark;
+  --ground: #e6ebed;
+  --sheet: #fbfcfc;
+  --ink: #15272e;
+  --soft: #526770;
+  --line: #c3cdd2;
+  --petrol: #0f5566;
+  --on-petrol: #ffffff;
+  --pick: #d3e4e8;
+  --rust: #a33a24;
+  --rust-ground: #f8e4de;
+  --code: "Cascadia Code", "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ground: #1a262b;
+    --sheet: #22323a;
+    --ink: #e4ecee;
+    --soft: #9db0b8;
+    --line: #3c5059;
+    --petrol: #7cc3d2;
+    --on-petrol: #0c2229;
+    --pick: #2f4852;
+    --rust: #f0a08a;
+    --rust-ground: #4a2a22;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { height: 100%; margin: 0; }
+body {
+  background: var(--ground);
+  color: var(--ink);
+  font: 15px/1.45 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+}
+h1 { font-size: 1.5rem; font-weight: 650; margin: 0; }
+h2 { font-size: 1rem; font-weight: 650; margin: 0; }
+button {
+  font: inherit;
+  color: var(--ink);
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 4px 12px;
+  cursor: pointer;
+}
+button:hover { background: var(--pick); }
+button:disabled { opacity: .5; cursor: default; }
+button.main { background: var(--petrol); border-color: var(--petrol); color: var(--on-petrol); }
+button.main:hover { filter: brightness(1.12); }
+:focus-visible { outline: 2px solid var(--petrol); outline-offset: 2px; }
+.error { color: var(--rust); }
+
+.login { min-height: 100%; display: grid; place-items: center; padding: 16px; }
+.login form { width: min(340px, 100%); display: grid; gap: 14px; }
+.login p { margin: 0; }
+.login label { display: grid; gap: 4px; }
+input {
+  font: inherit;
+  color: inherit;
+  background: var(--sheet);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 7px 10px;
+}
+
+.app {
+  height: 100%;
+  display: grid;
+  grid-template: "head head" auto "tables main" 1fr / 250px minmax(0, 1fr);
+}
+header {
+  grid-area: head;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--line);
+}
+header nav { display: flex; gap: 4px; margin-right: auto; }
+header nav button { border-color: transparent; }
+header nav button[aria-pressed="true"] { background: var(--pick); font-weight: 600; }
+#who { color: var(--soft); }
+
+aside { grid-area: tables; overflow: auto; padding: 12px 8px 12px 16px; }
+.aside-head { display: flex; justify-content: space-between; align-items: center; }
+.aside-head button { border-color: transparent; color: var(--soft); padding: 2px 8px; }
+#tables { list-style: none; margin: 8px 0 0; padding: 0; }
+#tables .table { display: flex; }
+#tables button { border-color: transparent; padding: 3px 6px; }
+#tables .name { flex: 1; text-align: left; overflow-wrap: anywhere; }
+#tables .columns { margin: 0 0 8px 30px; padding: 0; list-style: none; font-size: .9rem; }
+#tables .columns span { color: var(--soft); }
+.empty { color: var(--soft); }
+
+section { grid-area: main; min-height: 0; padding: 12px 16px 12px 8px; }
+#query { display: flex; flex-direction: column; gap: 10px; }
+#sql {
+  width: 100%;
+  height: 26%;
+  min-height: 90px;
+  resize: vertical;
+  font: 14px/1.5 var(--code);
+  tab-size: 4;
+  color: inherit;
+  background: var(--sheet);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 10px 12px;
+}
+.bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+#hint { color: var(--soft); }
+#state, #server-state { margin-left: auto; color: var(--soft); }
+.transaction {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-left: 6px solid var(--rust);
+  background: var(--rust-ground);
+}
+.transaction span { flex: 1 1 280px; }
+.transaction button { border-color: var(--rust); }
+.transaction:not([hidden]) + #sql { border-color: var(--rust); }
+
+#results { flex: 1; min-height: 0; overflow: auto; }
+#server { overflow: auto; display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; align-content: start; }
+.result { margin-bottom: 18px; }
+.result-head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 6px; color: var(--soft); }
+.result-head button { padding: 1px 8px; }
+.grid { width: fit-content; max-width: 100%; overflow: auto; max-height: 60vh; border: 1px solid var(--line); border-radius: 6px; background: var(--sheet); }
+#results .result:only-child .grid { max-height: none; }
+table { border-collapse: collapse; font: 13px/1.4 var(--code); }
+th, td { padding: 4px 12px; text-align: left; white-space: pre; border-bottom: 1px solid var(--line); }
+td { max-width: 480px; overflow: hidden; text-overflow: ellipsis; }
+th { position: sticky; top: 0; background: var(--ground); font-weight: 600; }
+tr:last-child td { border-bottom: 0; }
+.number { text-align: right; }
+.null { color: var(--soft); font-style: italic; }
+pre { font: 13px/1.5 var(--code); margin: 0; padding: 10px 12px; overflow: auto; }
+.failed { border-left: 6px solid var(--rust); background: var(--rust-ground); padding: 8px 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+@media (max-width: 720px) {
+  .app { height: auto; min-height: 100%; grid-template: "head" auto "main" auto "tables" auto / minmax(0, 1fr); }
+  header { flex-wrap: wrap; gap: 8px; padding: 8px 12px; }
+  aside, section { padding: 12px; }
+  #sql { height: 160px; }
+  #hint { display: none; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .transaction { animation: open .18s ease-out; }
+  @keyframes open { from { transform: scaleY(.6); transform-origin: top; } }
+}

@@ -137,7 +137,8 @@ fn results_are_handed_over_one_by_one() {
     let mut s = session(&dir);
     let mut seen = 0;
     s.execute_each(
-        "INSERT INTO t VALUES (2000, 1); INSERT INTO t VALUES (2001, 1); INSERT INTO t VALUES (2002, 1)",
+        "INSERT INTO t VALUES (2000, 1); INSERT INTO t VALUES (2001, 1); INSERT INTO t VALUES (2002, ?)",
+        &[rustdb_catalog::Value::Integer(1)],
         |result| {
             result.unwrap();
             seen += 1;

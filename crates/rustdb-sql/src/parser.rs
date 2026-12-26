@@ -85,7 +85,14 @@ use crate::{MAX_BRACKET_DEPTH, MAX_EXPRESSION_DEPTH, MAX_JOIN_TABLES, MAX_SUBQUE
 /// Parses one or more statements separated by `;`. The last `;` is optional.
 /// Empty statements (`;;`) are allowed and skipped; empty input gives no statements.
 pub fn parse(sql: &str) -> Result<Vec<Statement>> {
+    parse_with(sql, &[])
+}
+
+/// [`parse`], with a value for each `?` in the text, in order (Phase 12). A value takes
+/// the place of a whole token, so nothing in it can be read as SQL.
+pub fn parse_with(sql: &str, values: &[Literal]) -> Result<Vec<Statement>> {
     let mut parser = Parser::new(sql)?;
+    parser.put_values(values)?;
     let mut statements = Vec::new();
     loop {
         while parser.eat(&TokenKind::Semicolon) {}
@@ -127,6 +134,25 @@ impl Parser {
             unary_nesting: 0,
             subqueries: 0,
         })
+    }
+
+    fn put_values(&mut self, values: &[Literal]) -> Result<()> {
+        let mut places = 0;
+        for token in &mut self.tokens {
+            if token.kind == TokenKind::Question {
+                if let Some(value) = values.get(places) {
+                    token.kind = TokenKind::Value(value.clone());
+                }
+                places += 1;
+            }
+        }
+        if places != values.len() {
+            return Err(Error::InvalidInput(format!(
+                "the SQL has {places} places for values (?), and {} values were given",
+                values.len()
+            )));
+        }
+        Ok(())
     }
 
     // ----- token helpers -----
@@ -321,6 +347,19 @@ impl Parser {
             }
             if self.eat_word("grants") {
                 return Ok(Some(Statement::ShowGrants));
+            }
+            if self.eat_word("tables") {
+                return Ok(Some(Statement::ShowTables));
+            }
+            for (word, columns) in [("columns", true), ("indexes", false)] {
+                if self.eat_word(word) {
+                    self.expect_keyword(Keyword::From)?;
+                    let table = self.name("table name")?;
+                    return Ok(Some(match columns {
+                        true => Statement::ShowColumns { table },
+                        false => Statement::ShowIndexes { table },
+                    }));
+                }
             }
             if self.eat_word("status") {
                 return Ok(Some(Statement::ShowStatus));
@@ -642,6 +681,10 @@ impl Parser {
                 TokenKind::Integer(n) => {
                     self.advance();
                     Some(n)
+                }
+                TokenKind::Value(Literal::Integer(n)) if n >= 0 => {
+                    self.advance();
+                    Some(n as u64)
                 }
                 _ => return Err(self.unexpected("a whole number after LIMIT")),
             }
@@ -1066,6 +1109,7 @@ impl Parser {
                     )))
                 }
             },
+            TokenKind::Value(value) => Expr::Literal(value),
             TokenKind::String(s) => Expr::Literal(Literal::Text(s)),
             TokenKind::Keyword(Keyword::True) => Expr::Literal(Literal::Boolean(true)),
             TokenKind::Keyword(Keyword::False) => Expr::Literal(Literal::Boolean(false)),
@@ -1314,6 +1358,58 @@ mod tests {
             op,
             left: Box::new(left),
             right: Box::new(right),
+        }
+    }
+
+    #[test]
+    fn values_are_values_whatever_is_in_them() {
+        let evil = "x'); DROP TABLE t; --";
+        let statements = parse_with(
+            "INSERT INTO t VALUES (?, ?, -?); SELECT ? FROM t WHERE a = ? LIMIT ?",
+            &[
+                Literal::Text(evil.into()),
+                Literal::Null,
+                Literal::Integer(5),
+                Literal::Boolean(true),
+                Literal::Text("?".into()),
+                Literal::Integer(3),
+            ],
+        )
+        .unwrap();
+        assert_eq!(statements.len(), 2);
+        let printed = statements[0].to_string();
+        assert!(
+            printed.contains("'x''); DROP TABLE t; --', NULL"),
+            "{printed}"
+        );
+        let printed = statements[1].to_string();
+        assert!(
+            printed.contains("a = '?'") && printed.ends_with("LIMIT 3"),
+            "{printed}"
+        );
+
+        for (sql, values, why) in [
+            ("SELECT ?", vec![], "1 places for values (?), and 0 values"),
+            (
+                "SELECT 1",
+                vec![Literal::Null],
+                "0 places for values (?), and 1 values",
+            ),
+            ("SELECT '?' -- ?", vec![Literal::Null], "0 places"),
+            (
+                "SELECT 1 FROM t LIMIT ?",
+                vec![Literal::Integer(-1)],
+                "whole number",
+            ),
+            // A value cannot be a name.
+            (
+                "SELECT 1 FROM ?",
+                vec![Literal::Text("t".into())],
+                "table name",
+            ),
+        ] {
+            let err = parse_with(sql, &values).unwrap_err().to_string();
+            assert!(err.contains(why), "{sql}: {err}");
         }
     }
 
@@ -1917,7 +2013,7 @@ mod tests {
             ("GRANT ALL, SELECT ON t TO ann", "expected ON"),
             ("GRANT ALL ON t FROM ann", "expected TO"),
             ("REVOKE ALL ON t TO ann", "expected FROM"),
-            ("SHOW TABLES", "USERS, GRANTS, STATUS or SESSIONS"),
+            ("SHOW THINGS", "USERS, GRANTS, STATUS or SESSIONS"),
             ("BACKUP TO shop", "a name in quotes"),
             ("BACKUP 'shop'", "end of input"),
             ("STOP 3", "expected SESSION"),

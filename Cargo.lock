@@ -274,6 +274,18 @@ dependencies = [
  "rustdb-protocol",
  "rustdb-server",
  "rustdb-storage",
+ "rustdb-web",
+]
+
+[[package]]
+name = "rustdb-client"
+version = "0.0.1"
+dependencies = [
+ "rustdb-catalog",
+ "rustdb-common",
+ "rustdb-execution",
+ "rustdb-protocol",
+ "rustdb-server",
 ]
 
 [[package]]
@@ -343,6 +355,18 @@ dependencies = [
  "rustdb-catalog",
  "rustdb-common",
  "rustdb-storage",
+]
+
+[[package]]
+name = "rustdb-web"
+version = "0.0.1"
+dependencies = [
+ "getrandom 0.4.4",
+ "rustdb-catalog",
+ "rustdb-common",
+ "rustdb-execution",
+ "rustdb-protocol",
+ "rustdb-server",
 ]
 
 [[package]]

@@ -56,6 +56,25 @@ impl fmt::Display for Error {
     }
 }
 
+impl Error {
+    /// A short name for programs, as in the REST API.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Error::Io(_) => "io",
+            Error::Corrupt(_) => "corrupt",
+            Error::InvalidInput(_) => "invalid",
+            Error::Locked(_) => "locked",
+            Error::NotImplemented(_) => "not_implemented",
+            Error::Syntax(_) => "syntax",
+            Error::Constraint(_) => "constraint",
+            Error::Busy(_) => "busy",
+            Error::Stopped(_) => "stopped",
+            Error::Denied(_) => "denied",
+            Error::Disconnected(_) => "disconnected",
+        }
+    }
+}
+
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {

@@ -195,7 +195,13 @@ fn needs(statement: &Statement) -> Needs {
             walk.table(table, Rights::DELETE.and(Rights::SELECT));
             filter.iter().for_each(|e| walk.expr(e));
         }
-        Statement::Begin | Statement::Commit | Statement::Rollback | Statement::ShowGrants => {}
+        Statement::Begin
+        | Statement::Commit
+        | Statement::Rollback
+        | Statement::ShowGrants
+        | Statement::ShowTables
+        | Statement::ShowColumns { .. }
+        | Statement::ShowIndexes { .. } => {}
         Statement::CreateDatabase { .. } => return Needs::Admin("create databases"),
         Statement::CreateTable { .. } | Statement::DropTable { .. } => {
             return Needs::Admin("create and drop tables")

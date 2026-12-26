@@ -424,6 +424,14 @@ STOP SESSION 12;
   the connection. A COMMIT that is running is finished first.
 - See the [guide](phase11/ADMIN_GUIDE.md).
 
+## Values and looking around (Phase 12)
+
+- A `?` stands for a value that a program gives apart from the SQL (every SDK, and the REST
+  API). It can stand wherever a literal can, and after LIMIT; never for a name. The number of
+  values must match.
+- `SHOW TABLES`; `SHOW COLUMNS FROM table` (column, type, not_null, primary_key); `SHOW
+  INDEXES FROM table` (index, columns, unique, primary_key). Only tables the user may see.
+
 ## CREATE DATABASE
 
 Each database is one file. `CREATE DATABASE company` creates `company.rdb` in the same

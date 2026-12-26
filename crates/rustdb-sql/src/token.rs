@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use crate::ast::Literal;
+
 /// A position in the SQL text: line and column, both counted from 1. Columns count
 /// characters, not bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -161,6 +163,10 @@ pub enum TokenKind {
     Keyword(Keyword),
     /// A name, already lowercased.
     Ident(String),
+    /// `?`, the place of a value given apart from the text (Phase 12).
+    Question,
+    /// A value given for a `?`.
+    Value(Literal),
     /// Digits only; the sign is a separate `Minus` token. Up to `u64::MAX`, so that
     /// `-9223372036854775808` can be parsed.
     Integer(u64),
@@ -192,6 +198,9 @@ impl fmt::Display for TokenKind {
         match self {
             TokenKind::Keyword(k) => f.write_str(k.as_str()),
             TokenKind::Ident(name) => write!(f, "name {name}"),
+            TokenKind::Question => f.write_str("'?'"),
+            // Not its content: values may be private.
+            TokenKind::Value(_) => f.write_str("a value given for '?'"),
             TokenKind::Integer(n) => write!(f, "number {n}"),
             TokenKind::String(s) => write!(f, "string '{}'", s.replace('\'', "''")),
             TokenKind::Eq => f.write_str("'='"),

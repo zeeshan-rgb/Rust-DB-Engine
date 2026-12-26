@@ -1,4 +1,4 @@
-# RustDB Network Protocol, Version 1
+# RustDB Network Protocol, Version 2
 
 What a client and `rustdb serve` send each other over TCP, or inside TLS 1.3 over TCP if
 the server has a certificate. Then the TLS handshake comes first, and a client that starts
@@ -33,6 +33,7 @@ ends the connection.
 | 4 | Cancel | |
 | 5 | Describe | 0: the tables; 1: the CREATE statements of a table (text; empty: all) |
 | 6 | Bye | |
+| 7 | ExecuteWith | SQL (text), list of values: one for each `?` in it, in order |
 | 64 | Welcome | version (2 bytes), server version (text), database name (text) |
 | 65 | AskPassword | |
 | 66 | Columns | list of texts |
@@ -56,7 +57,7 @@ Kinds of errors: 1 I/O, 2 corrupt, 3 invalid input, 4 locked, 5 not implemented,
    users, and answers Failed at once if a user is missing then, or given when there are
    none. A client must not send a password unencrypted to another computer. Whoever sends anything else first is cut off
    without an answer.
-2. The client sends Execute. For each statement run, the server sends Columns, any number
+2. The client sends Execute or ExecuteWith. For each statement run, the server sends Columns, any number
    of Rows and EndOfRows; or Affected, Done or Plan; or Failed, after which the rest did
    not run. Then Ready. SQL that is not valid SQL gives one Failed, and nothing runs.
 3. Describe is answered with Text or Failed, then Ready.
@@ -68,3 +69,5 @@ The server may send Closing at any time between messages, and closes the connect
 
 The version goes up with every change that older programs would not understand. Hello
 starts the same in every version, so that both sides can say that they do not match.
+
+**Versions.** 1: Phase 9. 2: ExecuteWith (Phase 12).

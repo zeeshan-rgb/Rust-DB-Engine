@@ -10,6 +10,8 @@ members = [
     "crates/rustdb-execution",
     "crates/rustdb-protocol",
     "crates/rustdb-server",
+    "crates/rustdb-web",
+    "crates/rustdb-client",
     "crates/rustdb-cli",
 ]
 
@@ -31,9 +33,12 @@ rustdb-transaction = { path = "crates/rustdb-transaction" }
 rustdb-execution = { path = "crates/rustdb-execution" }
 rustdb-protocol = { path = "crates/rustdb-protocol" }
 rustdb-server = { path = "crates/rustdb-server" }
+rustdb-web = { path = "crates/rustdb-web" }
 
 # Password hashes (docs/phase10/SECURITY_DESIGN.md D4).
 argon2 = "0.6"
+# Secrets of web sessions (docs/phase12/TOOLS_DESIGN.md D5).
+getrandom = "0.4"
 # Encryption (D5). graviola needs no C compiler, unlike rustls' own choices.
 rustls = { version = "0.23", default-features = false, features = ["std"] }
 rustls-graviola = "0.4"

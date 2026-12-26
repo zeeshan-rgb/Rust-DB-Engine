@@ -39,7 +39,7 @@ pub(crate) enum Event {
 }
 
 pub(crate) enum Request {
-    Execute(String),
+    Execute(String, Row),
     Describe(Describe),
 }
 
@@ -83,7 +83,7 @@ fn let_in(place: &Place, mut transport: Transport) -> std::result::Result<Client
     let control = transport.control.clone();
     control.read_until(Instant::now().checked_add(config.login_timeout));
     control.write_timeout(config.write_timeout).map_err(broke)?;
-    if let Some(tls) = &config.tls {
+    if let (Some(tls), None) = (&config.tls, place.origin) {
         if !control.wants_encryption().map_err(broke)? {
             let why = "this server takes only encrypted connections: use --ca FILE";
             refuse(transport, why);
@@ -117,7 +117,7 @@ fn let_in(place: &Place, mut transport: Transport) -> std::result::Result<Client
     session.set_remote();
     session.set_audit(Arc::clone(&config.audit));
     session.set_host(Arc::new(HostFor::new(place)));
-    log_in(shared, &mut transport, &mut session, &user)?;
+    log_in(place, &mut transport, &mut session, &user)?;
     session.set_busy_timeout(config.busy_timeout);
     session.set_time_limit(config.statement_timeout);
     session.set_max_memory(config.max_memory);
@@ -138,12 +138,13 @@ fn let_in(place: &Place, mut transport: Transport) -> std::result::Result<Client
 /// Asks for the password, if the database has users. The error says why the client is not
 /// let in; it has been told.
 fn log_in(
-    shared: &Shared,
+    place: &Place,
     transport: &mut Transport,
     session: &mut Session,
     user: &str,
 ) -> std::result::Result<(), String> {
-    let peer = match transport.control.peer() {
+    let shared = &place.shared;
+    let peer = match place.origin.map_or_else(|| transport.control.peer(), Ok) {
         Ok(peer) => peer.ip().to_string(),
         Err(e) => return Err(e.to_string()),
     };
@@ -221,7 +222,10 @@ impl Client {
             running: Arc::default(),
             activity: Arc::new(Mutex::new(Activity {
                 user: session.user().map(String::from),
-                address: control.peer().map_or("?".into(), |peer| peer.to_string()),
+                address: match place.origin {
+                    Some(origin) => format!("{origin} (web)"),
+                    None => control.peer().map_or("?".into(), |peer| peer.to_string()),
+                },
                 since: Instant::now(),
                 in_transaction: false,
                 running: None,
@@ -279,7 +283,8 @@ fn listen(mut reader: Box<dyn Read + Send>, session: &SessionHandle, answering: 
     };
     loop {
         let request = match read_message(&mut reader, MAX_REQUEST) {
-            Ok(Message::Execute(sql)) => Request::Execute(sql),
+            Ok(Message::Execute(sql)) => Request::Execute(sql, Row::new()),
+            Ok(Message::ExecuteWith { sql, values }) => Request::Execute(sql, values),
             Ok(Message::Describe(what)) => Request::Describe(what),
             Ok(Message::Cancel) => {
                 lock(&session.running).stop();
@@ -382,7 +387,7 @@ fn answer(
         session.set_stop_signal(signal);
         lock(activity).running = Some(Instant::now());
         let sent = match request {
-            Request::Execute(sql) => execute(shared, id, session, &sql, writer),
+            Request::Execute(sql, values) => execute(shared, id, session, (&sql, &values), writer),
             Request::Describe(what) => {
                 let text = match what {
                     Describe::Tables => session.describe_tables(),
@@ -421,11 +426,11 @@ fn execute(
     shared: &Shared,
     id: u64,
     session: &mut Session,
-    sql: &str,
+    (sql, values): (&str, &[Value]),
     writer: &mut Box<dyn Write + Send>,
 ) -> io::Result<()> {
     let mut sent = Ok(());
-    session.execute_each(sql, |result| {
+    session.execute_each(sql, values, |result| {
         shared.statements.fetch_add(1, Ordering::Relaxed);
         if let Err(e @ (Error::Stopped(_) | Error::Io(_) | Error::Corrupt(_))) = &result {
             shared.log(&format!("connection {id}: a statement failed: {e}"));
