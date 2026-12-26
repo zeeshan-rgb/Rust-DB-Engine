@@ -16,7 +16,7 @@ documentation, approval. A phase starts only after the previous one is approved.
 | 8     | Query optimization                   | 2 (v0.2)  | Done        |
 | 9     | Server and networking                | 3         | Done        |
 | 10    | Security                             | 3         | Done        |
-| 11    | Backup and administration            | 3         | In progress |
+| 11    | Backup and administration            | 3         | Done        |
 | 12    | CLI, Studio, SDKs                    | 3 (v1.0)  | Not started |
 | 13    | Advanced data and AI                 | 4         | Not started |
 | 14    | Production hardening, replication    | 4 (v2.0)  | Not started |
